@@ -68,6 +68,21 @@ func TestUpgradeRecoveryPreservesOriginal(t *testing.T) {
 	}
 }
 
+func TestUpgradeNoBackupFlagsAndPrompt(t *testing.T) {
+	if code := CmdUpgrade([]string{"--rollback", "--no-backup"}); code == 0 {
+		t.Fatal("--rollback with --no-backup must be rejected")
+	}
+	if got := upgradeConfirmPrompt("v1.2.0", "v1.3.1", false); got != "upgrade pvm v1.2.0 -> v1.3.1?" {
+		t.Fatalf("unexpected default prompt: %q", got)
+	}
+	if got := upgradeConfirmPrompt("v1.2.0", "v1.3.1", true); !strings.Contains(got, "without keeping a rollback backup") {
+		t.Fatalf("no-backup prompt must warn about missing rollback: %q", got)
+	}
+	if code := rollbackUpgrade(filepath.Join(t.TempDir(), "pvm"), true, true); code == 0 {
+		t.Fatal("rollback without saved metadata must fail")
+	}
+}
+
 func TestUpgradeRejectsNonExecutable(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pvm")
 	if err := os.WriteFile(path, []byte("#!/bin/sh\necho v1.0.0\n"), 0700); err != nil {

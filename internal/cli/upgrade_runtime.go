@@ -45,7 +45,7 @@ type qemuRuntimeUpgrade struct {
 	previousVersion string
 }
 
-func prepareQEMUUpgrade(client *http.Client, tag, workDir, sha string) (*qemuRuntimeUpgrade, error) {
+func prepareQEMUUpgrade(client *http.Client, tag, workDir, sha string, noBackup bool) (*qemuRuntimeUpgrade, error) {
 	if os.Getenv("PVM_SKIP_QEMU") == "1" {
 		return nil, nil
 	}
@@ -83,6 +83,12 @@ func prepareQEMUUpgrade(client *http.Client, tag, workDir, sha string) (*qemuRun
 		staged:    filepath.Join(stageRoot, asset.arch),
 		current:   filepath.Join(runtimeRoot, asset.arch),
 		backup:    filepath.Join(runtimeRoot, asset.arch+".previous-"+sha),
+	}
+	if noBackup {
+		// Keep the old runtime inside stageRoot until the new runtime is in
+		// place, so a failed rename can still move it back atomically; the
+		// caller's stageRoot cleanup then removes it on success.
+		u.backup = filepath.Join(stageRoot, "previous")
 	}
 	if err := extractQEMUArchive(arc, u.stageRoot); err != nil {
 		os.RemoveAll(stageRoot)

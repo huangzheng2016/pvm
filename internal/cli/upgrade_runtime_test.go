@@ -130,9 +130,80 @@ func TestExtractQEMUArchiveRejectsTraversal(t *testing.T) {
 
 func TestPrepareQEMUUpgradeSkip(t *testing.T) {
 	t.Setenv("PVM_SKIP_QEMU", "1")
-	u, err := prepareQEMUUpgrade(nil, "v1.2.3", t.TempDir(), "abc")
+	u, err := prepareQEMUUpgrade(nil, "v1.2.3", t.TempDir(), "abc", false)
 	if err != nil || u != nil {
 		t.Fatalf("u=%v err=%v", u, err)
+	}
+}
+
+func TestQEMUUpgradeNoBackupLifecycle(t *testing.T) {
+	root := t.TempDir()
+	stageRoot := filepath.Join(root, ".upgrade-qemu-test")
+	u := &qemuRuntimeUpgrade{
+		arch:        "aarch64",
+		stageRoot:   stageRoot,
+		staged:      filepath.Join(stageRoot, "aarch64"),
+		current:     filepath.Join(root, "qemu", "aarch64"),
+		backup:      filepath.Join(stageRoot, "previous"),
+		hadPrevious: true,
+	}
+	if err := os.MkdirAll(u.staged, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(u.current, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(u.staged, "new"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(u.current, "old"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.Activate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(u.current, "new")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(u.backup, "old")); err != nil {
+		t.Fatalf("previous runtime must remain recoverable until stage cleanup: %v", err)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(root, "qemu", "*.previous-*")); len(matches) != 0 {
+		t.Fatalf("unexpected rollback runtime directories: %v", matches)
+	}
+	if err := os.RemoveAll(stageRoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(u.current, "new")); err != nil {
+		t.Fatalf("current runtime damaged by stage cleanup: %v", err)
+	}
+}
+
+func TestQEMUUpgradeNoBackupActivateFailureRestoresPrevious(t *testing.T) {
+	root := t.TempDir()
+	stageRoot := filepath.Join(root, ".upgrade-qemu-test")
+	u := &qemuRuntimeUpgrade{
+		stageRoot:   stageRoot,
+		staged:      filepath.Join(stageRoot, "missing"),
+		current:     filepath.Join(root, "qemu", "aarch64"),
+		backup:      filepath.Join(stageRoot, "previous"),
+		hadPrevious: true,
+	}
+	if err := os.MkdirAll(u.current, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(u.current, "old"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.Activate(); err == nil {
+		t.Fatal("expected activate failure")
+	}
+	data, err := os.ReadFile(filepath.Join(u.current, "old"))
+	if err != nil || string(data) != "old" {
+		t.Fatalf("previous runtime not restored after failed activate: %v", err)
+	}
+	if _, err := os.Stat(u.backup); !os.IsNotExist(err) {
+		t.Fatalf("stale previous directory left behind: %v", err)
 	}
 }
 

@@ -64,16 +64,17 @@ func latestReleaseTag(client *http.Client) (string, error) {
 }
 
 func CmdUpgrade(args []string) int {
-	fs := newFlagSet("upgrade", "[--check] [--to <tag>] [--rollback] [--no-restart] [-y]")
+	fs := newFlagSet("upgrade", "[--check] [--to <tag>] [--rollback] [--no-restart] [--no-backup] [-y]")
 	rollback := fs.Bool("rollback", false, "restore the saved binary and previously running VMs")
 	check := fs.Bool("check", false, "only report current vs latest version")
 	to := fs.String("to", "", "upgrade to a specific tag")
 	noRestart := fs.Bool("no-restart", false, "replace the binary without restarting the daemon")
+	noBackup := fs.Bool("no-backup", false, "do not keep the previous binary and QEMU runtime for rollback")
 	yes := fs.Bool("y", false, "skip confirmation")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if fs.NArg() != 0 || (*rollback && (*check || *to != "")) || (*check && *noRestart) {
+	if fs.NArg() != 0 || (*rollback && (*check || *to != "" || *noBackup)) || (*check && *noRestart) {
 		return fatalf("incompatible upgrade arguments")
 	}
 	exe, err := os.Executable()
@@ -121,7 +122,7 @@ func CmdUpgrade(args []string) int {
 		fmt.Println("already up to date")
 		return 0
 	}
-	if !*yes && !confirmAction(os.Stdin, os.Stdout, fmt.Sprintf("upgrade pvm %s -> %s?", cur, tag)) {
+	if !*yes && !confirmAction(os.Stdin, os.Stdout, upgradeConfirmPrompt(cur, tag, *noBackup)) {
 		return fatalf("aborted")
 	}
 
@@ -177,26 +178,32 @@ func CmdUpgrade(args []string) int {
 		fmt.Printf("daemon will restart; %d running user VM(s) will be restored\n", len(running))
 	}
 	state := upgradeRecovery{Version: cur, Running: running, DaemonRunning: daemonRunning}
-	oldBinary, err := os.ReadFile(exe)
-	if err != nil {
-		return fatalf("read current binary for recovery: %v", err)
+	if !*noBackup {
+		oldBinary, err := os.ReadFile(exe)
+		if err != nil {
+			return fatalf("read current binary for recovery: %v", err)
+		}
+		sum := sha256.Sum256(oldBinary)
+		state.SHA256 = hex.EncodeToString(sum[:])
 	}
-	binarySHA := sha256.Sum256(oldBinary)
-	state.SHA256 = hex.EncodeToString(binarySHA[:])
-	qemuUpdate, err := prepareQEMUUpgrade(client, tag, tmp, state.SHA256)
+	qemuUpdate, err := prepareQEMUUpgrade(client, tag, tmp, state.SHA256, *noBackup)
 	if err != nil {
 		return fatalf("prepare QEMU runtime: %v", err)
 	}
 	if qemuUpdate != nil {
 		defer os.RemoveAll(qemuUpdate.stageRoot)
-		state.QEMUArch = qemuUpdate.arch
-		state.QEMUBackup = qemuUpdate.backup
-		state.QEMUHadPrevious = qemuUpdate.hadPrevious
-		state.QEMUCurrent = qemuUpdate.current
-		state.QEMUVersion = qemuUpdate.previousVersion
+		if !*noBackup {
+			state.QEMUArch = qemuUpdate.arch
+			state.QEMUBackup = qemuUpdate.backup
+			state.QEMUHadPrevious = qemuUpdate.hadPrevious
+			state.QEMUCurrent = qemuUpdate.current
+			state.QEMUVersion = qemuUpdate.previousVersion
+		}
 	}
-	if err := saveUpgradeRecovery(exe, state); err != nil {
-		return fatalf("save rollback: %v", err)
+	if !*noBackup {
+		if err := saveUpgradeRecovery(exe, state); err != nil {
+			return fatalf("save rollback: %v", err)
+		}
 	}
 	if err := prepareDaemonForRuntimeChange(runtime.GOOS, daemonRunning, anyRunning, *noRestart, qemuUpdate != nil, func() int { return CmdDaemon([]string{"stop"}) }); err != nil {
 		return fatalf("%v", err)
@@ -205,21 +212,38 @@ func CmdUpgrade(args []string) int {
 		return fatalf("replace %s: %v", exe, err)
 	}
 	if err := qemuUpdate.Activate(); err != nil {
+		if *noBackup {
+			return fatalf("activate QEMU runtime: %v", err)
+		}
 		return fatalf("activate QEMU runtime: %v; run `pvm upgrade --rollback -y` to restore both components", err)
 	}
+	hint := "; rollback: pvm upgrade --rollback -y"
+	if *noBackup {
+		hint = " (no rollback backup kept)"
+	}
 	if *noRestart {
-		fmt.Printf("upgraded to %s; restart the daemon to use it: pvm daemon restart; rollback: pvm upgrade --rollback -y\n", tag)
+		fmt.Printf("upgraded to %s; restart the daemon to use it: pvm daemon restart%s\n", tag, hint)
 		return 0
 	}
 	if !daemonRunning {
-		fmt.Printf("upgraded to %s; daemon was not running; rollback: pvm upgrade --rollback -y\n", tag)
+		fmt.Printf("upgraded to %s; daemon was not running%s\n", tag, hint)
 		return 0
 	}
 	if err := restoreUpgradeVMs(running, func() int { return CmdDaemon([]string{"restart"}) }, func(name string) int { return CmdStart([]string{name}) }); err != nil {
+		if *noBackup {
+			return fatalf("upgraded to %s but %v; retry with `pvm daemon restart` and `pvm start <vm>`", tag, err)
+		}
 		return fatalf("upgraded to %s but %v; run `pvm upgrade --rollback -y` to restore the saved binary and VM list", tag, err)
 	}
-	fmt.Printf("upgraded to %s; daemon restarted and running VMs restored; rollback: pvm upgrade --rollback -y\n", tag)
+	fmt.Printf("upgraded to %s; daemon restarted and running VMs restored%s\n", tag, hint)
 	return 0
+}
+
+func upgradeConfirmPrompt(cur, tag string, noBackup bool) string {
+	if noBackup {
+		return fmt.Sprintf("upgrade pvm %s -> %s without keeping a rollback backup?", cur, tag)
+	}
+	return fmt.Sprintf("upgrade pvm %s -> %s?", cur, tag)
 }
 
 var releaseTagPattern = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$`)
@@ -318,6 +342,9 @@ func restoreUpgradeVMs(names []string, restart func() int, start func(string) in
 
 func rollbackUpgrade(exe string, noRestart, yes bool) int {
 	raw, err := os.ReadFile(exe + ".upgrade.json")
+	if os.IsNotExist(err) {
+		return fatalf("no rollback backup found (upgrades run with --no-backup do not keep one)")
+	}
 	if err != nil {
 		return fatalf("read rollback metadata: %v", err)
 	}
