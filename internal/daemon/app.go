@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/huangzheng2016/pvm/internal/apps"
 	"github.com/huangzheng2016/pvm/internal/fsutil"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/vm"
@@ -76,6 +77,8 @@ type appState struct {
 	// AudioSilence is skip (the default: nothing is sent while the VM plays
 	// nothing) or send.
 	AudioSilence string `json:"audio_silence,omitempty"`
+	// Installed are the catalog apps `pvm app install` put into the VM.
+	Installed []string `json:"installed,omitempty"`
 	// RenderCPUs is how many vCPUs the renderers of a Chromium app may
 	// use; nil is defaultRenderCPUs and 0 is no limit.
 	RenderCPUs *int `json:"render_cpus,omitempty"`
@@ -265,6 +268,9 @@ type appHost struct {
 	fwd     map[string]*streamForward
 	pending map[string]time.Time // last client start per VM
 	locks   sync.Map             // vm name -> *sync.Mutex
+	// vm name -> *sync.Mutex; serialises catalog installs without
+	// keeping the app lock, and so the app list, for a script's length
+	installs sync.Map
 }
 
 func (s *Server) appLock(name string) *sync.Mutex {
@@ -1151,6 +1157,10 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 			if kind == "url" {
 				prog = []string{"firefox"}
 			}
+			if id, ok := catalogAppFor(prog[0]); ok {
+				writeErr(w, 400, fmt.Errorf("%s is not installed in %s; install it with `pvm app install %s %s`", prog[0], spec.Name, spec.Name, id))
+				return
+			}
 			writeErr(w, 400, fmt.Errorf("%s is not installed in %s; install it first, e.g. `pvm exec %s sudo apt-get install -y %s`", prog[0], spec.Name, spec.Name, path.Base(prog[0])))
 			return
 		}
@@ -1258,18 +1268,39 @@ func (st *appState) hasWebapps() bool {
 	return slices.ContainsFunc(st.Apps, func(a appRecord) bool { return a.Kind == "url" })
 }
 
-// listApps reports a VM's apps. Exited ones are reported once and then
-// dropped from the record.
-func (s *Server) listApps(ctx context.Context, spec *vm.Spec) ([]appView, error) {
+// listApps reports a VM's apps and its installed catalog apps. Exited
+// apps are reported once and then dropped from the record. A running VM
+// is asked which catalog apps it has, so one installed with the image or
+// by hand counts too; a stopped one answers with what was last seen.
+func (s *Server) listApps(ctx context.Context, spec *vm.Spec) ([]appView, []string, error) {
 	lock := s.appLock(spec.Name)
 	lock.Lock()
 	defer lock.Unlock()
 	st, err := s.loadAppState(spec.Name)
-	if err != nil || len(st.Apps) == 0 {
-		return nil, err
+	if err != nil {
+		return nil, nil, err
+	}
+	run, err := s.instance(spec).Running()
+	up := err == nil && run != nil
+	changed := false
+	if up {
+		if out, err := s.guestRunCtx(ctx, spec, catalogProbe(apps.List())); err == nil {
+			if found := catalogFound(out); !slices.Equal(found, st.Installed) {
+				st.Installed, changed = found, true
+			}
+		}
+	}
+	save := func() error {
+		if !changed {
+			return nil
+		}
+		return s.saveAppState(spec.Name, st)
+	}
+	if len(st.Apps) == 0 {
+		return nil, st.Installed, save()
 	}
 	var active map[string]bool
-	if run, err := s.instance(spec).Running(); err == nil && run != nil {
+	if up {
 		active = s.appUnitsActive(ctx, spec, st.Apps)
 	} else {
 		active = map[string]bool{}
@@ -1288,13 +1319,17 @@ func (s *Server) listApps(ctx context.Context, spec *vm.Spec) ([]appView, error)
 	if active != nil {
 		kept := slices.DeleteFunc(slices.Clone(st.Apps), func(a appRecord) bool { return !active[a.ID] })
 		if len(kept) != len(st.Apps) {
-			st.Apps = kept
-			if err := s.saveAppState(spec.Name, st); err != nil {
-				return views, err
-			}
+			st.Apps, changed = kept, true
 		}
 	}
-	return views, nil
+	return views, st.Installed, save()
+}
+
+// appListResponse is the answer of the app list routes. Installed maps a
+// VM to its installed catalog apps; a VM without any is absent.
+type appListResponse struct {
+	Apps      []appView           `json:"apps"`
+	Installed map[string][]string `json:"installed"`
 }
 
 func (s *Server) handleAppList(w http.ResponseWriter, r *http.Request) {
@@ -1322,16 +1357,19 @@ func (s *Server) handleAppList(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	views := []appView{}
+	out := appListResponse{Apps: []appView{}, Installed: map[string][]string{}}
 	for _, spec := range specs {
-		v, err := s.listApps(ctx, spec)
+		v, installed, err := s.listApps(ctx, spec)
 		if err != nil {
 			writeErr(w, 500, err)
 			return
 		}
-		views = append(views, v...)
+		out.Apps = append(out.Apps, v...)
+		if len(installed) > 0 {
+			out.Installed[spec.Name] = installed
+		}
 	}
-	writeJSON(w, 200, views)
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) handleAppStop(w http.ResponseWriter, r *http.Request) {

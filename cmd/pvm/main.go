@@ -32,6 +32,7 @@ vm:
   app           show one vm app as a host window (xpra): pvm app [dev1] -- gedit | pvm app [dev1] https://example.com
                 [--name ID] [--kiosk] [--no-attach] [--yes]; pvm app ls [vm] | stop [dev1] <id>|--all | attach [dev1]
                 pvm app config [dev1] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both] [--motion default|system|reduce|full]
+                pvm app catalog | pvm app install [dev1] <id>... [--yes]: install built-in catalog apps in the vm
   default       show or set the default vm: pvm default [<vm>|--clear]; pvm image default [<distro:version>|--clear]
   autostart     vms that start when the daemon starts at login: pvm autostart [<vm> on|off]
   power         schedule vms by load (windows): pvm power [auto|off]; idle vms run in eco on efficiency

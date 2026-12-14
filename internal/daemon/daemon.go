@@ -401,6 +401,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /v1/vms/{name}/apps/config", s.handleAppConfigGet)
 	mux.HandleFunc("PUT /v1/vms/{name}/apps/config", s.handleAppConfig)
 	mux.HandleFunc("POST /v1/vms/{name}/apps/prepare", s.handleAppPrepare)
+	mux.HandleFunc("GET /v1/apps/catalog", s.handleAppCatalog)
+	mux.HandleFunc("POST /v1/vms/{name}/apps/install", s.handleAppInstall)
 	mux.HandleFunc("GET /v1/vms/{name}/console", s.handleConsole)
 	mux.HandleFunc("GET /v1/vms/{name}/stream", s.handleStream)
 	mux.HandleFunc("GET /v1/vms/{name}/audit", s.handleVMAudit)

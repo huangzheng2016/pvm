@@ -61,6 +61,12 @@ The Secret Service keyring of the app display is set per VM with `pvm app config
 - `host`: the VM's `login` keyring is encrypted with a random password that pvm keeps on the host, in `keyring.secret` in the VM's app directory under `~/.pvm`, and sends over SSH stdin to unlock the keyring before any app starts. The secrets in the VM, such as Claude Desktop's sign-in, are encrypted at rest. Anyone who can read the host's `~/.pvm` can read the password. While the keyring is unlocked, the VM user and root in the VM can read its secrets. pvm never replaces the password, and never changes a keyring that has a password pvm did not set: `pvm app` then refuses to start apps.
 - Before this setting, pvm kept an unencrypted `login` keyring with an empty password. A VM with no setting that still has it gets the `host` password the next time an app starts, which keeps its secrets.
 
+`pvm app install` runs an install script as root inside the VM through the guest agent:
+
+- The scripts are built into the pvm binary, one per app in the catalog that `pvm app catalog` lists. The daemon accepts only catalog ids and takes no script, path or URL from the caller.
+- Every download happens inside the VM and leaves through the VM's route and exit, under the same kill-switch as its other traffic; the host daemon downloads nothing.
+- Claude Code and Claude Desktop come from Anthropic's APT repositories, and the script refuses a signing key whose fingerprint differs from the pinned one. Codex has no signed repository: its installer is fetched from the vendor over HTTPS and run as the VM user, so that install rests on TLS and the installer's own checksum check.
+
 ## Shared files and cache consistency
 
 What is shared by default:

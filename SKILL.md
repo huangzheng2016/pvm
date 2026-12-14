@@ -164,6 +164,8 @@ pvm app ls [dev1]
 pvm app attach dev1                         # reopen the windows after closing the Xpra client
 pvm app stop dev1 notes                     # or --all
 pvm app config dev1 --clipboard both --drop on --audio both
+pvm app catalog                             # built-in apps: ID NAME SOURCE WINDOW DESCRIPTION
+pvm app install dev1 claude-code codex      # install catalog apps in the VM
 ```
 
 - Uses Xpra: one Xpra server per VM runs as the VM user, and each app is a window on it. The page or program runs in the VM, so cookies, fingerprint and egress stay with the VM and its route; the host only shows pixels.
@@ -182,6 +184,13 @@ pvm app config dev1 --clipboard both --drop on --audio both
 - `--scale 1.25|1.5|2` has the VM draw its windows at fewer pixels and the host client enlarge them, 1 by default: faster drawing, softer text of the same size. Open windows keep their size on the host.
 - The first app in a VM also installs what came after its Xpra: the audio server, `gtk3-nocsd`, and Noto fonts for all major scripts and color emoji, so VMs baked earlier stop showing boxes. Restart apps that were running to pick up new fonts.
 - The command must be installed in the VM; `pvm app` does not install it. Window titles end in `[dev1]`.
+- `pvm app install [<vm>] <id>...` installs apps from the built-in catalog that `pvm app catalog` lists: `claude-code`, `codex`, `claude-desktop` and `firefox`, each the vendor's official Linux build. Images already have Firefox; the entry installs it into a VM that lacks it, and on an Ubuntu VM from an image that pinned Mozilla's deb it removes that pin and repository and switches to Ubuntu's snap, which unattended-upgrades would otherwise swap in and out.
+  - The first word is the VM unless it is a catalog id. Without a VM the usual default applies, and `--yes` starts a stopped VM without asking.
+  - Each app has an install script built into pvm. It runs as root inside the VM through the guest agent, and its output is shown on stderr. There is no way to pass your own script.
+  - Downloads happen inside the VM and leave through the VM's route and exit; the host downloads nothing. Claude Code and Claude Desktop come from Anthropic's APT repositories, whose signing key is pinned by fingerprint; Codex comes from OpenAI's install script over HTTPS and goes into the VM user's home directory, with a link at `/usr/local/bin/codex`; Firefox comes from the distribution: Ubuntu's package installs the snap from the Snap Store, and Debian's is firefox-esr.
+  - Apps install one after another, each within 15 minutes. The first failure stops the command with a non-zero exit and names the app and the ones not attempted; apps installed before it stay installed and recorded. Running it again is safe: an installed app is left as it is.
+  - A window app (`claude-desktop`, `firefox`) also gets the Xpra app support first. Start it with `pvm app dev1 -- claude-desktop`; terminal apps run in `pvm ssh`.
+  - `pvm app ls` lists running apps and then, per VM, the catalog apps it has. A running VM is asked which catalog commands it has, so an app installed with the image or by hand counts too; a stopped VM shows what was last seen.
 - A command starts in the VM user's home directory.
 - GTK programs run with `gtk3-nocsd` preloaded, so their title bar and minimize, maximize and close buttons come from the host, like Firefox's. On Windows hosts, programs that draw their own frame, such as Electron apps, get the host's frame too, above their own top bar.
 - Chromium-based programs, recognized by `v8_context_snapshot.bin` next to the binary (Electron apps such as Claude Desktop and VS Code, and Chrome), draw as `--gpu` says, for apps started afterwards:

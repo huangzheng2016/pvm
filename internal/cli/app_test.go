@@ -1,10 +1,14 @@
 package cli
 
 import (
+	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -27,6 +31,41 @@ func TestFlagsFirstLeavesBoolFlagsAlone(t *testing.T) {
 	}
 }
 
+func TestSplitInstallArgs(t *testing.T) {
+	catalog := []catalogApp{{ID: "claude-code"}, {ID: "codex"}, {ID: "claude-desktop", Window: true}}
+	for _, tc := range []struct {
+		args    []string
+		vm      string
+		ids     []string
+		wantErr string
+	}{
+		{args: []string{"codex"}, ids: []string{"codex"}},
+		{args: []string{"codex", "claude-code"}, ids: []string{"codex", "claude-code"}},
+		{args: []string{"dev1", "codex"}, vm: "dev1", ids: []string{"codex"}},
+		{args: []string{"dev1", "claude-desktop", "codex"}, vm: "dev1", ids: []string{"claude-desktop", "codex"}},
+		{args: nil, wantErr: "usage: pvm app install"},
+		{args: []string{"dev1"}, wantErr: `unknown app "dev1"`},
+		{args: []string{"dev1", "gedit"}, wantErr: `unknown app "gedit"`},
+		{args: []string{"codex", "dev1"}, wantErr: `unknown app "dev1"`},
+	} {
+		vm, list, err := splitInstallArgs(tc.args, catalog)
+		if tc.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%q: error = %v, want %q", tc.args, err, tc.wantErr)
+			}
+			continue
+		}
+		var ids []string
+		for _, a := range list {
+			ids = append(ids, a.ID)
+		}
+		if err != nil || vm != tc.vm || !slices.Equal(ids, tc.ids) {
+			t.Errorf("%q: got %q %v, %v; want %q %v", tc.args, vm, ids, err, tc.vm, tc.ids)
+		}
+	}
+}
+
+// captureStderr runs fn with os.Stderr redirected and returns what it wrote.
 func captureStderr(t *testing.T, fn func()) string {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -45,6 +84,102 @@ func captureStderr(t *testing.T, fn func()) string {
 
 // `pvm app install` sends one request per app, prepares a window app
 // first, prints the script output and stops at the first failure.
+func TestAppInstallAndList(t *testing.T) {
+	var reqs []string
+	fakeVMDaemonWith(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/v1/apps/catalog":
+			fmt.Fprint(w, `[{"id":"claude-desktop","name":"Claude Desktop","description":"desktop app","source":"official","window":true},
+				{"id":"codex","name":"Codex CLI","description":"coding agent","source":"official","window":false},
+				{"id":"claude-code","name":"Claude Code","description":"coding agent","source":"official","window":false}]`)
+		case "/v1/vms/dev1/apps/prepare":
+			reqs = append(reqs, "prepare")
+			fmt.Fprintln(w, `{"done":true}`)
+		case "/v1/vms/dev1/apps/install":
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			reqs = append(reqs, "install "+strings.Join(body.IDs, ","))
+			id := body.IDs[0]
+			fmt.Fprintf(w, `{"app":%q,"state":"installing"}`+"\n"+`{"app":%q,"out":"line from %s"}`+"\n", id, id, id)
+			if id == "codex" {
+				fmt.Fprintln(w, `{"done":true,"error":"install codex in dev1: the install script failed with exit status 1"}`)
+			} else {
+				fmt.Fprintf(w, `{"app":%q,"state":"installed"}`+"\n"+`{"done":true,"installed":[%q]}`+"\n", id, id)
+			}
+		case "/v1/apps":
+			fmt.Fprint(w, `{"apps":[{"vm":"dev1","id":"gedit","kind":"cmd","argv":["gedit"],"state":"running"}],"installed":{"dev2":["codex"],"dev1":["claude-code","claude-desktop"]}}`)
+		default:
+			return false
+		}
+		return true
+	}, "dev1")
+	t.Chdir(t.TempDir())
+
+	var code int
+	var out string
+	errOut := captureStderr(t, func() {
+		code, out = captureStdout(t, func() int { return CmdApp([]string{"install", "dev1", "claude-desktop", "codex", "claude-code"}) })
+	})
+	if code != 1 || out != "installed claude-desktop in dev1\n" {
+		t.Errorf("install: exit %d, stdout %q", code, out)
+	}
+	if want := []string{"prepare", "install claude-desktop", "install codex"}; !slices.Equal(reqs, want) {
+		t.Errorf("requests = %v, want %v", reqs, want)
+	}
+	for _, want := range []string{
+		"installing claude-desktop in dev1...\n        | line from claude-desktop\n",
+		"        | line from codex\n",
+		"pvm: install codex in dev1: the install script failed with exit status 1; not attempted: claude-code\n",
+	} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, errOut)
+		}
+	}
+
+	reqs = nil
+	errOut = captureStderr(t, func() {
+		code, out = captureStdout(t, func() int { return CmdApp([]string{"install", "dev1", "claude-code"}) })
+	})
+	if code != 0 || out != "installed claude-code in dev1\n" || !slices.Equal(reqs, []string{"install claude-code"}) {
+		t.Errorf("install with a vm: exit %d, stdout %q, requests %v\n%s", code, out, reqs, errOut)
+	}
+
+	reqs = nil
+	errOut = captureStderr(t, func() {
+		code, _ = captureStdout(t, func() int { return CmdApp([]string{"install", "gedit"}) })
+	})
+	if code != 1 || len(reqs) != 0 || !strings.Contains(errOut, `unknown app "gedit"; see `+"`pvm app catalog`") {
+		t.Errorf("unknown app: exit %d, requests %v, stderr %s", code, reqs, errOut)
+	}
+
+	code, out = captureStdout(t, func() int { return CmdApp([]string{"catalog"}) })
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if code != 0 || len(lines) != 4 || !slices.Equal(strings.Fields(lines[0]), []string{"ID", "NAME", "SOURCE", "WINDOW", "DESCRIPTION"}) ||
+		!slices.Equal(strings.Fields(lines[1]), []string{"claude-desktop", "Claude", "Desktop", "official", "yes", "desktop", "app"}) ||
+		!slices.Equal(strings.Fields(lines[2]), []string{"codex", "Codex", "CLI", "official", "no", "coding", "agent"}) {
+		t.Errorf("catalog: exit %d\n%s", code, out)
+	}
+
+	code, out = captureStdout(t, func() int { return CmdApp([]string{"ls"}) })
+	var rows [][]string
+	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+		rows = append(rows, strings.Fields(l))
+	}
+	want := [][]string{{"VM", "ID", "STATE", "RUNS"}, {"dev1", "gedit", "running", "gedit"}, nil, {"VM", "INSTALLED"}, {"dev1", "claude-code,", "claude-desktop"}, {"dev2", "codex"}}
+	if code != 0 || len(rows) != len(want) {
+		t.Fatalf("ls: exit %d\n%s", code, out)
+	}
+	for i := range want {
+		if !slices.Equal(rows[i], want[i]) {
+			t.Errorf("ls row %d = %q, want %q", i, rows[i], want[i])
+		}
+	}
+}
+
 func TestXpraClientEnv(t *testing.T) {
 	for _, tt := range []struct {
 		goos  string

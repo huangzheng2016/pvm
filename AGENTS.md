@@ -37,6 +37,7 @@
 - `internal/tunnel`: UDP/TCP 两种传输的 WireGuard device 封装。
 - `internal/agent`: guest 内 exec agent 和并发会话。
 - `internal/stream`: `pvm.stream` virtio-serial 通道上的二进制多路流，只能由宿主发起。
+- `internal/apps`: `pvm app install` 的内置应用目录，每个应用一个目录（`app.yaml` + `install.sh`）。
 - `internal/workspace`: 宿主目录与单个 VM 之间的工作区（mount/sync/copy）及其存储。
 - `internal/config`: `~/.pvm/config.yaml` 的读取和校验，未知键直接报错。
 - `internal/assets`: 内嵌资产解包和 SHA256 校验；仅 `-tags embedassets` 编入。
