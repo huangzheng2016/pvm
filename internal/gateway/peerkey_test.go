@@ -3,6 +3,7 @@ package gateway
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/huangzheng2016/pvm/internal/tunnel"
@@ -28,7 +29,8 @@ func TestLoadOrCreatePeerKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows has no Unix permission bits
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("key mode = %o", info.Mode().Perm())
 	}
 	if _, err := loadOrCreatePeerKey(dir, "../bad"); err == nil {

@@ -56,11 +56,20 @@ const (
 	rulePrefVMDirect       = 102  // direct VM -> main (cluster-default override)
 	rulePrefClusterDefault = 103  // cluster cidr -> default exit table
 	fwMarkBase             = 0x99 // exit idx i uses mark fwMarkBase+i, table 100+i
-	ruleTableBase          = 100
-	exitPeerKeyDir         = "/etc/pvm/exit-keys"
-	exitProbeTimeout       = 5 * time.Second
-	watchdogPeriod         = 10 * time.Second
-	watchdogMaxDown        = 2 // consecutive failed probes before re-enroll
+	// mihomoMark is MarkForExit's answer for an up gateway-local Mihomo
+	// exit: a loopback dial with no tunnel mark.
+	mihomoMark    = 0
+	ruleTableBase = 100
+	// unroutedIdx stands for a route target with no tunnel (noexit, an
+	// exit not in the config): its table, ruleTableBase-1, holds only the
+	// blackhole every exit table falls back to.
+	unroutedIdx = -1
+	// blackholeMetric ranks the fallback below any tunnel's default route.
+	blackholeMetric  = "4294967295"
+	exitPeerKeyDir   = "/etc/pvm/exit-keys"
+	exitProbeTimeout = 5 * time.Second
+	watchdogPeriod   = 10 * time.Second
+	watchdogMaxDown  = 2 // consecutive failed probes before re-enroll
 )
 
 var exitProbeDial = func(ctx context.Context, network, address string, mark int) (net.Conn, error) {
@@ -137,6 +146,9 @@ type exitTunnel struct {
 	// response (domain-connect/speed target); it cannot be derived from
 	// tunIP because the tunnel subnet is a /16.
 	serverTunIP string
+	// onServer reports serverTunIP once the tunnel is up, so the nft
+	// exemption for in-tunnel probes follows re-enrolls.
+	onServer func(ip string)
 
 	policyBlocked   bool
 	lastPolicyCheck time.Time
@@ -190,6 +202,7 @@ type exitManager struct {
 	onEvict         func(ip string)
 	onPrivateBypass func(ip string)
 	onPrivateEvict  func(ip string)
+	onTunnelServer  func(ip string)
 }
 
 const (
@@ -252,6 +265,17 @@ func (m *exitManager) Sync(exits map[string]ExitDef, vmExits map[string]string, 
 		}
 	}
 
+	// Every exit table, and the unrouted one, ends in a blackhole: a table
+	// whose tunnel is not up (enrolling, reconnecting, torn down for a
+	// rebuild) or that never gets one (mihomo, noexit) must drop its
+	// traffic, not fall through to the next rule, which would send it out
+	// through the cluster default exit or the uplink.
+	for idx := unroutedIdx; idx < len(names); idx++ {
+		if err := ipRoute("replace", "blackhole", "default", "metric", blackholeMetric, "table", strconv.Itoa(ruleTableBase+idx)); err != nil {
+			log.Printf("exit: blackhole fallback for table %d: %v", ruleTableBase+idx, err)
+		}
+	}
+
 	// desired rule state
 	wantVM := map[string]int{}
 	wantDirect := map[string]bool{}
@@ -267,9 +291,9 @@ func (m *exitManager) Sync(exits map[string]ExitDef, vmExits map[string]string, 
 		if exitName == "" {
 			continue
 		}
-		if idx := exitIndex(names, exitName); idx >= 0 {
-			wantVM[ip] = idx
-		}
+		// an exit not in the config (noexit, removed) gets the unrouted
+		// table rather than no rule, which would mean the default exit
+		wantVM[ip] = exitIndex(names, exitName)
 	}
 	wantCIDR := map[string]int{}
 	for _, c := range proxiedCIDRs {
@@ -278,16 +302,12 @@ func (m *exitManager) Sync(exits map[string]ExitDef, vmExits map[string]string, 
 		if !ok {
 			continue
 		}
-		if idx := exitIndex(names, exitName); idx >= 0 {
-			wantCIDR[cidr] = idx
-		}
+		wantCIDR[cidr] = exitIndex(names, exitName)
 	}
-	defIdx := -1
-	if defaultExit != "" {
-		defIdx = exitIndex(names, defaultExit)
-	}
+	defIdx := unroutedIdx
 	wantCluster := ""
-	if defIdx >= 0 {
+	if defaultExit != "" && defaultExit != "direct" {
+		defIdx = exitIndex(names, defaultExit)
 		wantCluster = clusterCIDR
 	}
 	wantBypass := map[string]bool{}
@@ -475,6 +495,23 @@ func (m *exitManager) BypassList() []string {
 
 // PrivateBypassList snapshots the private/reserved destinations explicitly
 // permitted past blocked_direct4.
+// TunnelServerList returns the in-tunnel server addresses of the tunnels
+// that are up, for the nft exit_servers4 set.
+func (m *exitManager) TunnelServerList() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for _, t := range m.tuns {
+		t.mu.RLock()
+		if t.dev != nil && t.serverTunIP != "" {
+			out = append(out, t.serverTunIP)
+		}
+		t.mu.RUnlock()
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (m *exitManager) PrivateBypassList() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -561,7 +598,7 @@ func (m *exitManager) reconcileDefaultLocked(wantDirect map[string]bool, wantClu
 		}
 	}
 	wantTable := ""
-	if defIdx >= 0 {
+	if wantCluster != "" {
 		wantTable = strconv.Itoa(ruleTableBase + defIdx)
 	}
 	if m.cluster != "" && (wantCluster == "" || m.cluster != wantCluster || m.clusterTable != wantTable) {
@@ -586,7 +623,7 @@ func (m *exitManager) ensureLocked(name string, def ExitDef, idx int) {
 		// the indexes): rebuild so ifname/mark/table match the rules.
 		m.teardownLocked(t, !sameExitPeer(t.def, def))
 	}
-	t := &exitTunnel{name: name, def: def, idx: idx, stop: make(chan struct{}), done: make(chan struct{})}
+	t := &exitTunnel{name: name, def: def, idx: idx, stop: make(chan struct{}), done: make(chan struct{}), onServer: m.onTunnelServer}
 	m.tuns[name] = t
 	go m.runTunnel(t)
 }
@@ -759,6 +796,9 @@ persistent_keepalive_interval=25
 	t.dev, t.td, t.tunIP = dev, td, resp.tunnelIP
 	t.serverTunIP, t.server = resp.serverIP, server
 	t.mu.Unlock()
+	if t.onServer != nil && resp.serverIP != "" {
+		t.onServer(resp.serverIP)
+	}
 	log.Printf("exit %s: tunnel up on %s (%s, tunnel ip %s, mtu %d)", t.name, ifName, t.def.Transport, resp.tunnelIP, mtu)
 	return nil
 }
@@ -936,7 +976,7 @@ func (m *exitManager) MarkForExit(name string) int {
 	defer m.mu.Unlock()
 	if port := m.mihomoPorts[name]; port > 0 {
 		if m.mihomoUp[name] {
-			return 0 // loopback dial to gateway-local Mihomo; no tunnel mark
+			return mihomoMark
 		}
 		return -1
 	}

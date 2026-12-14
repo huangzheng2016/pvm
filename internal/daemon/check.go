@@ -105,30 +105,50 @@ func (s *Server) checkPath(name string) string {
 }
 
 func (s *Server) handleExitProbe(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	cl := s.Clusters.Get(1)
-	if cl == nil {
-		writeErr(w, 409, fmt.Errorf("no cluster yet; create a VM first"))
-		return
-	}
-	gw, err := s.getSpec(cl.Gateway)
-	if err != nil {
-		writeErr(w, 404, err)
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	out, err := s.sshRunCtx(ctx, gw, s.gatewayBinCmd("__probe-exit", "--exit", name, "--geo"))
+	res, err := s.probeExitEgress(ctx, r.PathValue("name"))
 	if err != nil {
-		writeErr(w, 502, fmt.Errorf("probe exit %s: %w", name, err))
-		return
-	}
-	var res gateway.ExitProbeResult
-	if err := json.Unmarshal([]byte(out), &res); err != nil {
-		writeErr(w, 502, err)
+		code := 502
+		var ae *APIError
+		if errors.As(err, &ae) {
+			code = ae.HTTPStatus
+		}
+		writeErr(w, code, err)
 		return
 	}
 	writeJSON(w, 200, res)
+}
+
+// probeExitEgress samples the public IP and geo of an exit from the
+// gateway, through that exit. The gateway holds only the exits something
+// routes through, so an exit nothing uses yet cannot be probed.
+func (s *Server) probeExitEgress(ctx context.Context, name string) (*gateway.ExitProbeResult, error) {
+	cl := s.Clusters.Get(1)
+	if cl == nil {
+		return nil, &APIError{Message: "no cluster yet; create a VM first", Code: "no_cluster", HTTPStatus: 409}
+	}
+	if !referencedExits(cl)[name] {
+		return nil, &APIError{
+			Message:    fmt.Sprintf("no VM routes through %s yet, so the gateway has no tunnel to it", name),
+			Code:       "exit_not_routed",
+			NextAction: fmt.Sprintf("pvm route dev1 --via %s, then pvm exit test %s", name, name),
+			HTTPStatus: 409,
+		}
+	}
+	gw, err := s.getSpec(cl.Gateway)
+	if err != nil {
+		return nil, &APIError{Message: err.Error(), Code: "vm_not_found", HTTPStatus: 404}
+	}
+	out, err := s.sshRunCtx(ctx, gw, s.gatewayBinCmd("__probe-exit", "--exit", name, "--geo"))
+	if err != nil {
+		return nil, fmt.Errorf("probe exit %s: %w", name, err)
+	}
+	var res gateway.ExitProbeResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 func (s *Server) handleVMCheck(w http.ResponseWriter, r *http.Request) {
@@ -205,8 +225,10 @@ func (s *Server) runVMCheck(ctx context.Context, spec *vm.Spec) (*netcheck.Repor
 		effectiveExit = cl.DefaultExit
 	}
 	if effectiveExit == "" {
-		effectiveExit = "direct"
+		effectiveExit = exit.RouteDirect
 	}
+	// A noexit VM has no exit to sample: the check is that nothing leaves.
+	noExit := effectiveExit == exit.RouteNoExit
 
 	before, errBefore := readGatewayCounters(ctx, s, gw)
 	out, code, err := s.runGuestCapture(ctx, spec.Name, []string{"python3", "-c", guestCheckScript}, "", 25)
@@ -225,13 +247,15 @@ func (s *Server) runVMCheck(ctx context.Context, spec *vm.Spec) (*netcheck.Repor
 	var gwProbe gateway.ExitProbeResult
 	var probeErr error
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	pOut, err := s.sshRunCtx(probeCtx, gw, s.gatewayBinCmd("__probe-exit", "--exit", effectiveExit, "--geo"))
-	cancel()
-	if err != nil {
-		probeErr = err
-	} else if err := json.Unmarshal([]byte(pOut), &gwProbe); err != nil {
-		probeErr = err
+	if !noExit {
+		pOut, err := s.sshRunCtx(probeCtx, gw, s.gatewayBinCmd("__probe-exit", "--exit", effectiveExit, "--geo"))
+		if err != nil {
+			probeErr = err
+		} else if err := json.Unmarshal([]byte(pOut), &gwProbe); err != nil {
+			probeErr = err
+		}
 	}
+	cancel()
 
 	rep := netcheck.NewReport(spec.Name, g.BootID, routeHash)
 	now := time.Now().UTC()
@@ -267,6 +291,9 @@ func (s *Server) runVMCheck(ctx context.Context, spec *vm.Spec) (*netcheck.Repor
 		switch {
 		case guestState == "connected":
 			add(id, title, netcheck.StateFailed, ev, remedy)
+		case noExit:
+			// the noexit drop comes before the counted ones
+			add(id, title, netcheck.StatePassed, ev+" (noexit blocks all egress)", "")
 		case delta > 0:
 			add(id, title, netcheck.StatePassed, ev, "")
 		default:
@@ -288,13 +315,17 @@ func (s *Server) runVMCheck(ctx context.Context, spec *vm.Spec) (*netcheck.Repor
 	guestIP := net.ParseIP(g.ExitIP)
 	guestOK := guestIP != nil && guestIP.To4() != nil && !exit.IsBlockedEgressIP(guestIP)
 	switch {
+	case noExit && guestOK:
+		add("egress_blocked", "noexit VM has no external egress", netcheck.StateFailed, "guest reached the internet as "+g.ExitIP, "guest traffic escaped noexit; stop the VM and report it")
+	case noExit:
+		add("egress_blocked", "noexit VM has no external egress", netcheck.StatePassed, "guest sample="+g.ExitIP, "")
 	case probeErr != nil:
 		add("exit_consistency", "Guest and gateway exit IP sampling agree", netcheck.StateUnknown, "gateway probe error: "+probeErr.Error(), "check gateway connectivity")
 	case !guestOK:
 		add("exit_consistency", "Guest and gateway exit IP sampling agree", netcheck.StateUnknown, "guest sample="+g.ExitIP+" gateway="+gwProbe.IP, "check guest outbound connectivity")
 	case gwProbe.Geo != nil && strings.EqualFold(gwProbe.Geo.CountryCode, "CN"):
 		add("exit_consistency", "Guest and gateway exit IP sampling agree", netcheck.StateFailed, "mainland China exit detected ("+gwProbe.IP+")", "select a non-mainland exit")
-	case effectiveExit != "direct" && guestIP.String() != gwProbe.IP:
+	case effectiveExit != exit.RouteDirect && guestIP.String() != gwProbe.IP:
 		add("exit_consistency", "Guest and gateway exit IP sampling agree", netcheck.StateFailed, fmt.Sprintf("guest=%s gateway=%s via %s", g.ExitIP, gwProbe.IP, effectiveExit), "guest traffic bypassed the selected exit")
 	default:
 		ev := fmt.Sprintf("guest=%s gateway=%s via=%s", g.ExitIP, gwProbe.IP, effectiveExit)

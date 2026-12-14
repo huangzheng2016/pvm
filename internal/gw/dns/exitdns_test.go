@@ -317,3 +317,36 @@ func TestDirectCIDRPTRUsesUpstream(t *testing.T) {
 		t.Fatal("direct CIDR PTR did not use the direct upstream")
 	}
 }
+
+// A VM with no egress (paused, noexit) must not get a rule-matched name
+// looked up on the host's resolver; cluster names still answer.
+func TestEgressBlockedSourceNeverGoesUpstream(t *testing.T) {
+	srv, up, eng := newTestServer(t)
+	if err := eng.Add(rules.Rule{Type: rules.DomainSuffix, Pattern: "corp.example", Action: rules.Direct}); err != nil {
+		t.Fatal(err)
+	}
+	srv.SetStatic("gw.pvm.internal", net.ParseIP("192.168.1.1"))
+	stub := &exitStub{ip: net.ParseIP("203.0.113.7"), mode: ExitResolveReal}
+	srv.SetExitDNS(vmExitMap(map[string]string{"100.99.1.10": "noexit"}), stub.resolve)
+	srv.SetEgressBlocked(func(src net.IP) bool { return src.String() == "100.99.1.10" })
+
+	for _, qtype := range []uint16{mdns.TypeA, mdns.TypeTXT} {
+		if resp := queryFrom(t, srv, "git.corp.example", qtype, "100.99.1.10"); resp.Rcode != mdns.RcodeServerFailure {
+			t.Fatalf("qtype %d: blocked source got rcode %d", qtype, resp.Rcode)
+		}
+	}
+	if resp := queryFrom(t, srv, "www.example.com", mdns.TypeA, "100.99.1.10"); resp.Rcode != mdns.RcodeServerFailure {
+		t.Fatalf("blocked source got rcode %d for an unmatched name", resp.Rcode)
+	}
+	if up.queried("git.corp.example.") || stub.called() {
+		t.Fatal("a blocked source's query reached a resolver")
+	}
+	resp := queryFrom(t, srv, "gw.pvm.internal", mdns.TypeA, "100.99.1.10")
+	if len(resp.Answer) != 1 || resp.Answer[0].(*mdns.A).A.String() != "192.168.1.1" {
+		t.Fatalf("cluster names must still answer: %+v", resp.Answer)
+	}
+	// another VM is unaffected
+	if resp := queryFrom(t, srv, "git.corp.example", mdns.TypeA, "100.99.1.11"); len(resp.Answer) != 1 {
+		t.Fatalf("an unblocked VM lost its direct rule: %+v", resp)
+	}
+}

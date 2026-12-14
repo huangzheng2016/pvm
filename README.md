@@ -100,34 +100,27 @@ pvm route dev1 --via my-warp
 
 ## Features
 
-### Fail-closed exit routing
+### Exit routing that fails closed
 
-Register a VPS exit and route the whole VM through it. TCP, UDP and ICMP go through WireGuard over UDP or TCP, and if the tunnel goes down, traffic is dropped instead of falling back to the host's connection.
+Register an exit and route the whole VM through it. TCP, UDP and ICMP go through WireGuard over UDP or TCP. If the tunnel goes down, traffic is dropped, never sent through the host.
 
 ```bash
-pvm exit add my-exit --server vps.example.com:18443 --token YOUR_TOKEN
+pvm exit add my-exit --server vps.example.com:18443 --token YOUR_TOKEN   # your own VPS
+pvm exit add-warp my-warp                                                # Cloudflare WARP, nothing to deploy
+pvm exit import my-sub --file clash.yaml --select NODE                   # a Clash/Mihomo/Surge node
+pvm exit import my-sub --subscription - --select NODE < link.txt         # from a subscription link, updated daily
+pvm exit test my-sub                                                     # each node: reachable, latency, bandwidth
+pvm exit set my-sub --chain RELAY,NODE                                   # switch node or chain
 pvm route dev1 --via my-exit
-pvm ssh dev1 'curl -s ipinfo.io'
-pvm route dev1 --via direct
-```
-
-Or use Cloudflare WARP without deploying a VPS or installing anything in the VM:
-
-```bash
-pvm exit add-warp my-warp
-pvm route dev1 --via my-warp
-```
-
-Route every VM that has no explicit route, and add split-routing rules by domain or network:
-
-```bash
-pvm route default --via my-exit
-pvm route add direct --domain-suffix example.com
-pvm route add proxy --domain-suffix example.com --via my-exit
+pvm route default --via my-exit                       # every VM without its own route
+pvm route dev1 --via noexit                           # no external network; SSH and maps stay up
+pvm route dev1 --via default                          # follow the cluster default again
+pvm route add direct --domain-suffix example.com      # split routing
+pvm route add proxy --domain-suffix example.net --via noexit   # block a domain for every VM
 pvm route ls
 ```
 
-Only explicit direct and internal rules bypass the selected exit. To run your own exit, see [Deploy an exit on a VPS](#deploy-an-exit-on-a-vps).
+`direct`, `noexit` and `default` are route names, not exits, and no exit can take them. Only explicit `direct` and `internal` rules bypass the exit. Direct-routed VMs cannot reach the host LAN unless a rule allows it. To run your own exit, see [Deploy an exit on a VPS](#deploy-an-exit-on-a-vps).
 
 ### Checks and automation
 
@@ -226,28 +219,32 @@ On Windows, a VM can have a virgl GPU (off by default): `pvm create --virgl`, or
 
 ## Deploy an exit on a VPS
 
-Verify the release archive for the VPS architecture and create an owner-only token file, then run the exit agent as a persistent service:
+The VPS runs `pvm-exit`, a server-only binary. One command on your host installs it over SSH, starts it and adds the exit:
 
 ```bash
-pvm exit-agent --listen :18443 --token-file /etc/pvm-exit/token
+pvm exit deploy my-exit --ssh root@vps.example.com
 ```
 
-Then register it on the host with `pvm exit add`. See [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh) for the complete SSH deployment, including a systemd unit, fingerprint verification, speed tests, and rollback.
+SSH authenticates the VPS, so the certificate fingerprint comes with a one-time invite and no token is copied by hand. With a sudo user the system service is installed; `--user-mode` installs a systemd user service with userspace NAT and no root at all; it needs lingering for that user (`sudo loginctl enable-linger USER`, once, by an administrator), or the service stops at logout.
 
-The VPS firewall must accept TCP 18443 (control plane, `--listen`), UDP 18443 (WireGuard over UDP, `--udp-port`) and TCP 18444 (WireGuard over TCP, `--tcp-port`). With the `nft` or `iptables` NAT backend it must also forward traffic from the agent's TUN devices: `pvmexit0` for the UDP transport and `pvmexit1` for the TCP transport (the prefix follows `--tun-prefix`). The agent's own nftables table cannot override a drop elsewhere in the forward path, such as ufw's default `deny (routed)`. In that case `pvm exit test` still passes, because it only probes the agent itself, but VMs routed through the exit cannot open connections to the internet, although ping may still work. With ufw, allow the forwarding, replacing `eth0` with the VPS's internet-facing interface:
+The system service runs as the `pvm-exit` user, with `CAP_NET_ADMIN` and `CAP_NET_RAW` for kernel NAT and no capabilities for userspace NAT. Its settings are in `/etc/pvm-exit/config.yaml`. To set up the VPS yourself instead, use the `.deb` from the release (`sudo apt install ./pvm-exit_<version>_amd64.deb`) or `scripts/install-exit.sh` (it checks the release attestation with `gh`, which needs no GitHub login), then create an invite there:
+
+```bash
+sudo pvm-exit invite laptop        # prints: pvm exit add my-exit --invite pvmx1:...
+```
+
+From a host that reaches the VPS over SSH, `pvm exit invite my-exit laptop` makes the invite there and prints the `pvm exit add` line for the other computer; it remembers the SSH destination of `pvm exit deploy`, or takes `--ssh root@vps.example.com` once, and `--ttl` sets how long the invite lasts (at most 24h).
+
+An invite works once and expires after 15 minutes. It gives the host its own token, which can register peers but not manage the server; `pvm-exit token ls` and `pvm-exit token rm <id>` list and revoke them, and `pvm exit rm` revokes the host's own token once it has no peer left. A VPS deployed with `pvm exit-agent install` by pvm v1.3.x or earlier moves over with `pvm-exit init --migrate` (or `pvm exit deploy ... --migrate`), keeping its token, fingerprint and peers. pvm v1.4.0 no longer has `pvm exit-agent`, so migrate such a VPS before upgrading the pvm on it. [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh) has the details.
+
+The VPS firewall must accept TCP 18443 (control), UDP 18443 (WireGuard over UDP) and TCP 18444 (WireGuard over TCP), and must forward traffic from the `pvmexit0` and `pvmexit1` devices. ufw's default `deny (routed)` blocks that forwarding; allow it, with `eth0` replaced by the internet-facing interface:
 
 ```bash
 ufw route allow in on pvmexit0 out on eth0
 ufw route allow in on pvmexit1 out on eth0
 ```
 
-To connect a phone or laptop with a standard WireGuard client, export a separate client profile from a UDP exit:
-
-```bash
-pvm exit client-config my-exit --output phone.conf
-```
-
-This creates a new client key, enrolls it with the exit agent, writes the config with mode `0600`, and displays a QR code for mobile apps. Run it once per device. Standard clients support UDP only and get a full-tunnel IPv4 VPN, not pvm's gateway DNS or split-routing rules. IPv6 is not tunneled.
+For a phone or laptop with a standard WireGuard client, `pvm exit client-config my-exit --output phone.conf` exports a profile and shows a QR code. Use one profile per device. It is a plain IPv4 full tunnel, without pvm's DNS or split routing.
 
 ## Upgrade
 

@@ -320,17 +320,28 @@ func (d *dcServer) handle(conn net.Conn) {
 		out := append([]byte{status, byte(len(msg) >> 8), byte(len(msg))}, msg...)
 		_, _ = conn.Write(out)
 	}
+	// refuse answers a request whose rest was not read: closing with unread
+	// input sends a reset, which on Windows discards the reply before the
+	// client reads it, so finish writing first and drain what was sent
+	refuse := func(msg string) {
+		reply(1, msg)
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		_, _ = io.Copy(io.Discard, io.LimitReader(conn, dcMaxDomain))
+	}
 	hdr := make([]byte, 4)
 	if _, err := io.ReadFull(conn, hdr); err != nil {
 		return
 	}
 	if hdr[0] != dcVersion || hdr[1] != dcCmdConnect && hdr[1] != dcCmdResolve {
-		reply(1, "bad version/cmd")
+		refuse("bad version/cmd")
 		return
 	}
 	dlen := int(binary.BigEndian.Uint16(hdr[2:4]))
 	if dlen == 0 || dlen > dcMaxDomain {
-		reply(1, "bad domain length")
+		refuse("bad domain length")
 		return
 	}
 	if hdr[1] == dcCmdResolve {

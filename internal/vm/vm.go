@@ -86,6 +86,10 @@ type Spec struct {
 	SMBIOSSerials *SMBIOSSerials `json:"smbios_serials,omitempty"`
 	PrevTZ        string         `json:"prev_tz,omitempty"`
 	PrevLocale    string         `json:"prev_locale,omitempty"`
+	// RegionPending is set when the VM's exit changed while it was
+	// stopped: the timezone/locale of that exit can only be set in a
+	// running guest, so the next start does it before the VM is ready.
+	RegionPending bool `json:"region_pending,omitempty"`
 
 	// Autostart starts the VM when the daemon starts at login (pvm
 	// autostart), in eco until it is ready.

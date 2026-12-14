@@ -33,7 +33,7 @@ func CmdCapabilities(args []string) int {
 			"capabilities", "list", "daemon status", "mount ls", "map ls",
 			"route ls", "route explain", "route pause", "route resume",
 			"route require-check", "image list", "image default", "workspace ls",
-			"workspace status", "exit ls", "exit import", "exit nodes",
+			"workspace status", "exit ls", "exit import", "exit nodes", "exit update",
 			"doctor", "audit", "check", "diag", "dashboard", "ssh-config",
 			"default", "job", "job ls", "create", "start",
 		},

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +132,13 @@ func TestServeSpeedConn(t *testing.T) {
 // ProbeTransport against an in-process userspace server: full enroll,
 // handshake, ping, download, and the intercept-carried speed endpoint.
 func TestProbeInProcessUserspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// exit servers run on Linux only. Here the server runs on Windows
+		// too, and its userspace stack stalls sending a download past
+		// 64 KiB over either transport; a Windows client against a Linux
+		// server downloads 32 MiB over both
+		t.Skip("an exit server on Windows stalls sending a download")
+	}
 	srv := startUserspaceServer(t, "both")
 	fp, err := ProbeFingerprint(srv.ControlAddr())
 	if err != nil {
@@ -139,7 +147,7 @@ func TestProbeInProcessUserspace(t *testing.T) {
 	ctx := t.Context()
 	// small download: this test covers plumbing, and -race slows the
 	// in-process gVisor path ~10x
-	probes := ProbeAll(ctx, srv.ControlAddr(), "test-token", fp, []string{"udp", "tcp"}, 1<<18, 2)
+	probes := ProbeAll(ctx, srv.ControlAddr(), "test-token", fp, "laptop", []string{"udp", "tcp"}, 1<<18, 2)
 	for _, p := range probes {
 		if p.Err != nil {
 			t.Fatalf("%s probe: %v", p.Transport, p.Err)
@@ -156,13 +164,20 @@ func TestProbeInProcessUserspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// a slow probe can use up the probing context; revoking must not need it
 	for _, p := range probes {
 		if p != winner {
-			RevokeProbe(ctx, srv.ControlAddr(), "test-token", fp, p)
+			if err := RevokeProbe(srv.ControlAddr(), "test-token", fp, p); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	if got := len(srv.store.List()); got != 1 {
-		t.Fatalf("peers after revoke = %d, want 1 (winner only)", got)
+	peers := srv.store.List()
+	if len(peers) != 1 {
+		t.Fatalf("peers after revoke = %d, want 1 (winner only)", len(peers))
+	}
+	if peers[0].Hostname != "laptop" {
+		t.Fatalf("winner registered as %q, want the host's name", peers[0].Hostname)
 	}
 }
 

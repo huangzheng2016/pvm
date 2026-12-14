@@ -6,8 +6,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -402,7 +404,7 @@ func BuildMihomoConfig(src *Source, selected string, chain []string, socksPort i
 		"socks-port":          socksPort,
 		"bind-address":        "127.0.0.1",
 		"allow-lan":           false,
-		"mode":                "rules",
+		"mode":                "rule",
 		"log-level":           "warning",
 		"ipv6":                false,
 		"external-controller": "",
@@ -422,4 +424,71 @@ func BuildMihomoConfig(src *Source, selected string, chain []string, socksPort i
 		},
 	}
 	return yaml.Marshal(doc)
+}
+
+// TestPortBase is the first SOCKS port of a node test core. It lies below
+// the ports of the exits' own cores (17890 to 18889), and the daemon runs
+// one test at a time.
+const TestPortBase = 26000
+
+// BuildMihomoTestConfig renders the config of a short-lived core that
+// tests each node of src: a SOCKS listener per node, in the order of
+// src.Names(), from TestPortBase on, and after them one for the chain when
+// chain has more than one hop. Nothing else leaves through the core: a
+// connection no listener names is rejected.
+func BuildMihomoTestConfig(src *Source, chain []string) (cfg []byte, ports int, err error) {
+	if len(src.Proxies) == 0 {
+		return nil, 0, fmt.Errorf("no nodes to test")
+	}
+	byName := map[string]map[string]any{}
+	for _, p := range src.Proxies {
+		byName[p["name"].(string)] = p
+	}
+	proxies := slices.Clone(src.Proxies)
+	var listeners []map[string]any
+	for i, name := range src.Names() {
+		listeners = append(listeners, map[string]any{
+			"name": "pvm-test-" + strconv.Itoa(i), "type": "socks", "listen": "127.0.0.1",
+			"port": TestPortBase + i, "udp": false, "proxy": name,
+		})
+	}
+	if len(chain) > 1 {
+		// copies of the hops, each dialing through the one before it, so
+		// that the nodes themselves are still tested alone
+		prev := ""
+		for i, hop := range chain {
+			p := byName[hop]
+			if p == nil {
+				return nil, 0, fmt.Errorf("chain node %q not found", hop)
+			}
+			cp := maps.Clone(p)
+			cp["name"] = "pvm-test-hop-" + strconv.Itoa(i)
+			if prev != "" {
+				cp["dialer-proxy"] = prev
+			}
+			prev = cp["name"].(string)
+			proxies = append(proxies, cp)
+		}
+		listeners = append(listeners, map[string]any{
+			"name": "pvm-test-chain", "type": "socks", "listen": "127.0.0.1",
+			"port": TestPortBase + len(src.Proxies), "udp": false, "proxy": prev,
+		})
+	}
+	out, err := yaml.Marshal(map[string]any{
+		"allow-lan":           false,
+		"mode":                "rule",
+		"log-level":           "warning",
+		"ipv6":                false,
+		"external-controller": "",
+		"proxies":             proxies,
+		"listeners":           listeners,
+		"rules":               []string{"MATCH,REJECT"},
+		"dns": map[string]any{
+			"enable":             true,
+			"ipv6":               false,
+			"default-nameserver": []string{"1.1.1.1", "8.8.8.8"},
+			"nameserver":         []string{"https://1.1.1.1/dns-query", "https://dns.google/dns-query"},
+		},
+	})
+	return out, len(listeners), err
 }

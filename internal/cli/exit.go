@@ -1,16 +1,16 @@
 package cli
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -22,81 +22,16 @@ import (
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
+// CmdExitAgent reports that the command is gone. A VPS whose systemd unit
+// still runs `pvm exit-agent` after `pvm upgrade` logs this, so journalctl
+// shows the way out.
 func CmdExitAgent(args []string) int {
-	if len(args) > 0 && (args[0] == "install" || args[0] == "uninstall") {
-		return cmdExitAgentService(args[0], args[1:])
-	}
-	fs := newFlagSet("exit-agent", "install|uninstall | --token <tok> [--listen :18443] [--transport both|udp|tcp]")
-	listen := fs.String("listen", ":18443", "control plane TLS listen address")
-	token := fs.String("token", "", "bearer token (prefer --token-file to avoid process arguments)")
-	tokenFile := fs.String("token-file", "", "private file containing the control token")
-	state := fs.String("state", "/var/lib/pvm-exit", "state directory (cert, wg key, peers)")
-	pub := fs.String("public-endpoint", "", "host[:port] announced to clients (default: derive from request)")
-	transports := fs.String("transport", "both", "udp | tcp | both")
-	nat := fs.String("nat", "auto", "nat backend: auto | nft | iptables | userspace")
-	tunPrefix := fs.String("tun-prefix", "pvmexit", "OS TUN name prefix (change when running multiple agents)")
-	subnetBase := fs.Int("subnet-base", 99, "tunnel pools (1-254): udp 10.<base>.0.0/16, tcp 10.<base+1>.0.0/16")
-	status := fs.Bool("status", false, "print the effective nat backend and exit")
-	udpPort := fs.Int("udp-port", 18443, "wireguard UDP port")
-	tcpPort := fs.Int("tcp-port", 18444, "wireguard TCP port")
-	verbose := fs.Bool("v", false, "verbose wireguard logging")
-	tz := fs.String("timezone", "", "suggested IANA timezone (default: local system timezone; no remote lookup)")
-	dcAllow := fs.String("domain-allow-cidr", "", "comma-separated private/link-local CIDRs allowed for exit traffic (e.g. 10.0.0.0/8)")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if *status {
-		b, err := exit.ResolveNATName(*nat)
-		if err != nil {
-			return fatalf("%v", err)
-		}
-		fmt.Println(b)
-		return 0
-	}
-	value, err := loadToken(*token, *tokenFile)
-	if err != nil {
-		return fatalf("%v", err)
-	}
-	*token = value
-	if *token == "" {
-		return fatalf("--token or --token-file is required")
-	}
-	srv, err := exit.NewServer(exit.ServerConfig{
-		Listen:         *listen,
-		Token:          *token,
-		StateDir:       *state,
-		PublicEndpoint: *pub,
-		UDPPort:        *udpPort,
-		TCPPort:        *tcpPort,
-		Transports:     *transports,
-		NAT:            *nat,
-		TunPrefix:      *tunPrefix,
-		SubnetBase:     *subnetBase,
-		DomainAllow:    splitCSV(*dcAllow),
-		Verbose:        *verbose,
-		SuggestedTZ:    *tz,
-	})
-	if err != nil {
-		return fatalf("exit-agent: %v", err)
-	}
-	fp, err := srv.Start()
-	if err != nil {
-		return fatalf("exit-agent: %v", err)
-	}
-	fmt.Printf("pvm exit-agent listening %s\n", *listen)
-	fmt.Printf("cert fingerprint (TOFU pin this): %s\n", fp)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	<-ctx.Done()
-	fmt.Println("\nshutting down")
-	srv.Close()
-	return 0
+	return fatalf("pvm exit-agent was removed; move this VPS to pvm-exit, keeping its token, certificate and peers: install pvm-exit and run pvm-exit init --migrate (or from a client: pvm exit deploy <exit> --ssh root@vps.example.com --migrate); or go back: pvm upgrade --rollback")
 }
 
 func CmdExit(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: pvm exit <add|add-warp|set|ls|rm|test|client-config> [args]")
+		fmt.Fprintln(os.Stderr, "usage: pvm exit <add|add-warp|import|update|nodes|deploy|invite|set|ls|rm|test|client-config> [args]")
 		return 2
 	}
 	switch args[0] {
@@ -104,10 +39,14 @@ func CmdExit(args []string) int {
 		return exitImport(args[1:])
 	case "nodes":
 		return exitNodes(args[1:])
+	case "update":
+		return exitUpdate(args[1:])
 	case "add":
 		return exitAdd(args[1:])
 	case "add-warp":
 		return exitAddWARP(args[1:])
+	case "deploy":
+		return exitDeploy(args[1:])
 	case "set":
 		return exitSet(args[1:])
 	case "ls", "list":
@@ -120,6 +59,8 @@ func CmdExit(args []string) int {
 		return exitRm(args[1:])
 	case "test":
 		return exitTest(args[1:])
+	case "invite":
+		return exitInvite(args[1:])
 	case "client-config":
 		return exitClientConfig(args[1:])
 	default:
@@ -137,7 +78,9 @@ func exitsDir() (string, error) {
 }
 
 func exitAdd(args []string) int {
-	fs := newFlagSet("exit add", "<name> --server host:port --token <tok> [--transport auto|udp|tcp] [--tz TZ] [--locale L]")
+	fs := newFlagSet("exit add", "<name> --invite <pvmx1:...|-> | --invite-file <file> | --server host:port --token-file <file> [--fingerprint <sha256>] [--transport auto|udp|tcp] [--tz TZ] [--locale L]")
+	invite := fs.String("invite", "", "one-time invite from `pvm-exit invite` (- reads it from stdin); replaces --server, --token and --fingerprint")
+	inviteFile := fs.String("invite-file", "", "private file containing the invite")
 	server := fs.String("server", "", "control plane host:port")
 	token := fs.String("token", "", "control plane token (prefer --token-file)")
 	tokenFile := fs.String("token-file", "", "private file containing the control token")
@@ -163,12 +106,45 @@ func exitAdd(args []string) int {
 		}
 		name = fs.Arg(0)
 	}
+	if *inviteFile != "" {
+		if *invite != "" {
+			return fatalf("pass --invite or --invite-file, not both")
+		}
+		b, err := os.ReadFile(*inviteFile)
+		if err != nil {
+			return fatalf("read invite file: %v", err)
+		}
+		*invite = strings.TrimSpace(string(b))
+		if *invite == "" {
+			return fatalf("invite file %s is empty", *inviteFile)
+		}
+	}
+	var inv *exit.Invite
+	if *invite != "" {
+		if *server != "" || *token != "" || *tokenFile != "" || *fpExpect != "" {
+			return fatalf("--invite already carries the server, token and fingerprint; drop --server, --token, --token-file and --fingerprint")
+		}
+		raw := *invite
+		if raw == "-" {
+			line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+			if err != nil && line == "" {
+				return fatalf("read invite from stdin: %v", err)
+			}
+			raw = line
+		}
+		parsed, err := exit.ParseInvite(raw)
+		if err != nil {
+			return fatalf("%v", err)
+		}
+		inv = &parsed
+		*server = inv.Server
+	}
 	value, err := loadToken(*token, *tokenFile)
 	if err != nil {
 		return fatalf("%v", err)
 	}
 	*token = value
-	if name == "" || *server == "" || *token == "" {
+	if name == "" || *server == "" || (*token == "" && inv == nil) {
 		fs.Usage()
 		return 2
 	}
@@ -194,24 +170,57 @@ func exitAdd(args []string) int {
 	if _, err := exit.LoadEntry(dir, name); err == nil {
 		return fatalf("exit %q already exists", name)
 	}
+	// Redeeming pins the invite's fingerprint, so the secret only reaches
+	// the server the invite was created on.
+	redeemed := ""
+	if inv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		red, err := exit.NewClient(inv.Server, "", inv.Fingerprint).Redeem(ctx, inv.Secret)
+		cancel()
+		if err != nil {
+			return fatalf("redeem invite: %v", err)
+		}
+		*token, *fpExpect = red.Token, inv.Fingerprint
+		redeemed = red.ID
+		fmt.Printf("invite redeemed: token %s (%s, role %s)\n", red.ID, red.Name, red.Role)
+	}
+	fail := func(format string, a ...any) int {
+		if redeemed != "" {
+			// The invite is spent; say which token to revoke.
+			format += "; the invite is used up and token " + redeemed + " holds no exit here: get a new invite and revoke it with `pvm-exit token rm " + redeemed + "`"
+		}
+		return fatalf(format, a...)
+	}
 
-	// TOFU: capture the server cert fingerprint on first contact, then pin it.
+	// Without an invite or --fingerprint this is trust on first use: the
+	// fingerprint seen now is pinned.
 	fp, err := exit.ProbeFingerprint(*server)
 	if err != nil {
-		return fatalf("probe %s: %v", *server, err)
+		return fail("probe %s: %v", *server, err)
 	}
 	if *fpExpect != "" && !strings.EqualFold(*fpExpect, fp) {
-		return fatalf("fingerprint mismatch: got %s, want %s (possible MITM; aborting before sending the token)", fp, *fpExpect)
+		return fail("fingerprint mismatch: got %s, want %s (possible MITM; aborting before sending the token)", fp, *fpExpect)
 	}
-	fmt.Printf("server cert fingerprint: %s (pinned)\n", fp)
+	switch {
+	case inv != nil:
+		fmt.Printf("server cert fingerprint: %s (matches the invite; pinned)\n", fp)
+	case *fpExpect != "":
+		fmt.Printf("server cert fingerprint: %s (matches --fingerprint; pinned)\n", fp)
+	default:
+		fmt.Printf("server cert fingerprint: %s (trusted on first use; pinned)\n", fp)
+	}
 
 	var e *exit.Entry
 	var suggestedTZ string
+	host, err := os.Hostname()
+	if err != nil {
+		host = "pvm"
+	}
 	if *transport == "auto" {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		fmt.Printf("probing transports in parallel (%d x 8MB download each)...\n", *samples)
-		probes := exit.ProbeAll(ctx, *server, *token, fp, []string{"udp", "tcp"}, exit.ProbeSpeedBytes, *samples)
+		probes := exit.ProbeAll(ctx, *server, *token, fp, host, []string{"udp", "tcp"}, exit.ProbeSpeedBytes, *samples)
 		for _, pr := range probes {
 			if pr.Err != nil {
 				fmt.Printf("  %-4s failed: %v\n", pr.Transport, pr.Err)
@@ -226,16 +235,21 @@ func exitAdd(args []string) int {
 			}
 			fmt.Printf("  %-4s avg %.1f MB/s  rtt %s\n", pr.Transport, pr.Mbps(), pr.RTT.Round(time.Millisecond))
 		}
+		revoke := func(pr *exit.TransportProbe) {
+			if err := exit.RevokeProbe(*server, *token, fp, pr); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: %v; it stays registered on the server: remove it there with `sudo pvm-exit peers` and `sudo pvm-exit token rm <id>`\n", err)
+			}
+		}
 		winner, err := exit.ChooseTransport(probes)
 		if err != nil {
 			for _, pr := range probes {
-				exit.RevokeProbe(ctx, *server, *token, fp, pr)
+				revoke(pr)
 			}
-			return fatalf("%v", err)
+			return fail("%v", err)
 		}
 		for _, pr := range probes {
 			if pr != winner {
-				exit.RevokeProbe(ctx, *server, *token, fp, pr)
+				revoke(pr)
 			}
 		}
 		fmt.Printf("selected transport: %s\n", winner.Transport)
@@ -244,22 +258,18 @@ func exitAdd(args []string) int {
 	} else {
 		priv, err := tunnel.GenerateKey()
 		if err != nil {
-			return fatalf("%v", err)
+			return fail("%v", err)
 		}
 		pub, err := tunnel.PublicKey(priv)
 		if err != nil {
-			return fatalf("%v", err)
-		}
-		host, err := os.Hostname()
-		if err != nil {
-			host = "pvm"
+			return fail("%v", err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		client := exit.NewClient(*server, *token, fp)
 		resp, err := client.Enroll(ctx, pub, host, *transport)
 		if err != nil {
-			return fatalf("enroll: %v", err)
+			return fail("enroll: %v", err)
 		}
 		e = &exit.Entry{
 			Name:         name,
@@ -284,23 +294,25 @@ func exitAdd(args []string) int {
 		e.AutoTZ = suggestedTZ
 	}
 	if err := exit.SaveEntry(dir, e); err != nil {
-		return fatalf("save entry: %v", err)
+		return fail("save entry: %v", err)
 	}
 	fmt.Printf("exit %q added: transport=%s tunnel_ip=%s endpoint=%s mtu=%d\n",
 		name, e.Transport, e.TunnelIP, e.Endpoint, e.MTU)
 	if e.AutoTZ != "" {
-		fmt.Printf("suggested timezone from server: %s (auto; override with `pvm exit set %s --tz ...`)\n", e.AutoTZ, name)
+		fmt.Printf("timezone of the exit server: %s (auto; once a VM routes through %s it takes the zone of the exit's public IP; override with `pvm exit set %s --tz ...`)\n", e.AutoTZ, name, name)
 	}
 	return 0
 }
 
 func exitSet(args []string) int {
-	fs := newFlagSet("exit set", "<name> [--tz TZ] [--locale L] [--ip-mode static|dynamic|off] [--ip-scope city|region|country|any] [--rebind]")
-	tz := fs.String("tz", "", "IANA timezone of this exit's region")
-	locale := fs.String("locale", "", "locale matching this exit's region")
+	fs := newFlagSet("exit set", "<name> [--tz TZ] [--locale L] [--ip-mode static|dynamic|off] [--ip-scope city|region|country|any] [--rebind] [--chain relay,exit] [--update-every off|6h|12h|24h|7d]")
+	tz := fs.String("tz", "", "IANA timezone of this exit's region; auto: the zone of the exit's address")
+	locale := fs.String("locale", "", "locale matching this exit's region; auto: en_US.UTF-8")
 	ipMode := fs.String("ip-mode", "", "exit drift protection: static | dynamic | off")
 	ipScope := fs.String("ip-scope", "", "dynamic scope: city | region | country | any")
 	rebind := fs.Bool("rebind", false, "explicitly re-anchor an existing exit baseline")
+	chain := fs.String("chain", "", "Mihomo exit: comma-separated nodes from first hop to exit; one node is used alone")
+	every := fs.String("update-every", "", "Mihomo subscription: how often the daemon downloads it again: off, 6h, 12h, 24h or 7d")
 	name := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		name = args[0]
@@ -320,18 +332,27 @@ func exitSet(args []string) int {
 		fs.Usage()
 		return 2
 	}
-	if *tz != "" {
+	if *tz != "" && *tz != "auto" {
 		if err := vm.ValidateTZ(*tz); err != nil {
 			return fatalf("%v", err)
 		}
 	}
-	if *locale != "" {
+	if *locale != "" && *locale != "auto" {
 		l, err := vm.NormalizeLocale(*locale)
 		if err != nil {
 			return fatalf("%v", err)
 		}
 		*locale = l
 	}
+	if *chain != "" || *every != "" {
+		if err := setMihomo(name, *chain, *every); err != nil {
+			return fatalf("%v", err)
+		}
+		if *tz == "" && *locale == "" && *ipMode == "" {
+			return 0
+		}
+	}
+	// loaded after the daemon's change, which writes the entry too
 	dir, err := exitsDir()
 	if err != nil {
 		return fatalf("%v", err)
@@ -340,10 +361,19 @@ func exitSet(args []string) int {
 	if err != nil {
 		return fatalf("exit %q not found", name)
 	}
-	if *tz != "" {
+	// auto drops the choice: pvm picks again
+	switch *tz {
+	case "":
+	case "auto":
+		e.TZ = ""
+	default:
 		e.TZ = *tz
 	}
-	if *locale != "" {
+	switch *locale {
+	case "":
+	case "auto":
+		e.Locale = ""
+	default:
 		e.Locale = *locale
 	}
 	needPush := false
@@ -391,6 +421,12 @@ func exitSet(args []string) int {
 		}
 		needPush = true
 	}
+	// the daemon may have changed the entry meanwhile, as a subscription
+	// update does; keep its part
+	if fresh, err := exit.LoadEntry(dir, name); err == nil {
+		fresh.TZ, fresh.Locale, fresh.Policy = e.TZ, e.Locale, e.Policy
+		e = fresh
+	}
 	if err := exit.SaveEntry(dir, e); err != nil {
 		return fatalf("save entry: %v", err)
 	}
@@ -405,7 +441,13 @@ func exitSet(args []string) int {
 	if e.Policy != nil {
 		fmt.Printf("exit %q policy: mode=%s scope=%s anchor_ip=%s country=%s region=%s city=%s\n", name, e.Policy.Mode, e.Policy.Scope, e.Policy.AnchorIP, e.Policy.Country, e.Policy.Region, e.Policy.City)
 	}
-	fmt.Printf("exit %q updated: tz=%s locale=%s (region applies on next `pvm route <vm> --via %s`)\n", name, e.TZ, e.Locale, name)
+	shown := func(v string) string {
+		if v == "" {
+			return "auto"
+		}
+		return v
+	}
+	fmt.Printf("exit %q updated: tz=%s locale=%s (region applies on next `pvm route <vm> --via %s`)\n", name, shown(e.TZ), shown(e.Locale), name)
 	return 0
 }
 
@@ -462,6 +504,11 @@ func exitLs() int {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", e.Name, provider, e.Server, e.Transport, e.TunnelIP, e.Endpoint, tz)
 	}
 	tw.Flush()
+	for _, e := range entries {
+		if exit.Reserved(e.Name) {
+			fmt.Fprintln(os.Stderr, "note: "+exit.ReservedNameNote(e.Name))
+		}
+	}
 	return 0
 }
 
@@ -491,8 +538,14 @@ func exitRm(args []string) int {
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := exit.NewClient(e.Server, e.Token, e.Fingerprint).DeletePeer(ctx, e.TunnelIP); err != nil {
+		c := exit.NewClient(e.Server, e.Token, e.Fingerprint)
+		if err := c.DeletePeer(ctx, e.TunnelIP); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: revoke on server failed (continuing): %v\n", err)
+		} else if revoked, _, err := c.RevokeSelf(ctx); err != nil && !strings.Contains(err.Error(), "404 Not Found") {
+			// a server without the route predates per-host tokens
+			fmt.Fprintf(os.Stderr, "warning: the peer was removed but this host's token was not revoked (%v); revoke it on the VPS with `sudo pvm-exit token rm <id>`\n", err)
+		} else if revoked {
+			fmt.Println("revoked this host's token on the server")
 		}
 	}
 	if err := exit.RemoveEntry(dir, args[0]); err != nil {
@@ -504,7 +557,7 @@ func exitRm(args []string) int {
 
 func exitTest(args []string) int {
 	fs := newFlagSet("exit test", "<name> [--speed]")
-	speed := fs.Bool("speed", false, "also measure tunneled download throughput and RTT")
+	speed := fs.Bool("speed", false, "also measure tunneled download throughput and RTT (a Mihomo exit's test always measures each node's bandwidth)")
 	samples := fs.Int("samples", 3, "speed samples (averaged)")
 	name := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -530,7 +583,11 @@ func exitTest(args []string) int {
 		return fatalf("exit %q not found", name)
 	}
 	if e.IsWARP() && *speed {
-		return fatalf("--speed is available only for pvm exit-agent nodes")
+		return fatalf("--speed is available only for pvm-exit nodes and Mihomo exits")
+	}
+	// a Mihomo exit's test always measures the bandwidth of its nodes
+	if e.IsMihomo() {
+		return exitTestMihomo(name, true)
 	}
 	fmt.Printf("dialing %s (%s %s)...\n", e.Name, e.Transport, e.Endpoint)
 	if e.ServerIP == "" && !e.IsWARP() {
@@ -556,6 +613,15 @@ func exitTest(args []string) int {
 			Geo     *netcheck.GeoInfo `json:"geo"`
 		}
 		if err := c.Post("/v1/exits/"+url.PathEscape(name)+"/probe", nil, &res); err != nil {
+			if errors.Is(err, daemon.ErrDaemonOutdated) {
+				fmt.Printf("egress probe: skipped (%v)\n", err)
+				return
+			}
+			var ae *daemon.APIError
+			if errors.As(err, &ae) && ae.Code == "exit_not_routed" {
+				fmt.Printf("egress probe: skipped (%s; to probe it: %s)\n", ae.Message, ae.NextAction)
+				return
+			}
 			fmt.Printf("egress=fail: real internet egress through %s failed: %v (check VPS firewall forwarding, e.g. ufw route allow)\n", name, err)
 			return
 		}
@@ -595,17 +661,35 @@ func exitTest(args []string) int {
 			return fatalf("handshake after re-enroll: %v", err)
 		}
 	}
-	defer t.Close()
-	serverIP := e.ServerIP
+	defer func() { t.Close() }()
 	fmt.Println("wireguard handshake: ok")
 	if e.IsWARP() {
-		fmt.Println("own-agent probes: skipped (WARP exits have no pvm exit-agent to probe)")
+		fmt.Println("own-agent probes: skipped (WARP exits have no exit server of their own to probe)")
 		probePublicEgress()
 		return 0
 	}
-	sip := netip.MustParseAddr(serverIP)
+	sip := netip.MustParseAddr(e.ServerIP)
 	if _, err := t.Ping(ctx, sip); err != nil {
-		return fatalf("tcp /ping: %v", err)
+		// A handshake without data means the agent knows this key under
+		// another tunnel ip (it was reaped and re-enrolled from a copy of
+		// this entry) and drops our source address. Enroll is idempotent
+		// per key, so it only reads that ip back.
+		oldIP := e.TunnelIP
+		if rerr := reEnrollExit(dir, e); rerr != nil {
+			return fatalf("tcp /ping: %v (re-enroll: %v)", err, rerr)
+		}
+		if e.TunnelIP == oldIP {
+			return fatalf("tcp /ping: %v", err)
+		}
+		fmt.Println("tcp /ping failed: the exit holds this key under another tunnel ip; entry updated, retrying...")
+		t.Close()
+		if t, err = dial(); err != nil {
+			return fatalf("handshake after re-enroll: %v", err)
+		}
+		sip = netip.MustParseAddr(e.ServerIP)
+		if _, err := t.Ping(ctx, sip); err != nil {
+			return fatalf("tcp /ping after re-enroll: %v", err)
+		}
 	}
 	fmt.Println("tcp /ping: ok")
 	if err := t.ProbeUDP(ctx, sip); err != nil {

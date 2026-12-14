@@ -15,7 +15,7 @@ import (
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
-// probeDomain is the reserved probe name: on pvm exit-agent routes the
+// probeDomain is the reserved probe name: on pvm-exit routes the
 // gateway resolves it to the exit's real in-tunnel server address, so a
 // successful TCP/UDP/ICMP probe proves the whole tunnel path works over L3
 // forwarding; direct and WARP routes keep a reserved fake-ip answer. It
@@ -105,11 +105,14 @@ func (s *Server) auditRoute(spec *vm.Spec) (auditCheck, *exit.Entry) {
 	if via == "" {
 		via, source = cl.DefaultExit, "cluster default"
 	}
-	if via == "" || via == "direct" {
+	if via == "" || via == exit.RouteDirect {
 		if source == "per-vm" {
 			return check("route", auditOK, "via direct (per-vm)"), nil
 		}
 		return check("route", auditOK, "via direct"), nil
+	}
+	if via == exit.RouteNoExit {
+		return check("route", auditOK, "noexit (%s): external egress blocked", source), nil
 	}
 	entry, err := exit.LoadEntry(filepath.Join(s.P.Home, "exits"), via)
 	if err != nil {
@@ -119,7 +122,7 @@ func (s *Server) auditRoute(spec *vm.Spec) (auditCheck, *exit.Entry) {
 }
 
 // auditProbes runs the TCP/UDP/ICMP tunnel probes and the route-aware DNS
-// check. Only a VM routed through its own pvm exit-agent gets probes: direct
+// check. Only a VM routed through its own pvm-exit gets probes: direct
 // and WARP routes have no probe service, and third-party targets are never
 // substituted.
 func (s *Server) auditProbes(spec *vm.Spec, routeChk auditCheck, entry *exit.Entry, run guestRunner) []auditCheck {
@@ -135,6 +138,15 @@ func (s *Server) auditProbes(spec *vm.Spec, routeChk auditCheck, entry *exit.Ent
 		reason := "direct route has no probe agent"
 		if routeChk.Status == auditWarn {
 			reason = "route target unavailable"
+		} else if strings.HasPrefix(routeChk.Detail, exit.RouteNoExit) {
+			// names do not resolve and nothing leaves: pvm check tests that
+			reason = "noexit route has no egress to probe"
+			return []auditCheck{
+				check("tcp", auditSkipped, "%s", reason),
+				check("udp", auditSkipped, "%s", reason),
+				check("icmp", auditSkipped, "%s", reason),
+				check("dns", auditSkipped, "%s", reason),
+			}
 		}
 		return []auditCheck{
 			check("tcp", auditSkipped, "%s", reason),
@@ -154,7 +166,7 @@ func (s *Server) auditProbes(spec *vm.Spec, routeChk auditCheck, entry *exit.Ent
 	return []auditCheck{auditTCP(run, spec), auditUDP(run, spec), auditICMP(run, spec), auditDNS(run, spec, true)}
 }
 
-// auditTCP opens a TCP connection to the exit-agent's in-tunnel HTTP
+// auditTCP opens a TCP connection to the exit server's in-tunnel HTTP
 // service, requests /ping and requires an HTTP 200 status line, so connect
 // success alone never counts: the exit must actually answer. pvm.probe
 // resolves to the server's real tunnel address on agent routes, so this
@@ -175,7 +187,7 @@ func auditTCP(run guestRunner, spec *vm.Spec) auditCheck {
 	return check("tcp", auditOK, "/ping via %s:%d", probeDomain, exit.SpeedPort)
 }
 
-// auditUDP challenges the exit-agent's probe service with a magic+nonce
+// auditUDP challenges the exit server's probe service with a magic+nonce
 // datagram (mirroring the exit package's udpProbeMagic protocol, whose
 // listener only answers exact-size magic+nonce datagrams) and requires the
 // byte-exact echo back. An exact echo proves the UDP path works end to
@@ -209,7 +221,7 @@ func auditICMP(run guestRunner, spec *vm.Spec) auditCheck {
 }
 
 // auditDNS requires pvm.probe to resolve the way the route demands: a
-// real (non-fake) IPv4 for pvm exit-agent routes — the name maps to the
+// real (non-fake) IPv4 for pvm-exit routes — the name maps to the
 // server's in-tunnel address so the probes exercise L3 forwarding — and
 // the reserved fake-ip for direct/WARP routes, where a real answer would
 // mean guest DNS is bypassing the gateway.

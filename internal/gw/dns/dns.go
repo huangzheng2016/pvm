@@ -88,6 +88,9 @@ type Server struct {
 	// every unmatched name gets a fake IP.
 	exitFor     func(sourceIP net.IP) string
 	exitResolve ExitResolver
+	// blocked reports a source whose VM may not reach anything outside the
+	// cluster (paused, noexit, unverified): its queries never go upstream.
+	blocked func(sourceIP net.IP) bool
 
 	mu     sync.RWMutex
 	rules  *rules.Engine
@@ -135,6 +138,21 @@ func (s *Server) SetExitDNS(exitFor func(sourceIP net.IP) string, resolver ExitR
 	s.exitFor, s.exitResolve = exitFor, resolver
 }
 
+// SetEgressBlocked installs the check that keeps a blocked VM's queries
+// from any upstream; nil allows every source.
+func (s *Server) SetEgressBlocked(blocked func(sourceIP net.IP) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blocked = blocked
+}
+
+func (s *Server) egressBlocked(srcIP net.IP) bool {
+	s.mu.RLock()
+	blocked := s.blocked
+	s.mu.RUnlock()
+	return blocked != nil && blocked(srcIP)
+}
+
 func (s *Server) exitDNS() (func(net.IP) string, ExitResolver) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -180,12 +198,21 @@ func (s *Server) serve(w mdns.ResponseWriter, req *mdns.Msg) {
 	}
 	q := req.Question[0]
 	name := strings.ToLower(strings.TrimSuffix(q.Name, "."))
+	src := sourceIP(w)
+
+	// A rule-matched name would otherwise still be looked up on the host's
+	// resolver for a VM with no egress; cluster names stay answered.
+	if !s.Rules().IsInternal(name) && s.egressBlocked(src) {
+		resp.Rcode = mdns.RcodeServerFailure
+		w.WriteMsg(&resp)
+		return
+	}
 
 	switch q.Qtype {
 	case mdns.TypeA, mdns.TypeAAAA:
-		s.answerHost(req, &resp, name, q.Qtype, sourceIP(w))
+		s.answerHost(req, &resp, name, q.Qtype, src)
 	case mdns.TypePTR:
-		s.answerPTR(req, &resp, name, sourceIP(w))
+		s.answerPTR(req, &resp, name, src)
 	default:
 		s.answerOther(req, &resp, name)
 	}

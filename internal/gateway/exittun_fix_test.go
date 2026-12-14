@@ -21,6 +21,10 @@ func stubIPRule(t *testing.T) *ipRuleLog {
 	orig := ipRuleCmd
 	ipRuleCmd = log.record
 	t.Cleanup(func() { ipRuleCmd = orig })
+	// Sync writes routes too; a test must never touch the host's tables.
+	origRoute := ipRoute
+	ipRoute = (&ipRuleLog{}).record
+	t.Cleanup(func() { ipRoute = origRoute })
 	return log
 }
 
@@ -218,6 +222,47 @@ func TestSyncClusterDefaultExit(t *testing.T) {
 	}
 	if m.cluster != "" || m.clusterTable != "" {
 		t.Fatalf("cluster state not cleared: %+v", m.cluster)
+	}
+}
+
+// A VM's traffic must never fall through to the next rule: an exit with
+// no tunnel up yet, an exit not in the config and noexit all end in a
+// blackhole rather than the cluster default exit.
+func TestSyncFailsClosedWithoutTunnel(t *testing.T) {
+	log := stubIPRule(t)
+	routes := stubIPRoute(t)
+	m := newExitManager()
+	exits := map[string]ExitDef{
+		"my-exit":    {Server: "127.0.0.1:1", Token: "x", Transport: "udp", Fingerprint: "00"},
+		"other-exit": {Server: "127.0.0.1:2", Token: "x", Transport: "udp", Fingerprint: "00"},
+	}
+	vmIPs := map[string]string{"own": "192.168.1.10", "gone": "192.168.1.11", "none": "192.168.1.12"}
+	vmExits := map[string]string{"own": "other-exit", "gone": "gone-exit", "none": "noexit"}
+	m.Sync(exits, vmExits, vmIPs, []string{"198.51.100.0/24@gone-exit", "198.51.100.128/25@noexit"}, nil, "192.168.1.0/24", "my-exit")
+	defer m.CloseAll()
+	for _, table := range []string{"99", "100", "101"} {
+		if !routes.has("replace", "blackhole", "default", "metric", blackholeMetric, "table", table) {
+			t.Fatalf("table %s has no blackhole fallback: %v", table, routes.calls)
+		}
+	}
+	for _, want := range [][]string{
+		{"add", "from 192.168.1.10/32", "lookup", "101", "pref", "101"},
+		{"add", "from 192.168.1.11/32", "lookup", "99", "pref", "101"},
+		{"add", "from 192.168.1.12/32", "lookup", "99", "pref", "101"},
+		{"add", "to 198.51.100.0/24", "lookup", "99", "pref", "60"},
+		{"add", "to 198.51.100.128/25", "lookup", "99", "pref", "60"},
+		{"add", "from 192.168.1.0/24", "lookup", "100", "pref", "103"},
+	} {
+		if !log.has(want...) {
+			t.Fatalf("missing rule %v\n%v", want, log.calls)
+		}
+	}
+
+	// a default exit with no tunnel in the config is unrouted too
+	log2 := stubIPRule(t)
+	m.Sync(exits, vmExits, vmIPs, nil, nil, "192.168.1.0/24", "noexit")
+	if !log2.has("add", "from 192.168.1.0/24", "lookup", "99", "pref", "103") {
+		t.Fatalf("a noexit default must select the unrouted table: %v", log2.calls)
 	}
 }
 

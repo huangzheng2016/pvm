@@ -37,14 +37,14 @@ pvm supports only the host's native architecture: darwin/arm64 runs arm64 VMs, l
   - If the status shows `warning: N vm(s) running under tcg fallback`, the host's hardware accelerator is unavailable (on macOS this means Hypervisor.framework is wedged after long uptime — reboot the Mac to restore full speed). VMs work meanwhile, just slowly.
 - On first use, `pvm image list` shows cached base and golden images. `pvm create` can fetch a missing base and build a missing golden; this first run is much slower. Use `pvm image fetch <distro:version>` and `pvm image build <distro:version>` to prepare them explicitly. Fetch rechecks the distribution checksum; `--force` re-downloads. `--keyring /trusted/distribution.gpg` requires `gpgv` and verifies signed checksums with only that explicitly trusted keyring, including cached images.
 - Example exits: `my-exit` (WireGuard over UDP) and `my-exit-tcp` (WireGuard over TCP). Run `pvm exit ls` to see the names configured on the current host and do not re-add an existing name.
-- The `pvm-exit-agent.service` on the VPS must stay running. Never stop it unless you are deliberately testing the kill-switch or upgrading.
+- The `pvm-exit.service` on the VPS (`pvm-exit-agent.service` on older deployments) must stay running. Never stop it unless you are deliberately testing the kill-switch or upgrading.
 
 ## Common choices
 
 - **Images**: `ubuntu:26.04`, `ubuntu:24.04`, `debian:13`, `debian:12`
-- **Exit providers**: pvm exit-agent (`udp` default / `tcp` fallback) or Cloudflare WARP (`udp` only); see `pvm exit add-warp` below
-- **exit-agent NAT backend**: `auto` (probe) / `nft` / `iptables` / `userspace` (no root; ICMP requires ping-socket permission)
-- **Route targets**: `direct` (host egress) or an exit name such as `my-exit`
+- **Exit providers**: pvm-exit (`udp` default / `tcp` fallback) or Cloudflare WARP (`udp` only); see `pvm exit add-warp` below
+- **pvm-exit NAT backend**: `auto` (probe) / `nft` / `iptables` / `userspace` (no root; ICMP requires ping-socket permission)
+- **Route targets**: an exit name such as `my-exit`, `direct` (host egress), `noexit` (no external egress) or, for a VM, `default` (follow the cluster default); these three names are reserved and no exit may use them
 - **create flags**: `--image`, `--distro`, `--version`, `--name`, `--user`, `--cpus`, `--mem`, `--disk`, `--tz`, `--locale`, `--git-email`, `--git-name`, `--smbios-spoof`, `--share private|global|none`, `--no-start`, `--no-wait`
 
 ### Directory mounts (pvm mount and /share)
@@ -105,27 +105,32 @@ pvm audit dev1
 pvm exit test my-exit
 ```
 
-- The region profile switches the VM's timezone/locale to the explicitly configured exit profile or its local-system timezone suggestion (`en_US.UTF-8`, applied over SSH — skipped if the VM's SSH is down; rerun `pvm route` to retry). `pvm audit` is read-only: it reports route, TCP, UDP, ICMP, DNS, IPv6, timezone, and locale without starting/stopping the VM or blocking startup.
+- The region profile switches the VM's timezone/locale to the explicitly configured exit profile, else the zone of the exit's public IP (looked up from the gateway through that exit, as `pvm check` does, and cached in the exit entry), else the exit server's own timezone (`en_US.UTF-8`, applied over SSH). For a VM that is stopped when its route changes, the profile is applied by its next `pvm start`, before the VM is ready; if that fails, the start fails with the reason and the following start retries. `pvm audit` is read-only: it reports route, TCP, UDP, ICMP, DNS, IPv6, timezone, and locale without starting/stopping the VM or blocking startup.
 - Restore host egress: `pvm route dev1 --via direct`.
+- Cut a VM off: `pvm route dev1 --via noexit`. Nothing leaves through the host or any exit and names do not resolve; SSH, mounts, port maps and cluster-local traffic stay up, and `pvm check` reports `egress_blocked`.
+- Follow the cluster default again: `pvm route dev1 --via default`. `--via` is required; an empty or unknown target is refused.
+- A VM routed to an exit that is not registered (removed, or never added) has no external network until it gets a route that exists; it never falls back to the cluster default exit or the host.
 - **Fail-closed**: when the exit tunnel is down, VMs bound to it lose all networking. Networking recovers when the VPS service is back.
-- Switching `--via` stops the VM first, applies the new route, then starts it again if it was running. A VM that was already stopped is not started automatically.
+- Switching `--via` stops the VM first, applies the new route, then starts it again if it was running. A VM that was already stopped is not started automatically; when no gateway is running either, the route is saved and applied at the VM's next start, and `pvm route` prints `route saved` instead of `config pushed`.
 - The gateway reads actual policy rules and nft state every 10s, repairs missing or incorrect rules, and probes TCP, UDP, and ICMP through the selected exit. Route-only drift is repaired without rebuilding the tunnel. Two failed data-plane checks (~20s) rebuild the tunnel, during which bound VMs stay offline (expected).
 - Gateway peer keys persist in the gateway VM, so daemon/gateway restarts re-enroll as the same peer instead of leaking stale registrations. TCP exits use keepalives and bounded writes to recover from half-open connections.
-- Default-exit domains resolve only through the selected exit (on the VPS or through the WARP tunnel), return real IPv4 addresses, and use direct L3 tunnel forwarding. Only explicit domain proxy rules use fake-ip relays. `pvm exit test` uses the exit-agent's own TCP, UDP, and ICMP probes; WARP is handshake-only. No third-party STUN or probe service is required.
+- Default-exit domains resolve only through the selected exit (on the VPS or through the WARP tunnel), return real IPv4 addresses, and use direct L3 tunnel forwarding. Only explicit domain proxy rules use fake-ip relays. `pvm exit test` uses the exit server's own TCP, UDP, and ICMP probes; WARP is handshake-only. No third-party STUN or probe service is required.
 - TCP, UDP, and ICMP follow the selected exit for both real-IP flows and explicit fake-ip split rules. Only explicit direct/internal rules use the direct path. Unsupported packets and flows with no live tunnel or resolver are dropped; userspace NAT supports TCP, UDP, and ICMP, not arbitrary IP protocols.
 - Direct egress (`--via direct`, direct-domain rules and direct VMs) stays off the host LAN, slirp host loopback (`10.0.2.2`), CGNAT, link-local and reserved ranges. Only explicit `internal` domain rules and explicit `direct --cidr` rules may open private destinations; add a narrow `pvm route add direct --cidr <subnet>` when a VM must reach a LAN service.
+- Exit-routed traffic is held to the same ranges at the gateway, whatever the exit; reaching a private network behind an exit needs `pvm route add proxy --cidr <subnet> --via <exit>` plus `domain_allow_cidr` in that exit server's config.
 
 ### 3. Cluster-wide default route
 
 ```bash
 pvm route default --via my-exit-tcp # every VM without an explicit route uses this exit
 pvm route default --via direct      # back to host egress for unmatched VMs
+pvm route default --via noexit      # VMs without their own route have no external network
 pvm route ls                     # shows rules, per-VM routes, and the cluster default
 ```
 
 - Priority: built-in internal suffixes > explicit domain rules > explicit CIDR rules > per-VM default > cluster default > direct.
 - A VM with an explicit `--via direct` uses host egress for unmatched traffic even when a cluster default exit is set; explicit rules still take precedence.
-- Same fail-closed semantics as per-VM routes: if the default tunnel dies, every VM following it goes offline.
+- Same fail-closed semantics as per-VM routes: if the default tunnel dies, every VM following it goes offline. A VM whose own exit is down stays offline too; it does not fall back to the default exit.
 
 ### 4. Browser desktop (native XFCE)
 
@@ -201,6 +206,9 @@ pvm route add direct --domain-suffix example.com
 pvm route add direct --cidr 10.0.0.0/8
 # proxy rules: force a domain/CIDR through a specific exit
 pvm route add proxy --domain-suffix example.com --via my-exit
+# block rules: --via noexit drops the matched domains or CIDR for every VM
+pvm route add proxy --domain-suffix example.net --via noexit
+pvm route add proxy --cidr 198.51.100.0/24 --via noexit
 # match types: --domain-suffix / --domain-prefix / --domain-keyword / --cidr
 pvm route ls
 pvm route rm <index>
@@ -209,8 +217,9 @@ pvm dns ls
 
 - Explicit proxy-rule domains get a fake-ip (198.18.x.x) and use the policy relays. Direct/internal rules return real addresses and use their direct path. Unmatched domains also return real addresses: exit-bound VMs resolve only through their selected tunnel and forward TCP, UDP, and ICMP directly at L3; direct VMs use the host uplink DNS and normal direct forwarding. Unsupported packets are dropped.
 - The cluster is IPv4-only: AAAA queries return NODATA on fake-ip, direct and internal paths so dual-stack clients fall back to A immediately. Non-A/AAAA query types for proxied names also return NODATA and are never forwarded to the host resolver. PTR for exit-routed real IPs returns NODATA because there is no in-tunnel PTR resolver. Direct/internal A queries and CIDRs use their designated direct resolver.
+- A proxy rule `--via noexit` blocks what it matches, whatever the VM's own route: a matched domain still gets a fake-ip, but every connection to it is refused at the gateway, and a matched CIDR is dropped. `pvm route ls` shows such a rule as `blocked`, and `pvm route explain` as `noexit`. A proxy rule refuses `--via direct` (add a direct rule instead) and `--via default`.
 - Domain rules affect resolution that goes through the gateway DNS.
-- Rules take effect immediately, but established connections are not retroactively switched.
+- Rules take effect immediately, but established connections are not retroactively switched, and a name the guest already resolved keeps its cached answer until the TTL runs out. To apply a new domain rule, a block included, at once, run `sudo resolvectl flush-caches` in the VM; programs with their own DNS cache, such as browsers, need restarting.
 
 ### 8. Stop, delete, clone
 
@@ -282,7 +291,7 @@ pvm daemon stop && pvm daemon start
 - `pvm diag [output.zip] [--offline]` exports a whitelist-only, redacted ZIP (manifest, host/VM metadata projections, bounded daemon/console/QEMU log tails, and live gateway `journalctl` when the daemon is running) for troubleshooting or sharing. It never includes raw private keys, exit tokens or full `~/.pvm`. Daemon and VM console logs rotate at 8 MiB (QEMU stderr at 2 MiB) instead of growing unbounded.
 - If `create`/`start` fails during cloud-init, read the reported `cloud-init status --long` and `/var/log/cloud-init-output.log` tail. Rebooting (`pvm stop && pvm start`) helps with transient SSH/agent timeouts, but does **not** rerun failed cloud-init `runcmd` steps; inspect with `pvm ssh <name>` or recreate the VM.
 - `pvm check <vm> [--json]` runs active evidence-based checks (`pvm-check/1`, saved to `vms/<vm>/last-check.json`): two-path public exit IP sampling (guest terminal + gateway `SO_MARK` via `pvm-gateway __probe-exit`), negative probes to metadata/DoT/private ranges cross-checked against gateway nft `pvm_drop_*` counters, IPv6 global address count, resolver confinement and locale/timezone evidence. Missing evidence is `unknown` (fails critical checks). Only run on demand or when admission renewal requires it.
-- `pvm exit import <name> --file <config.yaml|-> [--select NODE] [--chain relay,exit]` imports Clash/Mihomo/Surge YAML or share links (`pvm exit nodes <name>` lists usable nodes). Mihomo runs as a separate GPL-3.0 systemd service (`DynamicUser=yes`, root-only config) inside the gateway VM, never linked into pvm and never exposed to dev VMs; gateway relays dial its loopback SOCKS5 with remote domain resolution. `pvm exit set <name> --ip-mode static|dynamic [--ip-scope city|region|country|any] [--rebind]` anchors an exit baseline and fails the exit closed on IP/region drift or mainland China egress. `pvm exit test <name>` also verifies real public internet egress through the selected tunnel.
+- `pvm exit import <name> --file <config.yaml|-> [--select NODE] [--chain relay,exit]` imports Clash/Mihomo/Surge YAML or share links; `--subscription -` (the link on stdin) or `--subscription-file <file>` takes them from an https subscription link instead, which the daemon downloads again every 24h by default (`--update-every off|6h|12h|24h|7d`), and `--list` only prints the nodes. `pvm exit nodes <name>` shows the source, when the subscription is next downloaded (`next update: about ...`; the daemon looks every 10 minutes while the gateway runs), the chain and the nodes with their last test; `pvm exit update <name>` downloads the subscription now and prints the nodes added and removed; `pvm exit set <name> --chain relay,exit` (one node: use it alone) or `--update-every` changes them. A node of the chain that leaves the subscription is kept with its old settings and warned about, never swapped for another; an update the gateway refuses keeps the previous config. Mihomo runs as a separate GPL-3.0 systemd service (`DynamicUser=yes`, root-only config) inside the gateway VM, never linked into pvm and never exposed to dev VMs; gateway relays dial its loopback SOCKS5 with remote domain resolution. `pvm exit set <name> --ip-mode static|dynamic [--ip-scope city|region|country|any] [--rebind]` anchors an exit baseline and fails the exit closed on IP/region drift or mainland China egress. `pvm exit test <name>` also verifies real public internet egress through the selected tunnel. For a Mihomo exit it tests every node instead, with no VM routed through the exit needed: a short-lived Mihomo core on the gateway, run as `nobody`, gives each node (and a chain of more than one hop as a whole) its own loopback SOCKS listener and rejects anything else; each node gets three HTTPS requests on new connections (reachable when one succeeds; latency is their median, measured as Mihomo's own delay test is), then a bandwidth download of up to 6 s, one node at a time. It fails when the exit's own node or chain is unreachable. The daemon checks reachability and latency of every node every 30 minutes while the gateway runs, never bandwidth, and keeps the last result in `~/.pvm/exits/sources/<name>.health.json`.
 - `PVM_DNS_UPSTREAM` accepts comma-separated DoH endpoints (e.g. `https://1.1.1.1/dns-query,https://dns.google/dns-query`) with 2.5s first-try failover and 5-minute primary re-probe, in addition to UDP/`tcp://` upstreams. Host control-plane clients bind to the physical IPv4 NIC (`internal/hostnet`) to avoid TUN/VPN loops (`PVM_NO_BIND_IF=1` disables).
 - `pvm image build <distro:version> [--fresh]` resumes an interrupted `bake-<stem>` VM and its cached apt packages on failure; `--fresh` discards it and starts clean. `pvm doctor --fix` tightens 0700 directory modes, removes unreferenced temp artifacts, and rebases stopped VM overlays to relative `PVM_HOME` backing paths so `PVM_HOME` can be moved between disks.
 - Automatic update checks are off; opt in with `update_check: true` in config.yaml or `PVM_UPDATE_CHECK=1`. `PVM_NO_UPDATE_CHECK=1` overrides either. Failed checks are also cached for 24 hours.
@@ -333,71 +342,59 @@ pvm create --name dev2 --user dev --qemu official   # pinned from the start; on 
 
 ### Standard flow: deploy an exit over SSH
 
-pvm release binaries are single files from GitHub Releases. Tags publish architecture-specific archives, checksums, and build attestations. Verify provenance before extracting or installing. To deploy a new VPS:
+The VPS runs `pvm-exit`, a server-only binary from the same release (`pvm-exit_linux_amd64.tar.gz`, `pvm-exit_linux_arm64.tar.gz` and a `.deb` for each). `pvm exit deploy` does the whole setup from the host over SSH:
 
 ```bash
-VPS=root@vps.example.com
-TAG=v1.3.2
-ASSET=pvm_linux_amd64.tar.gz   # use pvm_linux_arm64.tar.gz for an arm64 VPS
-REPO=huangzheng2016/pvm
-WORK=$(mktemp -d)
-chmod 700 "$WORK"
-trap 'rm -rf "$WORK"' EXIT
-
-# Confirm the target before selecting the artifact.
-ssh "$VPS" 'uname -s; uname -m'
-gh release download "$TAG" --repo "$REPO" --pattern "$ASSET" --pattern SHA256SUMS --dir "$WORK"
-gh attestation verify "$WORK/$ASSET" --repo "$REPO" \
-  --signer-workflow "$REPO/.github/workflows/build.yml" \
-  --source-ref "refs/tags/$TAG" --deny-self-hosted-runners
-(cd "$WORK" && grep "  $ASSET$" SHA256SUMS | shasum -a 256 -c -)
-tar -xzf "$WORK/$ASSET" -C "$WORK"
-
-REMOTE_DIR=$(ssh "$VPS" 'mktemp -d /tmp/pvm-release.XXXXXX')
-scp "$WORK/pvm" "$VPS:$REMOTE_DIR/pvm"
-ssh "$VPS" "set -e; if [ -f /usr/local/bin/pvm ]; then cp /usr/local/bin/pvm /usr/local/bin/pvm.prev; fi; install -m 0755 '$REMOTE_DIR/pvm' /usr/local/bin/pvm.new; mv /usr/local/bin/pvm.new /usr/local/bin/pvm; rm -r '$REMOTE_DIR'"
-
-# Generate a new token only if it does not exist; upgrades preserve it.
-ssh "$VPS" 'set -e
-umask 077
-install -d -m 0700 /etc/pvm-exit
-if [ ! -e /etc/pvm-exit/token ]; then openssl rand -hex 24 > /etc/pvm-exit/token; fi
-test -s /etc/pvm-exit/token
-chmod 0600 /etc/pvm-exit/token
-cat > /etc/systemd/system/pvm-exit-agent.service <<"EOF"
-[Unit]
-Description=pvm exit agent
-After=network-online.target
-Wants=network-online.target
-[Service]
-ExecStart=/usr/local/bin/pvm exit-agent --listen :18443 --token-file /etc/pvm-exit/token
-Restart=always
-RestartSec=5
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload
-systemctl enable --now pvm-exit-agent'
-
-# Read the initial fingerprint through this authenticated SSH connection.
-# Keep both outputs private. Existing deployments must preserve their pinned fingerprint.
-ssh "$VPS" 'systemctl is-active pvm-exit-agent && journalctl -u pvm-exit-agent --since "-30s" --no-pager | grep fingerprint'
-(umask 077; ssh "$VPS" 'cat /etc/pvm-exit/token' > "$WORK/token")
-pvm exit add my-exit --server vps.example.com:18443 --token-file "$WORK/token" --fingerprint YOUR_CERT_FINGERPRINT
+pvm exit deploy my-exit --ssh root@vps.example.com
 pvm exit test my-exit
 pvm exit test my-exit --speed --samples 5
 ```
 
+What it does:
+- Probes the VPS over SSH (OS, architecture, root, an installed `pvm-exit`).
+- Downloads the `pvm-exit` release matching this pvm, checks its attestation with `gh` and its SHA256 on the host, and uploads it; the VPS needs neither `gh` nor GitHub access. `--tag vX.Y.Z` picks another release; `--binary FILE` uploads a local Linux build.
+- Runs `pvm-exit init` unless it is already set up, which keeps an existing config; after an upload it restarts the service on the new binary.
+- Creates a one-time invite with `pvm-exit invite` and adds the exit with it. SSH has authenticated the VPS, so the fingerprint inside the invite is trusted without a manual check. The invite is never printed.
+
+Options:
+- The whole deploy is one SSH connection, so SSH asks for its password or key passphrase at most once. As a sudo user, the commands run under `sudo`; when sudo needs a password, pvm asks for it once on the host's terminal (three tries) and stops before changing anything if there is no terminal. `--user-mode` installs a systemd user service of the SSH user instead, with userspace NAT and ports from 1024; it would stop when the SSH session ends, so deploy requires lingering for that user (`sudo loginctl enable-linger USER`, run by an administrator) and stops before changing anything without it.
+- `--public-endpoint HOST` when clients reach the VPS by another name than the SSH host. `--client NAME` names this host's token (default: the hostname). `--ssh-opt=-p --ssh-opt=2222` passes SSH arguments.
+- `--migrate` takes over a VPS deployed with `pvm exit-agent install` (pvm v1.3.x and earlier); see below.
+- A VPS with the `.deb` installed keeps it: deploy only creates the invite, and refuses `--binary` or another `--tag` (upgrade the package instead).
+
+Invites for other hosts: `pvm exit invite my-exit laptop [--ssh root@vps.example.com] [--ssh-opt OPT]... [--ttl 15m] [--raw] [--json]` makes one on the VPS over SSH and prints the `pvm exit add` line for the other host (`--raw`: only the invite). It runs the VPS's own `pvm-exit invite` (a user-mode install as the SSH user, a system one as root, or with `sudo -n`; a sudo that wants a password is refused with the command to run there), passing `--server` as the address this host uses for the exit, so a VPS without `public_endpoint` works too. The SSH destination comes from `pvm exit deploy`, or from the last `--ssh`, saved in the exit entry; no admin token is kept on the host. Without a terminal, ssh runs in batch mode.
+
+Without SSH from the host, set up the VPS by hand and pass the invite:
+
+```bash
+# on the VPS, one of:
+sudo apt install ./pvm-exit_<version>_amd64.deb                 # starts the service
+sh install-exit.sh --public-endpoint vps.example.com             # scripts/install-exit.sh; as root or as a user; needs gh, no login
+sudo pvm-exit invite laptop --host vps.example.com --raw         # prints the invite, pvmx1:...
+
+# on the host, paste it on stdin so it stays out of shell history:
+pvm exit add my-exit --invite -
+# or from a private file: pvm exit add my-exit --invite-file invite.txt
+```
+
+The VPS side:
+- `pvm-exit init [--user]` installs and starts the service; `/etc/pvm-exit/config.yaml` (user mode: `~/.config/pvm-exit/config.yaml`) holds `listen`, `public_endpoint`, `transport`, `nat`, `tun_prefix`, `subnet_base`, `udp_port`, `tcp_port`, `timezone` and `domain_allow_cidr`; unknown keys are rejected. Edit it and run `sudo systemctl restart pvm-exit`.
+- The system service runs as the `pvm-exit` user. Kernel NAT gets `CAP_NET_ADMIN` and `CAP_NET_RAW` only, with forwarding enabled in `/etc/sysctl.d/60-pvm-exit.conf`; userspace NAT runs with no capabilities.
+- `pvm-exit invite <name> [--role enroll|admin] [--ttl 15m] [--max-peers 64]`, `invite ls`, `invite rm <id>`: an invite works once, within its TTL (at most 24h). An enroll token registers peers and sees and removes only its own; an admin token can do everything.
+- `pvm-exit token ls` shows each token with its peers; `pvm-exit token rm <id>` revokes it and removes its peers (`--keep-peers` keeps them). On the host, `pvm exit rm <name>` removes its peer and revokes the host's own enroll token once it has no peer left; an admin token is never revoked this way. `pvm-exit peers` and `pvm-exit info` show the rest.
+- `pvm-exit uninstall [--user]` stops the service and keeps the config, token, certificate and peers.
+
+Migrating a `pvm exit-agent install` deployment: `sudo pvm-exit init --migrate` (or `pvm exit deploy my-exit --ssh ... --migrate` for a new host entry) reads the old unit's flags into a config and keeps the state directory, so the fingerprint, token and peers carry over and existing hosts keep working. A token file in `/etc/pvm-exit` takes the standard name `admin.token`, and the old `/etc/sysctl.d/99-pvm-exit.conf` gives way to `60-pvm-exit.conf`. The old service is stopped and its unit renamed to `pvm-exit-agent.service.migrated`. The old unit seldom set a public address, so pass `--public-endpoint HOST` to `init --migrate`, or `--host HOST` to each `invite`. Existing hosts still hold the admin token; to give one an enroll token, `pvm exit rm` it and add it again with an invite. Without `--migrate`, `init` refuses to run next to the old service. pvm v1.4.0 removed `pvm exit-agent`: a VPS whose pvm was upgraded before migrating logs that error and its exit stays down until `pvm-exit init --migrate`, which does not need the old binary.
+
 Notes:
-- Roll back a failed deploy: `ssh $VPS 'mv /usr/local/bin/pvm.prev /usr/local/bin/pvm && systemctl restart pvm-exit-agent'`.
-- Existing production exits are already running — do not redeploy a name that is already registered. Upgrade the binary with the same download, install, and service-restart flow without registering the exit again.
+- Existing production exits are already running — do not redeploy a name that is already registered. To upgrade, run `pvm exit deploy` with a new name only when a new host entry is wanted; otherwise upgrade the package, or install the new binary and run `sudo pvm-exit init` again, which keeps the config and restarts the service.
 - Both amd64 and arm64 binaries come from GitHub Releases — no local build needed.
-- Speed probes never touch third-party public servers: the exit-agent serves `/speed?bytes=N` (64MB cap) and `/ping` at `.1:18081` on each tunnel NIC, reachable only inside the tunnel. The gateway uses `/ping` as its data-plane health probe.
-- Registrations idle for 24h are reaped by the exit-agent; a gateway returning after sleep re-enrolls automatically with its persisted peer key.
-- Exit timezone suggestions use the local system timezone, or `--timezone`; no geolocation service is contacted. Private/metadata/local-host destinations are blocked unless explicitly permitted by a narrow `--domain-allow-cidr`. Restart after changing VPS interface addresses.
-- exit-agent NAT backends: `nft` / `iptables` / `userspace`; userspace needs no root and forwards TCP/UDP/ICMP. ICMP uses Linux ping sockets, so insufficient socket permission drops only that ICMP flow and never falls back to another egress.
-- VPS firewall: accept TCP 18443 (`--listen`), UDP 18443 (`--udp-port`) and TCP 18444 (`--tcp-port`). With the `nft`/`iptables` backends, also forward from the agent's TUN devices `pvmexit0` (UDP transport) and `pvmexit1` (TCP transport); the prefix follows `--tun-prefix`. A forward drop outside the agent's table, such as ufw's default `deny (routed)`, cannot be overridden by the agent: `pvm exit test` passes while routed VMs cannot open connections (ping may still work). Fix with `ufw route allow in on pvmexit0 out on <uplink>` and the same for `pvmexit1`.
-- Tunnel pools use separate `/16` networks: UDP `10.<base>.0.0/16`, TCP `10.<base+1>.0.0/16` (default base `99`). Set a different `--subnet-base` for multiple agents on one VPS or to avoid VPS-internal networks. A larger pool does not prevent address conflicts. Changing the layout drops stale registrations; expect tunnels to re-enroll.
+- Speed probes never touch third-party public servers: the exit server serves `/speed?bytes=N` (64MB cap) and `/ping` at `.1:18081` on each tunnel NIC, reachable only inside the tunnel. The gateway uses `/ping` as its data-plane health probe.
+- Registrations idle for 24h are reaped by the exit server; a gateway returning after sleep re-enrolls automatically with its persisted peer key. `pvm exit test` re-enrolls the host entry when the handshake fails, or when the handshake works but the probes get no reply because the server holds the key under another tunnel IP; it saves the corrected entry and retries.
+- The timezone an exit server suggests is its system timezone, or `timezone` in its config; the server contacts no geolocation service. Clients use it only until a VM routes through the exit and the lookup of its public IP succeeds. Private/metadata/local-host destinations are blocked unless explicitly permitted by a narrow `domain_allow_cidr`. Restart after changing VPS interface addresses.
+- Exit NAT backends (`nat` in the config): `nft` / `iptables` / `userspace`; userspace needs no root and forwards TCP/UDP/ICMP. ICMP uses Linux ping sockets, so insufficient socket permission drops only that ICMP flow and never falls back to another egress.
+- VPS firewall: accept TCP 18443 (`listen`), UDP 18443 (`udp_port`) and TCP 18444 (`tcp_port`). With the `nft`/`iptables` backends, also forward from the server's TUN devices `pvmexit0` (UDP transport) and `pvmexit1` (TCP transport); the prefix follows `tun_prefix`. A forward drop outside the server's table, such as ufw's default `deny (routed)`, cannot be overridden by the server: `pvm exit test` passes while routed VMs cannot open connections (ping may still work). Fix with `ufw route allow in on pvmexit0 out on <uplink>` and the same for `pvmexit1`.
+- Tunnel pools use separate `/16` networks: UDP `10.<base>.0.0/16`, TCP `10.<base+1>.0.0/16` (default base `99`). Set a different `subnet_base` for multiple exit servers on one VPS or to avoid VPS-internal networks. A larger pool does not prevent address conflicts. Changing the layout drops stale registrations; expect tunnels to re-enroll.
 
 ### Add a Cloudflare WARP exit without a VPS
 
@@ -411,7 +408,7 @@ pvm route dev1 --via my-warp
 - If registration fails and remote rollback also fails, pvm writes `<name>.warp-pending` and refuses to register that name again until the device is restored or revoked. Follow the recovery instruction in the error.
 - Registration alone changes no routes. Bind a VM explicitly with `pvm route`, or use `pvm route default --via my-warp` deliberately. `pvm exit rm my-warp` removes the local entry and makes a best-effort Cloudflare device deletion.
 - WARP uses UDP WireGuard only. `pvm exit test` is handshake-only for WARP; the self-contained TCP/UDP/ICMP probes and VPS-only `--speed` / `client-config` are not available. Default-exit and explicit fake-ip split domains resolve through `1.1.1.1` inside the WARP tunnel, never through host DNS.
-- WARP egress location can vary and has no pvm VPS timezone probe. Set the intended region explicitly with `--tz` / `--locale`, or later with `pvm exit set`, before routing a VM.
+- WARP egress location can vary and has no server timezone; a VM routed through WARP takes the zone of the egress IP seen at the route switch. Set the intended region explicitly with `--tz` / `--locale`, or later with `pvm exit set`, to pin it; `pvm exit set <name> --tz auto --locale auto` drops the pin again.
 
 ### Connect a standard WireGuard client
 

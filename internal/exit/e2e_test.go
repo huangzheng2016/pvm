@@ -14,7 +14,7 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-// inProcessServer starts an exit-agent with netstack TUNs (no root, no OS
+// inProcessServer starts an exit server with netstack TUNs (no root, no OS
 // network changes) and returns the server plus its netstack nets per tun name.
 func inProcessServer(t *testing.T, transports string) (*Server, map[string]*netstack.Net) {
 	t.Helper()

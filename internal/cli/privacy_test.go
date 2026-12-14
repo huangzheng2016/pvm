@@ -51,9 +51,11 @@ func TestRouteExplanationUsesRulePriorityWithoutResolving(t *testing.T) {
 	cl := &cluster.Cluster{DefaultExit: "my-exit", VMExits: map[string]string{"dev1": "direct"}, Rules: []rules.Rule{
 		{Type: rules.CIDR, Pattern: "203.0.113.0/24", Action: rules.Direct},
 		{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Proxy, Exit: "my-exit"},
+		{Type: rules.DomainSuffix, Pattern: "example.net", Action: rules.Proxy, Exit: "noexit"},
 	}}
 	for _, tt := range []struct{ destination, want string }{
 		{"example.com", "proxy (explicit rule"},
+		{"www.example.net", "noexit (explicit rule; blocked"},
 		{"203.0.113.1", "direct (explicit rule"},
 		{"dev1.pvm.internal", "cluster-local"},
 		{"unmatched.test", "direct (VM override"},

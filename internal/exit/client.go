@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// Client talks to an exit-agent control plane with TOFU cert pinning.
+// Client talks to an exit server control plane with TOFU cert pinning.
 type Client struct {
 	Server      string // host:port of the TLS control plane
 	Token       string

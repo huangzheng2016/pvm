@@ -334,6 +334,20 @@ func TestRuleDriftMigratesUnscopedEndpointRule(t *testing.T) {
 	if len(ruleCalls(log2)) != 0 {
 		t.Fatalf("scoped fwmark 0x0 still read as drift: %v", ruleCalls(log2))
 	}
+
+	// iproute2 (6.1 and 6.19 checked) lists the scoped rule as fwmark "0"
+	log3 := stubIPRule(t)
+	listed := actualRulesFor(m)
+	for i := range listed {
+		if listed[i].Priority == rulePrefEndpoint {
+			listed[i].Fwmark = "0"
+		}
+	}
+	stubIPRuleList(t, func() ([]ipRuleShowEntry, error) { return listed, nil })
+	m.reconcileActualRulesLocked()
+	if len(ruleCalls(log3)) != 0 {
+		t.Fatalf("fwmark 0 as iproute2 lists it read as drift: %v", ruleCalls(log3))
+	}
 }
 
 func TestRuleDriftMatchesSplitPrefixLengths(t *testing.T) {

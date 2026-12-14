@@ -16,7 +16,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
-// UDPProbePort is the tunnel-side UDP port of the exit-agent's built-in
+// UDPProbePort is the tunnel-side UDP port of the exit server's built-in
 // probe (server .1 only). It answers magic+nonce challenges with the exact
 // nonce, proving the tunnel carries UDP to the agent itself without any
 // third-party service.
@@ -132,7 +132,7 @@ func probeExchange(ctx context.Context, timeout time.Duration, what string,
 	}
 }
 
-// ProbeUDP challenges the exit-agent's own probe on the tunnel-side
+// ProbeUDP challenges the exit server's own probe on the tunnel-side
 // serverIP:UDPProbePort through the WireGuard netstack and verifies the
 // exact echoed reply, its source address, and the nonce.
 func (t *Tunnel) ProbeUDP(ctx context.Context, serverIP netip.Addr) error {
@@ -213,7 +213,7 @@ func checkICMPProbeReply(reply []byte, seq uint16, payload []byte) error {
 	return nil
 }
 
-// ProbeICMP pings the exit-agent's tunnel-side serverIP through the
+// ProbeICMP pings the exit server's tunnel-side serverIP through the
 // WireGuard netstack and verifies the echo reply's type, sequence, and
 // payload. Netfilter agents answer on the tunnel NIC itself; userspace
 // agents answer inside their NAT stack. No third party is involved.

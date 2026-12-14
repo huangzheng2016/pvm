@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -69,7 +70,8 @@ func TestDumpMappingsPrivateAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Mode().Perm() != 0600 {
+	// Windows has no Unix permission bits
+	if runtime.GOOS != "windows" && st.Mode().Perm() != 0600 {
 		t.Fatalf("mode = %o", st.Mode().Perm())
 	}
 	b, err := os.ReadFile(path)

@@ -102,32 +102,25 @@ pvm route dev1 --via my-warp
 
 ### 失败即断网的出口路由
 
-注册一个 VPS 出口，让整台虚拟机经由它上网。TCP、UDP 和 ICMP 经 WireGuard（UDP 或 TCP 承载）转发；隧道断开时流量直接丢弃，不会回落到宿主机的网络。
+注册一个出口，让整台虚拟机经它出网。TCP、UDP 和 ICMP 都经 WireGuard（UDP 或 TCP 传输）。隧道断开时流量被丢弃，绝不改走宿主机。
 
 ```bash
-pvm exit add my-exit --server vps.example.com:18443 --token YOUR_TOKEN
+pvm exit add my-exit --server vps.example.com:18443 --token YOUR_TOKEN   # 自己的 VPS
+pvm exit add-warp my-warp                                                # Cloudflare WARP，无需部署
+pvm exit import my-sub --file clash.yaml --select NODE                   # Clash/Mihomo/Surge 节点
+pvm exit import my-sub --subscription - --select NODE < link.txt         # 来自订阅链接，每天更新
+pvm exit test my-sub                                                     # 每个节点：能否连通、延迟、带宽
+pvm exit set my-sub --chain RELAY,NODE                                   # 切换节点或链路
 pvm route dev1 --via my-exit
-pvm ssh dev1 'curl -s ipinfo.io'
-pvm route dev1 --via direct
-```
-
-也可以使用 Cloudflare WARP，无需部署 VPS，也不用在虚拟机里安装任何东西：
-
-```bash
-pvm exit add-warp my-warp
-pvm route dev1 --via my-warp
-```
-
-让所有未显式设置路由的虚拟机都走某个出口，并按域名或网段添加分流规则：
-
-```bash
-pvm route default --via my-exit
-pvm route add direct --domain-suffix example.com
-pvm route add proxy --domain-suffix example.com --via my-exit
+pvm route default --via my-exit                       # 所有没有单独设置路由的虚拟机
+pvm route dev1 --via noexit                           # 断开外部网络，SSH 和端口映射保留
+pvm route dev1 --via default                          # 重新跟随集群默认出口
+pvm route add direct --domain-suffix example.com      # 分流
+pvm route add proxy --domain-suffix example.net --via noexit   # 对所有虚拟机屏蔽一个域名
 pvm route ls
 ```
 
-只有显式的 direct 和 internal 规则可以绕过所选出口。自己部署出口见[在 VPS 上部署出口](#在-vps-上部署出口)。
+`direct`、`noexit` 和 `default` 是路由名而不是出口，出口不能使用这几个名字。只有显式的 `direct` 和 `internal` 规则会绕过出口。直连的虚拟机默认访问不到宿主机局域网，除非有规则放行。自己部署出口见[在 VPS 上部署出口](#在-vps-上部署出口)。
 
 ### 检查与自动化
 
@@ -226,28 +219,32 @@ pvm qemu use --vm dev1 --virgl    # Windows：给一台虚拟机加 virgl GPU，
 
 ## 在 VPS 上部署出口
 
-先校验对应 VPS 架构的发布包，并创建仅所有者可读的 token 文件，然后把出口 agent 作为常驻服务运行：
+VPS 上运行的是只含服务端功能的 `pvm-exit`。在宿主机上一条命令即可经 SSH 安装、启动并添加出口：
 
 ```bash
-pvm exit-agent --listen :18443 --token-file /etc/pvm-exit/token
+pvm exit deploy my-exit --ssh root@vps.example.com
 ```
 
-然后在宿主机上用 `pvm exit add` 注册它。完整的 SSH 部署流程（包括 systemd unit、指纹校验、测速和回滚）见 [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh)。
+SSH 已经验证了 VPS 的身份，所以证书指纹随一次性邀请串一起传回，不需要手动复制 token。用有 sudo 权限的用户时安装系统服务；`--user-mode` 安装 systemd 用户服务，使用用户态 NAT，完全不需要 root；但需要管理员为该用户开启 linger（执行一次 `sudo loginctl enable-linger USER`），否则用户退出登录后服务就会停止。
 
-VPS 防火墙必须放行 TCP 18443（控制面，`--listen`）、UDP 18443（WireGuard over UDP，`--udp-port`）和 TCP 18444（WireGuard over TCP，`--tcp-port`）。使用 `nft` 或 `iptables` NAT 后端时，还必须允许转发出口 agent 的 TUN 设备流量：UDP 传输为 `pvmexit0`，TCP 传输为 `pvmexit1`（前缀随 `--tun-prefix` 变化）。出口 agent 自己的 nftables 表无法覆盖转发路径上其他地方的丢弃规则，例如 ufw 默认的 `deny (routed)`。这种情况下 `pvm exit test` 仍然通过，因为它只探测出口 agent 本身，但经该出口路由的虚拟机无法向互联网建立连接，ping 却可能仍然正常。使用 ufw 时放行转发，并把 `eth0` 换成 VPS 的公网网卡：
+系统服务以 `pvm-exit` 用户运行：内核 NAT 只授予 `CAP_NET_ADMIN` 和 `CAP_NET_RAW`，用户态 NAT 不授予任何 capability。配置在 `/etc/pvm-exit/config.yaml`。如果想在 VPS 上自己安装，可以用发布页的 `.deb`（`sudo apt install ./pvm-exit_<version>_amd64.deb`）或 `scripts/install-exit.sh`（它用 `gh` 校验发布的 attestation，不需要登录 GitHub），然后在 VPS 上生成邀请串：
+
+```bash
+sudo pvm-exit invite laptop        # 输出：pvm exit add my-exit --invite pvmx1:...
+```
+
+能经 SSH 连到 VPS 的宿主机上，`pvm exit invite my-exit laptop` 会在 VPS 上生成邀请串，并打印给另一台电脑用的 `pvm exit add` 命令；它记得 `pvm exit deploy` 用过的 SSH 地址，否则第一次用 `--ssh root@vps.example.com` 指定；`--ttl` 设置有效期（最长 24 小时）。
+
+邀请串只能用一次，15 分钟后过期。它给宿主机发放一个独立的 token，只能注册 peer，不能管理服务器；用 `pvm-exit token ls` 和 `pvm-exit token rm <id>` 查看和吊销；`pvm exit rm` 在本机 token 不再有 peer 时也会吊销它。用 pvm v1.3.x 或更早版本的 `pvm exit-agent install` 部署的 VPS，用 `pvm-exit init --migrate`（或 `pvm exit deploy ... --migrate`）迁移，token、指纹和 peer 都保留。pvm v1.4.0 已没有 `pvm exit-agent`，所以要先迁移这样的 VPS，再升级它上面的 pvm。详见 [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh)。
+
+VPS 防火墙需要放行 TCP 18443（控制面）、UDP 18443（WireGuard over UDP）和 TCP 18444（WireGuard over TCP），并允许转发 `pvmexit0`、`pvmexit1` 设备的流量。ufw 默认的 `deny (routed)` 会拦截这种转发，需要放行（把 `eth0` 换成 VPS 的公网网卡）：
 
 ```bash
 ufw route allow in on pvmexit0 out on eth0
 ufw route allow in on pvmexit1 out on eth0
 ```
 
-要让手机或笔记本用标准 WireGuard 客户端连接，可从 UDP 出口导出一份独立的客户端配置：
-
-```bash
-pvm exit client-config my-exit --output phone.conf
-```
-
-该命令会生成新的客户端密钥、在出口 agent 上登记，以 `0600` 权限写出配置文件，并显示供手机 App 扫描的二维码。每台设备执行一次。标准客户端只支持 UDP，得到的是全隧道 IPv4 VPN，不包含 pvm gateway 的 DNS 或分流规则。IPv6 不走隧道。
+手机或笔记本可以用标准 WireGuard 客户端连接：`pvm exit client-config my-exit --output phone.conf` 导出配置并显示二维码。每台设备用一份配置。它是普通的 IPv4 全局隧道，没有 pvm 的 DNS 和分流。
 
 ## 升级
 

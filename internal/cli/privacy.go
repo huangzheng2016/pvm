@@ -90,8 +90,10 @@ func privacyChecks(p *paths.Paths, name string) []auditCheck {
 	if !ok {
 		via = cl.DefaultExit
 	}
-	if via == "" || via == "direct" {
+	if via == "" || via == exit.RouteDirect {
 		add("default_route", "warn", "unmatched traffic uses host egress")
+	} else if via == exit.RouteNoExit {
+		add("default_route", "ok", "noexit: external egress is blocked")
 	} else if _, err := exit.LoadEntry(filepath.Join(p.Home, "exits"), via); err != nil {
 		add("default_route", "fail", "selected exit is missing or unreadable")
 	} else {
@@ -157,6 +159,15 @@ func CmdDoctor(args []string) int {
 	specs, err := vm.ListAll(p)
 	if err != nil {
 		checks = append(checks, auditCheck{"metadata", "fail", "one or more VM metadata files are unreadable"})
+	}
+	if entries, err := exit.ListEntries(filepath.Join(p.Home, "exits")); err != nil {
+		checks = append(checks, auditCheck{"exit_names", "fail", "one or more exit files are unreadable"})
+	} else {
+		for _, e := range entries {
+			if exit.Reserved(e.Name) {
+				checks = append(checks, auditCheck{"exit_names", "fail", exit.ReservedNameNote(e.Name)})
+			}
+		}
 	}
 	store, err := cluster.LoadStore(p.Clusters)
 	if err != nil {
@@ -308,6 +319,9 @@ func routeExplanation(cl *cluster.Cluster, name, destination string) (string, er
 		if d.Internal {
 			return "configured route: cluster-local (built-in internal suffix)", nil
 		}
+		if d.Action == rules.Proxy && d.Exit == exit.RouteNoExit {
+			return "configured route: noexit (explicit rule; blocked)", nil
+		}
 		if d.Action == rules.Proxy {
 			return "configured route: proxy (explicit rule; exit name withheld)", nil
 		}
@@ -320,8 +334,11 @@ func routeExplanation(cl *cluster.Cluster, name, destination string) (string, er
 	} else {
 		via = cl.DefaultExit
 	}
-	if via == "" || via == "direct" {
+	if via == "" || via == exit.RouteDirect {
 		return "configured route: direct (" + source + "; host egress)", nil
+	}
+	if via == exit.RouteNoExit {
+		return "configured route: noexit (" + source + "; external egress blocked)", nil
 	}
 	return "configured route: proxy (" + source + "; exit name withheld)", nil
 }

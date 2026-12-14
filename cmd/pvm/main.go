@@ -65,14 +65,16 @@ workspace:
 
 network:
   map           map ports: pvm map [dev1] 8080:80 [--udp] | ls | rm <port> [--udp]
-  route         vm default route: pvm route dev1 --via my-exit|direct
-                split rules: pvm route add direct|proxy|internal [--domain-suffix|--domain-prefix|--domain-keyword|--cidr] <v> [--via <exit>] [--dns <srv>]
+  route         vm default route: pvm route dev1 --via my-exit|direct|noexit|default (noexit: no external egress; default: follow the cluster default)
+                split rules: pvm route add direct|proxy|internal [--domain-suffix|--domain-prefix|--domain-keyword|--cidr] <v> [--via <exit|noexit>] [--dns <srv>]
                 inspect: pvm route ls | pvm route explain dev1 example.com | pvm route rm <index>
   dns           inspect fake-ip mappings: pvm dns ls
   exit          manage exit nodes: add (--transport auto=probe&pick fastest) | add-warp | set | ls | rm | test [--speed]
                 add cloudflare warp: pvm exit add-warp my-warp
+                set up a vps over ssh and add it: pvm exit deploy my-exit --ssh root@vps.example.com [--user-mode]
+                join an exit with an invite: pvm exit add my-exit --invite <pvmx1:...|->
+                make an invite for another host on the exit's vps: pvm exit invite my-exit laptop [--ssh root@vps.example.com] [--ttl 15m]
                 export a standard wireguard client: pvm exit client-config my-exit [-o phone.conf]
-  exit-agent    run the vps exit agent: pvm exit-agent --listen :18443 --token-file <private-file>
 
 image:
   image fetch   download a base image (ubuntu:26.04, debian:13)
@@ -104,9 +106,9 @@ other:
 common choices:
   images        ubuntu:26.04 | ubuntu:24.04 | debian:13 | debian:12
   transports    udp (default, wireguard) | tcp (wireguard over tcp; pvm exits only)
-  providers     pvm exit-agent | cloudflare warp (udp only)
+  providers     pvm-exit | cloudflare warp (udp only)
   nat backends  auto | nft | iptables | userspace (no root; icmp via ping socket)
-  route via     direct | <exit-name>  (for example: my-exit)
+  route via     direct | noexit | <exit-name>  (for example: my-exit)
   backend       auto | native | wsl (windows only; PVM_BACKEND or config.yaml backend)
 
 create options:

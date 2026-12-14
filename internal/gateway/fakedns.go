@@ -153,6 +153,9 @@ func (f *fakeDNS) SetExitHooks(pol *gwpolicy.Engine, vmByIP func(net.IP) string,
 	f.markFor, f.dcAddrFor, f.dnsAddrFor = markFor, dcAddrFor, dnsAddrFor
 	f.mu.Unlock()
 	f.srv.SetExitDNS(exitForSource(pol, vmByIP), f.exitResolver())
+	f.srv.SetEgressBlocked(func(srcIP net.IP) bool {
+		return pol != nil && vmByIP != nil && pol.EgressBlocked(vmByIP(srcIP))
+	})
 }
 
 // exitForSource builds the source-IP -> effective-exit mapper handed to
@@ -208,6 +211,11 @@ func (f *fakeDNS) resolveThroughExit(ctx context.Context, name, exit string, loo
 	if mark < 0 {
 		return nil, 0, fmt.Errorf("exit %s: tunnel is down", exit)
 	}
+	if mark == mihomoMark {
+		// A Mihomo exit has no tunnel resolver: answer a fake IP so the
+		// relay hands the name to Mihomo, which resolves it at the node.
+		return nil, gwdns.ExitResolveFake, nil
+	}
 	dcAddr, _ := dcAddrFor(exit)
 	dnsAddr, _ := dnsAddrFor(exit)
 	if lookup == nil {
@@ -221,7 +229,7 @@ func (f *fakeDNS) resolveThroughExit(ctx context.Context, name, exit string, loo
 }
 
 // resolveViaExitTunnel resolves a name through one exit's tunnel: the
-// exit-agent's domain-connect resolve service when available, else the
+// exit server's domain-connect resolve service when available, else the
 // exit's in-tunnel DNS (WARP). Both dial with the exit's SO_MARK so the
 // query packets enter the right WireGuard table.
 func resolveViaExitTunnel(ctx context.Context, domain, exitName string, mark int, dcAddr, dnsAddr string) (net.IP, error) {

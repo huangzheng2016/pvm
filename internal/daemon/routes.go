@@ -42,19 +42,21 @@ func (s *Server) handleRouteList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
-// handleDefaultRoute sets the cluster-wide fallback route: an exit name,
-// or "direct"/"" to clear it.
+// handleDefaultRoute sets the cluster-wide fallback route: a registered
+// exit, direct or noexit.
 func (s *Server) handleDefaultRoute(w http.ResponseWriter, r *http.Request) {
 	var req vmRouteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err)
 		return
 	}
-	if req.Via != "" && req.Via != "direct" {
-		if _, err := exit.LoadEntry(filepath.Join(s.P.Home, "exits"), req.Via); err != nil {
-			writeErr(w, 400, fmt.Errorf("exit %q is not registered (see `pvm exit ls`)", req.Via))
-			return
-		}
+	if req.Via == exit.RouteDefault {
+		writeErr(w, 400, fmt.Errorf("the cluster default cannot follow itself; use a registered exit, %s or %s", exit.RouteDirect, exit.RouteNoExit))
+		return
+	}
+	if err := s.checkRouteTarget(req.Via); err != nil {
+		writeErr(w, 400, err)
+		return
 	}
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
@@ -92,8 +94,8 @@ func (s *Server) handleRouteAdd(w http.ResponseWriter, r *http.Request) {
 		rule.Exit, rule.DNS = "", ""
 	case rules.Proxy:
 		rule.DNS = ""
-		if _, err := exit.LoadEntry(filepath.Join(s.P.Home, "exits"), rule.Exit); err != nil {
-			writeErr(w, 400, fmt.Errorf("exit %q is not registered (see `pvm exit ls`)", rule.Exit))
+		if err := s.checkRuleExit(rule.Exit); err != nil {
+			writeErr(w, 400, err)
 			return
 		}
 	case rules.Internal:
@@ -173,7 +175,56 @@ func rollbackRoute(label string, cause error, restore, push func() error) error 
 }
 
 type vmRouteRequest struct {
-	Via string `json:"via"` // exit-node name, or "direct"
+	// A registered exit, direct, noexit, or default to follow the cluster
+	// default.
+	Via string `json:"via"`
+}
+
+// checkRouteTarget accepts a registered exit or a route target that names
+// no exit; an empty via is refused, so a missing field never changes a
+// route.
+func (s *Server) checkRouteTarget(via string) error {
+	switch via {
+	case "":
+		return fmt.Errorf("via is required: a registered exit, %s, %s or %s", exit.RouteDirect, exit.RouteNoExit, exit.RouteDefault)
+	case exit.RouteNoExit, exit.RouteDefault:
+		// An exit saved under the name before it was reserved: refuse
+		// rather than guess which one was meant.
+		if _, err := exit.LoadEntry(filepath.Join(s.P.Home, "exits"), via); err == nil {
+			return errors.New(exit.ReservedNameNote(via))
+		}
+		return nil
+	case exit.RouteDirect:
+		return nil
+	}
+	if _, err := exit.LoadEntry(filepath.Join(s.P.Home, "exits"), via); err != nil {
+		return fmt.Errorf("exit %q is not registered (see `pvm exit ls`); other routes: %s, %s, %s", via, exit.RouteDirect, exit.RouteNoExit, exit.RouteDefault)
+	}
+	return nil
+}
+
+// checkRuleExit accepts what a proxy rule may send traffic to: a
+// registered exit, or noexit to block the matched destinations.
+func (s *Server) checkRuleExit(via string) error {
+	switch via {
+	case exit.RouteDirect:
+		return fmt.Errorf("a proxy rule needs an exit; for host egress add a direct rule (pvm route add direct ...)")
+	case exit.RouteDefault, "":
+		return fmt.Errorf("a proxy rule needs --via <exit> or --via %s", exit.RouteNoExit)
+	}
+	if err := s.checkRouteTarget(via); err != nil {
+		return err
+	}
+	return nil
+}
+
+// regionExit is the exit whose timezone and locale a VM routed via takes,
+// or "" when it keeps its own: following the default, direct and noexit.
+func regionExit(via string) string {
+	if via == exit.RouteDirect || via == exit.RouteNoExit {
+		return ""
+	}
+	return via
 }
 
 func (s *Server) handleVMRoute(w http.ResponseWriter, r *http.Request) {
@@ -192,12 +243,14 @@ func (s *Server) handleVMRoute(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err)
 		return
 	}
+	if err := s.checkRouteTarget(req.Via); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	// The store keeps "follows the default" as no entry.
 	via := req.Via
-	if via != "" && via != "direct" {
-		if _, err := exit.LoadEntry(filepath.Join(s.P.Home, "exits"), via); err != nil {
-			writeErr(w, 400, fmt.Errorf("exit %q is not registered (see `pvm exit ls`)", via))
-			return
-		}
+	if via == exit.RouteDefault {
+		via = ""
 	}
 	s.cancelAgentInstall(name)
 	defer s.resumeAgentInstallIfRunning(name)
@@ -229,8 +282,32 @@ func (s *Server) handleVMRoute(w http.ResponseWriter, r *http.Request) {
 			return s.Clusters.SetVMExit(fresh.ClusterID, fresh.Name, v)
 		},
 		push: func() error { return s.pushGatewayConfig(fresh.ClusterID) },
+		deferRegion: func() error {
+			fresh.RegionPending = true
+			if err := fresh.Save(s.P); err != nil {
+				fresh.RegionPending = false
+				return fmt.Errorf("save %s spec: %w", fresh.Name, err)
+			}
+			s.cacheSpec(fresh)
+			return nil
+		},
+		gatewayRunning: func() (bool, error) {
+			cl := s.Clusters.Get(fresh.ClusterID)
+			if cl == nil {
+				return false, nil
+			}
+			gw, err := s.getSpec(cl.Gateway)
+			if errors.Is(err, errVMNotFound) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			st, err := s.instance(gw).Running()
+			return st != nil, err
+		},
 	}
-	note, restarted, err := s.switchVMRoute(fresh, via, previousExit, ops)
+	res, err := s.switchVMRoute(fresh, via, previousExit, ops)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
@@ -238,7 +315,7 @@ func (s *Server) handleVMRoute(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.vms[name] = fresh
 	s.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"vm": spec.Name, "via": via, "note": note, "restarted": restarted})
+	writeJSON(w, 200, map[string]any{"vm": spec.Name, "via": via, "note": res.note, "restarted": res.restarted, "pushed": res.pushed})
 }
 
 // vmRouteOps are the side-effecting steps of a VM route switch, injected
@@ -250,6 +327,18 @@ type vmRouteOps struct {
 	start   func() error
 	setExit func(via string) error
 	push    func() error
+	// gatewayRunning is used only for a stopped VM.
+	gatewayRunning func() (bool, error)
+	// deferRegion leaves the exit's timezone/locale to the next start: for
+	// a stopped VM, or after the restarted VM's ssh kept failing.
+	deferRegion func() error
+}
+
+type vmRouteResult struct {
+	note      string
+	restarted bool
+	// pushed is false when the exit was only saved for the next start.
+	pushed bool
 }
 
 // switchVMRoute stops a running VM before switching its exit and restarts
@@ -257,14 +346,32 @@ type vmRouteOps struct {
 // across a reboot, so a live switch would leave it on the old exit. A
 // failed push rolls the route back to previousExit, and every failure
 // path names the next command. A failed rollback leaves the VM stopped.
-func (s *Server) switchVMRoute(spec *vm.Spec, via, previousExit string, ops vmRouteOps) (note string, restarted bool, err error) {
+//
+// A stopped VM without a running gateway only has its exit saved: there
+// is nothing to push to, and the VM's next start boots the gateway and
+// pushes the config before the VM itself boots. That lets a new VM get
+// its exit before its first boot.
+//
+// The exit's timezone/locale are set over ssh, so a stopped VM gets them
+// at its next start, which fails visibly when they cannot be set.
+func (s *Server) switchVMRoute(spec *vm.Spec, via, previousExit string, ops vmRouteOps) (vmRouteResult, error) {
+	var none vmRouteResult
 	wasRunning, err := ops.running()
 	if err != nil {
-		return "", false, err
+		return none, err
 	}
+	regionVia := regionExit(via)
+	toExit := regionVia != ""
+	regionDeferred := !wasRunning && (toExit || spec.PrevTZ != "" || spec.PrevLocale != "")
 	if wasRunning {
 		if err := ops.stop(); err != nil {
-			return "", false, fmt.Errorf("cannot stop %s to switch its route: %w (route unchanged)", spec.Name, err)
+			return none, fmt.Errorf("cannot stop %s to switch its route: %w (route unchanged)", spec.Name, err)
+		}
+	} else if regionDeferred {
+		// Before the save: a rollback then only costs one more apply of
+		// the previous exit's profile.
+		if err := ops.deferRegion(); err != nil {
+			return none, fmt.Errorf("vm route unchanged: %w", err)
 		}
 	}
 	restore := func() error {
@@ -275,38 +382,67 @@ func (s *Server) switchVMRoute(spec *vm.Spec, via, previousExit string, ops vmRo
 	}
 	if err := ops.setExit(via); err != nil {
 		if rerr := restore(); rerr != nil {
-			return "", false, fmt.Errorf("%w (additionally failed to restart %s: %v; run `pvm start %s`)", err, spec.Name, rerr, spec.Name)
+			return none, fmt.Errorf("%w (additionally failed to restart %s: %v; run `pvm start %s`)", err, spec.Name, rerr, spec.Name)
 		}
-		return "", false, err
+		return none, err
 	}
-	if err := ops.push(); err != nil {
+	push := ops.push
+	pushed := true
+	if !wasRunning {
+		// asked after the save, so a gateway that starts meanwhile
+		// renders the new exit
+		up, err := ops.gatewayRunning()
+		if err != nil {
+			if rbErr := ops.setExit(previousExit); rbErr != nil {
+				return none, errors.Join(err, fmt.Errorf("route rollback save failed; inspect `pvm route ls` and retry `pvm route %s --via %s`: %w", spec.Name, routeExitLabel(via), rbErr))
+			}
+			return none, fmt.Errorf("vm route unchanged, cannot tell whether the gateway runs: %w", err)
+		}
+		if !up {
+			pushed = false
+			push = func() error { return nil }
+		}
+	}
+	if err := push(); err != nil {
 		next := fmt.Sprintf("fix the gateway and retry `pvm route %s --via %s`", spec.Name, routeExitLabel(via))
 		if rbErr := ops.setExit(previousExit); rbErr != nil {
-			return "", false, errors.Join(fmt.Errorf("gateway push failed: %w", err),
+			return none, errors.Join(fmt.Errorf("gateway push failed: %w", err),
 				fmt.Errorf("route rollback save failed; VM remains stopped; %s: %w", next, rbErr))
 		}
-		if rbErr := ops.push(); rbErr != nil {
-			return "", false, errors.Join(fmt.Errorf("gateway push failed: %w", err),
+		if rbErr := push(); rbErr != nil {
+			return none, errors.Join(fmt.Errorf("gateway push failed: %w", err),
 				fmt.Errorf("route state rolled back to %s, but rollback config push failed; VM remains stopped; %s: %w", routeExitLabel(previousExit), next, rbErr))
 		}
 		rollbackErr := fmt.Errorf("vm route rolled back to %s after gateway push failed; %s: %w", routeExitLabel(previousExit), next, err)
 		if rerr := restore(); rerr != nil {
-			return "", false, errors.Join(rollbackErr, fmt.Errorf("restarting %s failed; run `pvm start %s`: %w", spec.Name, spec.Name, rerr))
+			return none, errors.Join(rollbackErr, fmt.Errorf("restarting %s failed; run `pvm start %s`: %w", spec.Name, spec.Name, rerr))
 		}
-		return "", false, rollbackErr
+		return none, rollbackErr
 	}
-	if wasRunning {
-		if err := ops.start(); err != nil {
-			return "", false, fmt.Errorf("route switched to %s, but restarting %s failed: %w", routeExitLabel(via), spec.Name, err)
+	res := vmRouteResult{pushed: pushed}
+	if !wasRunning {
+		if regionDeferred {
+			res.note = fmt.Sprintf("timezone/locale are set for this route when %s next starts", spec.Name)
 		}
-		restarted = true
+		return res, nil
 	}
-	if via == "direct" || via == "" {
-		note = s.restoreRegion(spec)
+	if err := ops.start(); err != nil {
+		return none, fmt.Errorf("route switched to %s, but restarting %s failed: %w", routeExitLabel(via), spec.Name, err)
+	}
+	res.restarted = true
+	if toExit {
+		res.note = s.applyRegionProfile(spec, regionVia)
 	} else {
-		note = s.applyRegionProfile(spec, via)
+		res.note = s.restoreRegion(spec)
 	}
-	return note, restarted, nil
+	if regionRetryable(res.note) {
+		if err := ops.deferRegion(); err != nil {
+			res.note += fmt.Sprintf("; marking it for the next start also failed: %v", err)
+		} else {
+			res.note += fmt.Sprintf("; retried when %s next starts", spec.Name)
+		}
+	}
+	return res, nil
 }
 
 // routeSwitchReadyTimeout bounds the post-restart ssh wait so a route
@@ -338,7 +474,7 @@ func (s *Server) startForRouteSwitch(spec *vm.Spec) error {
 
 func routeExitLabel(via string) string {
 	if via == "" {
-		return "direct"
+		return exit.RouteDefault
 	}
 	return via
 }
