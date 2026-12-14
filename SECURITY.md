@@ -5,7 +5,7 @@ description: Review pvm's host, guest, image, credential, and network security b
 
 # pvm security: boundaries and verification
 
-`pvm security` prints this guide.
+`pvm security` prints this guide. A Chinese translation is in SECURITY.zh-CN.md in the repository.
 
 pvm provides local QEMU development VMs and configurable network routing. It does not guarantee anonymity, an undetectable VM, a new third-party application identity, or any service's account or risk-control outcome.
 

@@ -280,7 +280,7 @@ ufw route allow in on pvmexit1 out on eth0
 ## 文档
 
 - [SKILL.md](SKILL.md)：面向人和 agent 的完整手册；`pvm skill` 打印同一内容。
-- [SECURITY.md](SECURITY.md)：信任边界、凭据、镜像、QEMU 和网络检查；`pvm security` 打印同样的内容。
+- [SECURITY.md](SECURITY.md)（[简体中文](SECURITY.zh-CN.md)）：信任边界、凭据、镜像、QEMU 和网络检查；`pvm security` 打印英文版。
 - [AGENTS.md](AGENTS.md)：仓库地图、构建测试流程和开发规则。
 
 ## 开发

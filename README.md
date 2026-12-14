@@ -280,7 +280,7 @@ Update checks are off by default; set `update_check: true` in `~/.pvm/config.yam
 ## Documentation
 
 - [SKILL.md](SKILL.md): the full manual for people and agents; `pvm skill` prints it.
-- [SECURITY.md](SECURITY.md): trust boundaries, credentials, images, QEMU and network checks; `pvm security` prints it.
+- [SECURITY.md](SECURITY.md) ([简体中文](SECURITY.zh-CN.md)): trust boundaries, credentials, images, QEMU and network checks; `pvm security` prints the English version.
 - [AGENTS.md](AGENTS.md): repository map, build and test workflow, and development rules.
 
 ## Development
