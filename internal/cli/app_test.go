@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +15,75 @@ import (
 
 // A command started inside a workspace is sent with its guest folder and
 // the workspace root; a web app and a start outside a workspace are not.
+func TestAppStartSendsWorkspaceFolder(t *testing.T) {
+	var body map[string]any
+	note := ""
+	p, _ := fakeVMDaemonWith(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/v1/vms/dev1/apps/prepare":
+			fmt.Fprintln(w, `{"done":true}`)
+		case "/v1/vms/dev1/apps":
+			body = nil
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(201)
+			json.NewEncoder(w).Encode(map[string]any{"app": map[string]any{"id": "gedit"}, "note": note})
+		default:
+			return false
+		}
+		return true
+	}, "dev1")
+	host := t.TempDir()
+	sub := filepath.Join(host, "my docs", "it's")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	saveWorkspace(t, p, "web", "dev1", host)
+	start := func(args ...string) string {
+		t.Helper()
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := os.Stderr
+		os.Stderr = w
+		code, _ := captureStdout(t, func() int { return cmdAppStart(p, append([]string{"--no-attach"}, args...)) })
+		os.Stderr = old
+		w.Close()
+		errOut, _ := io.ReadAll(r)
+		r.Close()
+		if code != 0 {
+			t.Fatalf("pvm app %q: exit %d: %s", args, code, errOut)
+		}
+		return string(errOut)
+	}
+
+	t.Chdir(sub)
+	note = "/workspace/web/my docs/it's is not in the vm; starting in /workspace/web"
+	errOut := start("--", "gedit")
+	if body["cwd"] != "/workspace/web/my docs/it's" || body["cwd_root"] != "/workspace/web" {
+		t.Errorf("in a workspace folder: body = %v", body)
+	}
+	if !strings.Contains(errOut, "pvm: "+note+"\n") {
+		t.Errorf("note not printed: %q", errOut)
+	}
+	note = ""
+	t.Chdir(host)
+	if start("dev1", "--", "gedit"); body["cwd"] != "/workspace/web" || body["cwd_root"] != "/workspace/web" {
+		t.Errorf("in the workspace root: body = %v", body)
+	}
+	start("https://example.com")
+	if _, ok := body["cwd"]; ok || body["cwd_root"] != nil {
+		t.Errorf("web app: body = %v", body)
+	}
+	t.Chdir(t.TempDir())
+	start("dev1", "--", "gedit")
+	if _, ok := body["cwd"]; ok || body["cwd_root"] != nil {
+		t.Errorf("outside a workspace: body = %v", body)
+	}
+}
+
 func TestFlagsFirstLeavesBoolFlagsAlone(t *testing.T) {
 	fs := flag.NewFlagSet("app", flag.ContinueOnError)
 	fs.String("name", "", "")
@@ -122,7 +192,7 @@ func TestAppInstallAndList(t *testing.T) {
 	var code int
 	var out string
 	errOut := captureStderr(t, func() {
-		code, out = captureStdout(t, func() int { return CmdApp([]string{"install", "dev1", "claude-desktop", "codex", "claude-code"}) })
+		code, out = captureStdout(t, func() int { return CmdApp([]string{"install", "claude-desktop", "codex", "claude-code"}) })
 	})
 	if code != 1 || out != "installed claude-desktop in dev1\n" {
 		t.Errorf("install: exit %d, stdout %q", code, out)

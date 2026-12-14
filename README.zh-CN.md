@@ -178,7 +178,7 @@ pvm workspace pull web
 
 上传会跳过 `.gitignore` 匹配的路径和 `node_modules`，`.pvmignore` 可追加规则。pvm 拒绝共享主目录、文件系统根目录、它自己的数据目录，以及含 `.ssh`、`.aws`、`.env` 等凭据的目录（`pvm mount --allow-sensitive` 可覆盖）。`pvm workspace rm` 从不删除宿主机文件。详见 [docs/design/workspace.md](https://github.com/BitterOrange/pvm/blob/4e14241/docs/design/workspace.md)。
 
-**可以省略虚拟机名。** `pvm ssh`、`pvm exec`、`pvm app` 和 `pvm map` 使用 `pvm default dev1` 设置的虚拟机，没有设置就用唯一的那台。在终端里，虚拟机没启动时 pvm 会先问你。
+**可以省略虚拟机名。** 在工作区目录里，`pvm ssh`、`pvm exec`、`pvm app` 和 `pvm map` 使用该工作区的虚拟机，并从对应目录开始。在别处则使用 `pvm default dev1` 设置的虚拟机，没有设置就用唯一的那台。在终端里，虚拟机没启动时 pvm 会先问你。
 
 ### 按负载调度与登录时启动
 

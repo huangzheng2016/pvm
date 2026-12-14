@@ -22,7 +22,7 @@ vm:
                 (disk in gb, grow-only; vcpus and memory cannot change while a ram snapshot waits to be restored)
   compact       reclaim unused host disk space (vm must be stopped): pvm compact dev1
   mount         dynamic host mounts: pvm mount [dev1] [--profile coherent|readahead] [--read-only] [--allow-sensitive] /host:/guest | ls [dev1] | rm [dev1] /guest
-  ssh           ssh into a vm: pvm ssh [-t|-T] [--yes] [dev1] [cmd...]
+  ssh           ssh into a vm: pvm ssh [-t|-T] [--yes] [dev1] [cmd...]; inside a workspace it starts in the matching directory
   snapshot      ram snapshots: create <name> | ls [name] | rm <name>
                 (create needs a running vm; rm needs the vm stopped)
   exec          run a command via the guest agent (no network needed): pvm exec [--yes] [dev1] cmd...
@@ -32,6 +32,7 @@ vm:
   app           show one vm app as a host window (xpra): pvm app [dev1] -- gedit | pvm app [dev1] https://example.com
                 [--name ID] [--kiosk] [--no-attach] [--yes]; pvm app ls [vm] | stop [dev1] <id>|--all | attach [dev1]
                 pvm app config [dev1] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both] [--motion default|system|reduce|full]
+                inside a workspace a command starts in the matching directory
                 pvm app catalog | pvm app install [dev1] <id>... [--yes]: install built-in catalog apps in the vm
   default       show or set the default vm: pvm default [<vm>|--clear]; pvm image default [<distro:version>|--clear]
   autostart     vms that start when the daemon starts at login: pvm autostart [<vm> on|off]
@@ -47,9 +48,11 @@ vm:
   capabilities  print the machine-readable agent contract (offline, --json)
 
 default vm:
-  commands shown with [dev1] may leave the vm out. pvm then uses the one set
-  with pvm default, else the only user vm. a default vm that was deleted is
-  an error until it is changed or cleared; pvm rm clears it. stop, rm, compact, resize, snapshot, clone and route
+  commands shown with [dev1] may leave the vm out. pvm then uses the vm of the
+  workspace that contains the current directory, else the one set with
+  pvm default, else the only user vm, and prints which one on stderr. a
+  default vm that was deleted is an error until it is changed or cleared;
+  pvm rm clears it. stop, rm, compact, resize, snapshot, clone and route
   always need the name. at a terminal pvm asks before starting the
   daemon or a stopped vm, and --yes starts the vm without asking. without a
   terminal the daemon still starts on its own, but a stopped vm is an error.

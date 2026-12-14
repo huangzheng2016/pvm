@@ -178,7 +178,7 @@ pvm workspace pull web
 
 Uploads skip `.gitignore` matches and `node_modules`; `.pvmignore` adds rules. pvm refuses to share your home folder, a file system root, its own data folder, or folders with credentials such as `.ssh`, `.aws` or `.env` (`pvm mount --allow-sensitive` overrides this). `pvm workspace rm` never deletes host files. See [docs/design/workspace.md](https://github.com/BitterOrange/pvm/blob/4e14241/docs/design/workspace.md).
 
-**The VM name can be left out.** `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
+**The VM name can be left out.** Inside a workspace folder, `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the workspace's VM and start in the matching folder. Elsewhere they use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
 
 ### Power and starting at sign-in
 

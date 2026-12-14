@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -13,6 +14,37 @@ import (
 	"github.com/huangzheng2016/pvm/internal/paths"
 	"github.com/huangzheng2016/pvm/internal/workspace"
 )
+
+func TestRelInside(t *testing.T) {
+	sep := string(filepath.Separator)
+	root := filepath.Join(sep+"src", "web")
+	for _, tc := range []struct {
+		p    string
+		want string
+		ok   bool
+	}{
+		{root, "", true},
+		{root + sep, "", true},
+		{filepath.Join(root, "a", "b"), "a/b", true},
+		{filepath.Join(root, "..", "web2"), "", false},
+		{root + "2", "", false},
+		{filepath.Join(sep + "src"), "", false},
+		{sep, "", false},
+	} {
+		got, ok := relInside(root, tc.p)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("relInside(%q, %q) = %q, %v; want %q, %v", root, tc.p, got, ok, tc.want, tc.ok)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		// drive letters and folder names compare case-insensitively, and
+		// the result keeps the cwd's spelling
+		got, ok := relInside(`C:\Src\Web`, `c:\src\web\Api\v1`)
+		if !ok || got != "Api/v1" {
+			t.Errorf("windows case: %q, %v", got, ok)
+		}
+	}
+}
 
 func TestGuestDir(t *testing.T) {
 	ws := &workspace.Workspace{GuestPath: testGP}
@@ -96,6 +128,14 @@ func fakeVMDaemonWith(t *testing.T, extra func(http.ResponseWriter, *http.Reques
 	return p, daemon.NewClient(p)
 }
 
+func saveWorkspace(t *testing.T, p *paths.Paths, id, vm, host string) {
+	t.Helper()
+	ws := &workspace.Workspace{ID: id, VM: vm, Mode: workspace.ModeMount, HostPath: host, GuestPath: workspace.GuestPathFor(id)}
+	if err := workspace.NewStore(p).Save(ws); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func setDefaultVM(t *testing.T, p *paths.Paths, name string) {
 	t.Helper()
 	if err := saveDefaults(p, defaultsState{DefaultVM: name}); err != nil {
@@ -129,6 +169,122 @@ func TestRmClearsDefaultVM(t *testing.T) {
 	if code := CmdRm([]string{"gone", "-y"}); code != 1 || defaultVM(t, p) != "dev1" {
 		t.Fatalf("failed rm: %d, default vm %q", code, defaultVM(t, p))
 	}
+}
+
+func TestResolveVM(t *testing.T) {
+	t.Run("explicit name wins", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1", "dev2")
+		name, ws, _, err := resolveVM(c, p, "dev2")
+		if err != nil || name != "dev2" || ws != nil {
+			t.Fatalf("got %q %v %v", name, ws, err)
+		}
+	})
+	t.Run("workspace of the cwd", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1", "dev2")
+		outer := t.TempDir()
+		inner := filepath.Join(outer, "api")
+		if err := os.MkdirAll(filepath.Join(inner, "src"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		saveWorkspace(t, p, "outer", "dev1", outer)
+		saveWorkspace(t, p, "inner", "dev2", inner)
+		t.Chdir(filepath.Join(inner, "src"))
+		name, ws, rel, err := resolveVM(c, p, "")
+		if err != nil || name != "dev2" || ws == nil || ws.ID != "inner" || rel != "src" {
+			t.Fatalf("got %q %v %q %v", name, ws, rel, err)
+		}
+		// an explicit name for the workspace's own vm keeps the directory
+		if _, ws, rel, _ := resolveVM(c, p, "dev2"); ws == nil || rel != "src" {
+			t.Fatalf("explicit same vm lost the workspace: %v %q", ws, rel)
+		}
+		// another vm does not start in a folder it does not have
+		if _, ws, _, _ := resolveVM(c, p, "dev1"); ws != nil {
+			t.Fatalf("explicit other vm kept workspace %s", ws.ID)
+		}
+	})
+	t.Run("workspace vm deleted", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1")
+		dir := t.TempDir()
+		saveWorkspace(t, p, "web", "gone", dir)
+		t.Chdir(dir)
+		if _, _, _, err := resolveVM(c, p, ""); err == nil || !strings.Contains(err.Error(), "workspace web belongs to vm gone") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("only user vm", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1")
+		t.Chdir(t.TempDir())
+		name, ws, _, err := resolveVM(c, p, "")
+		if err != nil || name != "dev1" || ws != nil {
+			t.Fatalf("got %q %v %v", name, ws, err)
+		}
+	})
+	t.Run("default vm", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1", "dev2")
+		setDefaultVM(t, p, "dev2")
+		t.Chdir(t.TempDir())
+		name, ws, _, err := resolveVM(c, p, "")
+		if err != nil || name != "dev2" || ws != nil {
+			t.Fatalf("got %q %v %v", name, ws, err)
+		}
+		if name, _, _, _ := resolveVM(c, p, "dev1"); name != "dev1" {
+			t.Fatalf("explicit name lost to the default vm: %q", name)
+		}
+	})
+	t.Run("workspace before default vm", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1", "dev2")
+		setDefaultVM(t, p, "dev2")
+		dir := t.TempDir()
+		saveWorkspace(t, p, "web", "dev1", dir)
+		t.Chdir(dir)
+		name, ws, _, err := resolveVM(c, p, "")
+		if err != nil || name != "dev1" || ws == nil || ws.ID != "web" {
+			t.Fatalf("got %q %v %v", name, ws, err)
+		}
+	})
+	t.Run("default vm in a workspace without a vm", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1", "dev2")
+		setDefaultVM(t, p, "dev2")
+		dir := t.TempDir()
+		saveWorkspace(t, p, "web", "", dir)
+		t.Chdir(dir)
+		name, ws, _, err := resolveVM(c, p, "")
+		if err != nil || name != "dev2" || ws == nil || ws.ID != "web" {
+			t.Fatalf("got %q %v %v", name, ws, err)
+		}
+	})
+	t.Run("default vm deleted", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1")
+		setDefaultVM(t, p, "gone")
+		t.Chdir(t.TempDir())
+		_, _, _, err := resolveVM(c, p, "")
+		if err == nil || !strings.Contains(err.Error(), "default vm gone does not exist") || !strings.Contains(err.Error(), "pvm default --clear") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("default vm is a gateway", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1")
+		setDefaultVM(t, p, "pvm-gw1")
+		t.Chdir(t.TempDir())
+		if _, _, _, err := resolveVM(c, p, ""); err == nil || !strings.Contains(err.Error(), "default vm pvm-gw1 does not exist") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("several vms", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev2", "dev1")
+		t.Chdir(t.TempDir())
+		_, _, _, err := resolveVM(c, p, "")
+		if err == nil || !strings.Contains(err.Error(), "name one: dev1, dev2") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("no vm", func(t *testing.T) {
+		p, c := fakeVMDaemon(t)
+		t.Chdir(t.TempDir())
+		if _, _, _, err := resolveVM(c, p, ""); err == nil || !strings.Contains(err.Error(), "pvm create") {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }
 
 func TestSplitVMArg(t *testing.T) {

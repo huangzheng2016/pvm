@@ -2,19 +2,14 @@ package cli
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
-	"strings"
 
-	"github.com/huangzheng2016/pvm/internal/daemon"
 	"github.com/huangzheng2016/pvm/internal/fsutil"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/paths"
 	"github.com/huangzheng2016/pvm/internal/vm"
-	"github.com/huangzheng2016/pvm/internal/workspace"
 )
 
 type defaultsState struct {
@@ -121,63 +116,6 @@ func cmdImageDefault(p *paths.Paths, args []string) int {
 	return 0
 }
 
-// resolveVMName fills an omitted VM name from defaults.json, or from the only
-// user VM. Destructive commands always require an explicit name.
-func resolveVMName(p *paths.Paths, explicit string, destructive bool) (string, error) {
-	if explicit != "" {
-		return explicit, nil
-	}
-	if destructive {
-		return "", fmt.Errorf("vm name is required")
-	}
-	st := loadDefaults(p)
-	if st.DefaultVM != "" {
-		if _, err := vm.Load(p, st.DefaultVM); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return "", fmt.Errorf("default vm %q no longer exists; set a new one with `pvm default <vm>` or clear it with `pvm default --clear`", st.DefaultVM)
-			}
-			return "", err
-		}
-		return st.DefaultVM, nil
-	}
-	specs, err := vm.ListAll(p)
-	if err != nil {
-		return "", err
-	}
-	var users []string
-	for _, sp := range specs {
-		if sp.Role != "gateway" && !strings.HasPrefix(sp.Name, "bake-") {
-			users = append(users, sp.Name)
-		}
-	}
-	sort.Strings(users)
-	if len(users) == 1 {
-		return users[0], nil
-	}
-	if len(users) == 0 {
-		return "", fmt.Errorf("no user VMs yet; create one with `pvm create <name> --image <distro:version> --user <user>`")
-	}
-	return "", fmt.Errorf("multiple VMs exist (%s); pass a VM name or set `pvm default <vm>`", strings.Join(users, ", "))
-}
-
-// resolveVMNameFromArgs uses args[0] when it names an existing VM, otherwise
-// resolves the default VM and leaves args intact as command arguments.
-func resolveVMNameFromArgs(p *paths.Paths, args []string) (string, []string, error) {
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		if _, err := vm.Load(p, args[0]); err == nil {
-			return args[0], args[1:], nil
-		}
-		if len(args) > 1 {
-			return args[0], args[1:], nil
-		}
-		if specs, _ := vm.ListAll(p); len(specs) == 0 && loadDefaults(p).DefaultVM == "" {
-			return args[0], args[1:], nil
-		}
-	}
-	name, err := resolveVMName(p, "", false)
-	return name, args, err
-}
-
 func resolveDefaultImage(p *paths.Paths) (string, error) {
 	st := loadDefaults(p)
 	if st.DefaultImage != "" {
@@ -206,22 +144,4 @@ func ClearDefaultVMIfRemoved(p *paths.Paths, name string) {
 		st.DefaultVM = ""
 		_ = saveDefaults(p, st)
 	}
-}
-
-// resolveVM fills in the VM name a command was given without, from
-// `pvm default` or the only user VM.
-func resolveVM(_ *daemon.Client, p *paths.Paths, explicit string) (string, *workspace.Workspace, string, error) {
-	name, err := resolveVMName(p, explicit, false)
-	return name, nil, "", err
-}
-
-// guestDir is the directory in the VM that matches rel inside ws.
-func guestDir(ws *workspace.Workspace, rel string) (string, bool) {
-	if ws == nil || ws.GuestPath == "" {
-		return "", false
-	}
-	if rel == "" {
-		return ws.GuestPath, true
-	}
-	return ws.GuestPath + "/" + rel, true
 }

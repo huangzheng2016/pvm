@@ -88,7 +88,7 @@ pvm ssh dev1 'whoami && ls /share'
 
 #### Default VM and starting on demand
 
-- `ssh`, `exec`, `start`, `logs`, `audit`, `desktop`, `app`, `map`, `mount` and `workspace create` may leave the VM name out. PVM then uses the stored default VM, else the only user VM. With several VMs and no default VM it fails and lists the names.
+- `ssh`, `exec`, `start`, `logs`, `audit`, `desktop`, `app`, `map`, `mount` and `workspace create` may leave the VM name out. pvm then uses the VM of the workspace whose host folder contains the current directory (the innermost one), else the stored default VM, else the only user VM, and prints `pvm: using vm dev1 (workspace web)`, `pvm: using the default vm, dev1` or `pvm: using the only vm, dev1` on stderr. With several VMs, no workspace and no default VM it fails and lists the names. A workspace whose VM was deleted is an error, not a fallback to another VM.
 - The default VM is the one `pvm default dev1` stores in `~/.pvm/defaults.json`. A default VM that no longer exists is an error naming it, not a fallback to the only VM; `pvm rm` of the default VM clears it.
 - A first word that names an existing VM is the VM; anything else is the command, so `pvm ssh ls` runs `ls` in the default VM. `pvm ssh -- dev1` runs a command called `dev1`.
 - `stop`, `rm`, `compact`, `resize`, `snapshot`, `clone` and `route` always need the name. As an agent, pass the name explicitly anyway; the default exists for people at a terminal.
@@ -191,7 +191,7 @@ pvm app install dev1 claude-code codex      # install catalog apps in the VM
   - Apps install one after another, each within 15 minutes. The first failure stops the command with a non-zero exit and names the app and the ones not attempted; apps installed before it stay installed and recorded. Running it again is safe: an installed app is left as it is.
   - A window app (`claude-desktop`, `firefox`) also gets the Xpra app support first. Start it with `pvm app dev1 -- claude-desktop`; terminal apps run in `pvm ssh`.
   - `pvm app ls` lists running apps and then, per VM, the catalog apps it has. A running VM is asked which catalog commands it has, so an app installed with the image or by hand counts too; a stopped VM shows what was last seen.
-- A command starts in the VM user's home directory.
+- Run inside a workspace folder, a command starts in the matching guest directory, so `pvm app -- gedit notes.txt` opens the file next to you; outside a workspace it starts in the VM user's home directory.
 - GTK programs run with `gtk3-nocsd` preloaded, so their title bar and minimize, maximize and close buttons come from the host, like Firefox's. On Windows hosts, programs that draw their own frame, such as Electron apps, get the host's frame too, above their own top bar.
 - Chromium-based programs, recognized by `v8_context_snapshot.bin` next to the binary (Electron apps such as Claude Desktop and VS Code, and Chrome), draw as `--gpu` says, for apps started afterwards:
   - `off`, the default: `--disable-gpu`, plain software drawing, which beats Chromium's software OpenGL.
