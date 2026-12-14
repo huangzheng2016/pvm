@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -72,9 +71,11 @@ func TestSSHStreamsStderrAndPreservesAgentFallback(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/health":
 			io.WriteString(w, `{"ready":true}`)
+		case "/v1/vms":
+			io.WriteString(w, `[{"running":true,"spec":{"name":"dev1","role":"user"}}]`)
 		case "/v1/vms/dev1":
 			io.WriteString(w, `{"running":true,"gw_ssh_port":2222,"gw_user":"baker","spec":{"name":"dev1","user":"baker","ip":"203.0.113.7"}}`)
-		case "/v1/vms/dev1/exec":
+		case "/v1/vms/dev1/exec", "/v1/vms/dev1/exec/stdin":
 			execCalls.Add(1)
 			io.WriteString(w, "{\"done\":true,\"exit_code\":0}\n")
 		default:
@@ -127,8 +128,8 @@ func TestSSHStreamsStderrAndPreservesAgentFallback(t *testing.T) {
 			arguments := strings.Split(strings.TrimSuffix(string(argv), "\n"), "\n")
 			joined := strings.Join(arguments, " ")
 			for _, flag := range []string{"-F /dev/null", "-o IdentitiesOnly=yes", "-o IdentityAgent=none", "-o ForwardAgent=no"} {
-				if strings.Count(joined, flag) != 2 {
-					t.Fatalf("outer and proxy SSH must isolate credentials: missing %q in %q", flag, arguments)
+				if !strings.Contains(joined, flag) {
+					t.Fatalf("SSH must isolate credentials: missing %q in %q", flag, arguments)
 				}
 			}
 			var proxy string
@@ -137,24 +138,18 @@ func TestSSHStreamsStderrAndPreservesAgentFallback(t *testing.T) {
 					proxy = strings.TrimPrefix(arg, "ProxyCommand=")
 				}
 			}
-			if proxy == "" {
-				t.Fatal("missing proxy command")
+			if proxy != sshProxy("dev1") || !strings.HasSuffix(proxy, " __ssh-stream dev1") {
+				t.Fatalf("proxy command = %q", proxy)
 			}
-			// Execute only the proxy shell syntax against our fake ssh.
-			proxyCapture := filepath.Join(bin, "proxy-argv")
-			sh := exec.Command("/bin/sh", "-c", proxy)
-			sh.Dir = bin
-			sh.Env = append(os.Environ(), "PVM_TEST_SSH_ARGV="+proxyCapture)
-			sh.Run()
-			proxyArgv, err := os.ReadFile(proxyCapture)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(proxyArgv), "-i\n"+p.SSHKey()+"\n") {
-				t.Fatalf("proxy split or expanded key path: %q", proxyArgv)
-			}
-			if _, err := os.Stat(filepath.Join(bin, "sentinel")); !os.IsNotExist(err) {
-				t.Fatal("proxy command executed key-path substitution")
+			// the gateway hop __ssh-stream falls back to keeps its own
+			// isolated credentials and runs without a shell
+			var info vmInfoView
+			info.GatewaySSH, info.GatewayUser, info.Spec.IP = 2222, "baker", "203.0.113.7"
+			hop := strings.Join(gatewayProxyArgs(p, &info), "\n")
+			for _, want := range []string{"-i\n" + p.SSHKey() + "\n", "IdentitiesOnly=yes", "IdentityAgent=none", "-W\n203.0.113.7:22", "-p\n2222\nbaker@127.0.0.1"} {
+				if !strings.Contains(hop, want) {
+					t.Fatalf("gateway hop lacks %q:\n%s", want, hop)
+				}
 			}
 			if strings.Contains(joined, "-tt") {
 				t.Fatal("-T unexpectedly allocated a TTY")

@@ -37,6 +37,7 @@ type vmInfoView struct {
 		DiskGB        int    `json:"disk_gb"`
 		IdentityReset bool   `json:"identity_reset,omitempty"`
 		SSHKeyName    string `json:"ssh_key_name,omitempty"`
+		Autostart     bool   `json:"autostart,omitempty"`
 	} `json:"spec"`
 	Running           bool   `json:"running"`
 	PID               int    `json:"pid"`
@@ -60,6 +61,28 @@ type vmInfoView struct {
 		Source  string `json:"source"`
 		Version string `json:"version"`
 	} `json:"running_qemu,omitempty"`
+	// Power is how the daemon schedules a running VM (Windows).
+	Power *struct {
+		Mode   string  `json:"mode"`
+		Reason string  `json:"reason"`
+		Load   float64 `json:"load"`
+		Error  string  `json:"error"`
+	} `json:"power"`
+}
+
+// powerText is a VM's POWER column: eco, or perf with why it is there.
+func powerText(in vmInfoView) string {
+	p := in.Power
+	if p == nil {
+		return "-"
+	}
+	switch {
+	case p.Mode == "eco", p.Mode == "full":
+		return p.Mode
+	case p.Reason == "busy" || p.Reason == "":
+		return p.Mode
+	}
+	return p.Mode + " (" + p.Reason + ")"
 }
 
 type imageBuildOptions struct {
@@ -456,7 +479,16 @@ func CmdList(args []string) int {
 		return failErr(writeJSONOut(map[string]any{"status": "completed", "data": infos}))
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tIMAGE\tROLE\tSTATUS\tIP\tCPU\tMEM\tUSER\tUPTIME")
+	// the daemon reports power where it schedules VMs by load (Windows)
+	withPower := false
+	for _, in := range infos {
+		withPower = withPower || in.Power != nil
+	}
+	header := "NAME\tIMAGE\tROLE\tSTATUS\tIP\tCPU\tMEM\tUSER\tUPTIME"
+	if withPower {
+		header += "\tPOWER"
+	}
+	fmt.Fprintln(tw, header)
 	var failed, slow []string
 	now := time.Now()
 	for _, in := range infos {
@@ -481,6 +513,9 @@ func CmdList(args []string) int {
 		}
 		line := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s",
 			in.Spec.Name, in.Spec.Image, role, status, ip, in.Spec.CPUs, mem, in.Spec.User, in.Uptime)
+		if withPower {
+			line += "\t" + powerText(in)
+		}
 		fmt.Fprintln(tw, line)
 	}
 	tw.Flush()
@@ -721,57 +756,128 @@ func CmdRm(args []string) int {
 }
 
 func CmdSSH(args []string) int {
-	forceDefault := false
-	if len(args) > 0 && args[0] == "--" {
-		forceDefault, args = true, args[1:]
-	}
-	fs := newFlagSet("ssh", "[-t|--tty] [-T|--no-tty] [<name>] [command...]")
-	var forceTTY, disableTTY bool
+	fs := newFlagSet("ssh", "[-t|--tty] [-T|--no-tty] [--yes] [<vm>] [command...]")
+	var forceTTY, disableTTY, yes bool
 	fs.BoolVar(&forceTTY, "t", false, "force a pseudo-terminal")
 	fs.BoolVar(&forceTTY, "tty", false, "force a pseudo-terminal")
 	fs.BoolVar(&disableTTY, "T", false, "disable pseudo-terminal allocation")
 	fs.BoolVar(&disableTTY, "no-tty", false, "disable pseudo-terminal allocation")
+	fs.BoolVar(&yes, "yes", false, "start a stopped vm without asking")
+	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if forceTTY && disableTTY {
 		return fatalf("-t and -T are mutually exclusive")
 	}
-	args = fs.Args()
 	p, err := mustPaths()
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	c, err := daemon.Ensure(p)
+	c, err := ensureDaemon(p)
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	var name string
-	var restArgs []string
-	if forceDefault {
-		name, err = resolveVMName(p, "", false)
-		restArgs = args
-	} else {
-		name, restArgs, err = resolveVMNameFromArgs(p, args)
-	}
+	explicit, command, err := splitVMArg(c, fs.Args())
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	infop, err := offerStartVM(c, name, false)
+	name, ws, rel, err := resolveVM(c, p, explicit)
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	info := *infop
+	if err := vmUp(c, name, yes); err != nil {
+		return fatalf("%v", err)
+	}
+	dir, _ := guestDir(ws, rel)
+	root := ""
+	if ws != nil {
+		root = ws.GuestPath
+	}
+	return runSSH(p, c, name, command, sshOpts{forceTTY: forceTTY, disableTTY: disableTTY, dir: dir, root: root})
+}
+
+// splitVMArg takes the leading VM name off args when it names a VM, so
+// `pvm ssh dev1 ls` and `pvm ssh ls` both work. Anything else is the
+// command, run in the default VM; a mistyped name then fails in the guest
+// as an unknown command, never as an action on another machine. A
+// leading "--" ends the check: `pvm ssh -- dev1` runs dev1.
+func splitVMArg(c *daemon.Client, args []string) (string, []string, error) {
+	if len(args) == 0 {
+		return "", nil, nil
+	}
+	if args[0] == "--" {
+		return "", args[1:], nil
+	}
+	known, err := isVMName(c, args[0])
+	if err != nil {
+		return "", nil, err
+	}
+	if known {
+		return args[0], args[1:], nil
+	}
+	return "", args, nil
+}
+
+func isVMName(c *daemon.Client, s string) (bool, error) {
+	var infos []vmInfoView
+	if err := c.Get("/v1/vms", &infos); err != nil {
+		return false, err
+	}
+	for _, in := range infos {
+		if in.Spec.Name == s {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type sshOpts struct {
+	forceTTY, disableTTY bool
+	// dir is where the session starts. A login falls back to root when dir
+	// is missing in the VM; a command fails instead of running elsewhere.
+	dir, root string
+}
+
+// workspaceCD is the shell prefix that enters o.dir. A login session
+// falls back to the workspace root, since a sync workspace may not have
+// every host folder yet; a command stops, since running it in another
+// directory could change the wrong files.
+func (o sshOpts) workspaceCD(login bool) string {
+	if o.dir == "" {
+		return ""
+	}
+	if login && o.root != "" && o.dir != o.root {
+		return "{ cd " + sshShellQuote(o.dir) + " 2>/dev/null || { echo " +
+			sshShellQuote("pvm: "+o.dir+" is not in the vm; starting in "+o.root) + " >&2; cd " + sshShellQuote(o.root) + "; }; } && "
+	}
+	return "cd " + sshShellQuote(o.dir) + " && "
+}
+
+// runSSH opens the ssh session for `pvm ssh` and `pvm workspace ssh`.
+func runSSH(p *paths.Paths, c *daemon.Client, name string, command []string, o sshOpts) int {
+	var info vmInfoView
+	if err := c.Get("/v1/vms/"+name, &info); err != nil {
+		return fatalf("%v", err)
+	}
+	if !info.Running {
+		return fatalf("vm %s is not running; `pvm start %s`", info.Spec.Name, info.Spec.Name)
+	}
 
 	sshArgs, target := vmSSHArgs(p, &info)
-	tty := !disableTTY && (forceTTY || sshWantsTTY(restArgs, stdinIsTTY(), isTTY(os.Stdout)))
+	login := len(command) == 0
+	tty := !o.disableTTY && (o.forceTTY || sshWantsTTY(command, stdinIsTTY(), isTTY(os.Stdout)))
 	if tty {
 		sshArgs = append(sshArgs, "-tt")
 	}
 	sshArgs = append(sshArgs, target)
-	if len(restArgs) > 0 {
-		sshArgs = append(sshArgs, sshLoginCommand(restArgs, tty))
+	switch {
+	case !login:
+		sshArgs = append(sshArgs, o.workspaceCD(false)+sshLoginCommand(command, tty))
+	case o.dir != "":
+		sshArgs = append(sshArgs, o.workspaceCD(true)+`exec "${SHELL:-/bin/sh}" -l`)
 	}
+	args := append([]string{name}, command...)
 
 	cmd := exec.Command("ssh", sshArgs...)
 	cmd.Stdin = os.Stdin
@@ -784,16 +890,18 @@ func CmdSSH(args []string) int {
 		// failures just propagate their exit code.
 		if isSSHConnFailure(err, errBuf.String()) {
 			fmt.Fprintf(os.Stderr, "ssh unreachable (%s), using agent channel\n", firstLine(errBuf.String()))
+			// The agent runs as root and does not enter the workspace
+			// folder; a reverse sshfs mount is down with ssh anyway.
 			var execArgs []string
-			if len(restArgs) > 0 {
+			if len(args) > 1 {
 				// The agent channel execs argv directly without a shell;
 				// wrap like ssh does so compound commands keep working.
-				execArgs = []string{name, "sh", "-c", strings.Join(restArgs, " ")}
+				execArgs = []string{"sh", "-c", strings.Join(args[1:], " ")}
 			} else {
 				fmt.Fprintln(os.Stderr, "note: agent channel has no TTY; starting a line-based bash")
-				execArgs = []string{name, "bash", "-l"}
+				execArgs = []string{"bash", "-l"}
 			}
-			return CmdExec(execArgs)
+			return runExec(c, args[0], execArgs)
 		}
 		if ee, ok := err.(*exec.ExitError); ok {
 			return ee.ExitCode()
@@ -825,12 +933,9 @@ func vmSSHArgs(p *paths.Paths, info *vmInfoView) ([]string, string) {
 		sshArgs = append(sshArgs, "-p", strconv.Itoa(info.Spec.SSHPort))
 		target = fmt.Sprintf("%s@127.0.0.1", info.Spec.User)
 	} else {
-		// user VMs live behind the cluster gateway. -J would spawn the
-		// hop ssh WITHOUT our flags (default known_hosts, no key), so
-		// build the ProxyCommand by hand.
-		proxy := fmt.Sprintf("ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no -i %s -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o BatchMode=yes -o ConnectTimeout=10 -o ConnectionAttempts=1 -W %%h:%%p -p %d %s@127.0.0.1",
-			vm.ProxyCommandQuote((&vm.Spec{SSHKeyName: info.GatewaySSHKeyName}).SSHKeyPath(p)), info.GatewaySSH, info.GatewayUser)
-		sshArgs = append(sshArgs, "-o", "ProxyCommand="+proxy)
+		// user VMs are reached over their pvm.stream channel, or through
+		// the cluster gateway when they have none (sshProxy)
+		sshArgs = append(sshArgs, "-o", "ProxyCommand="+sshProxy(info.Spec.Name))
 		target = fmt.Sprintf("%s@%s", info.Spec.User, info.Spec.IP)
 	}
 	return sshArgs, target

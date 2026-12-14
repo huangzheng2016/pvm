@@ -148,6 +148,7 @@ func (in *Instance) startWithAccel(accel Accel) error {
 		return err
 	}
 	in.cmd = cmd
+	keepFullSpeed(cmd.Process.Pid)
 
 	// Early-exit detection: accelerator or argv errors kill qemu within a
 	// few hundred ms and the message lands in the log.

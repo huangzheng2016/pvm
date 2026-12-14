@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -174,10 +175,33 @@ func Ensure(p *paths.Paths) (*Client, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("spawn daemon: %w", err)
 	}
-	if !waitHealthy(c, ensureHealthyTimeout) {
-		return nil, fmt.Errorf("daemon spawned (pid %d) but did not become healthy; see %s", cmd.Process.Pid, p.DaemonLog())
+	exited := make(chan struct{})
+	go func() { cmd.Wait(); close(exited) }()
+	deadline := time.Now().Add(ensureHealthyTimeout)
+	for !c.Healthy() {
+		select {
+		case <-exited:
+			return nil, fmt.Errorf("the daemon exited while starting: %s; full log: %s", lastLogLine(p.DaemonLog()), p.DaemonLog())
+		case <-time.After(200 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("daemon spawned (pid %d) but did not become healthy; see %s", cmd.Process.Pid, p.DaemonLog())
+		}
 	}
 	return c, ensureReady(c)
+}
+
+// lastLogLine is the last non-empty line of the daemon log.
+func lastLogLine(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "(no log)"
+	}
+	if len(data) > 64<<10 {
+		data = data[len(data)-64<<10:]
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 func waitReady(c *Client, d time.Duration) bool {
@@ -204,6 +228,12 @@ func waitHealthy(c *Client, d time.Duration) bool {
 
 func (c *Client) Get(path string, out any) error {
 	return c.getCtx(context.Background(), path, out)
+}
+
+// GetContext is Get bounded by ctx, for callers that cannot wait out the
+// client's own long timeout.
+func (c *Client) GetContext(ctx context.Context, path string, out any) error {
+	return c.getCtx(ctx, path, out)
 }
 
 func (c *Client) getCtx(ctx context.Context, path string, out any) error {
@@ -275,6 +305,21 @@ func (c *Client) PostStream(path string, body any) (*http.Response, error) {
 		}
 		rdr = bytes.NewReader(data)
 	}
+	return c.postStream(path, rdr)
+}
+
+// PostStreamWith sends body as one JSON line followed by tail until it
+// ends, and returns once the response starts, while tail may still be
+// sending; the daemon reads both at the same time.
+func (c *Client) PostStreamWith(path string, body any, tail io.Reader) (*http.Response, error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	return c.postStream(path, io.MultiReader(bytes.NewReader(append(data, '\n')), tail))
+}
+
+func (c *Client) postStream(path string, rdr io.Reader) (*http.Response, error) {
 	req, err := http.NewRequest("POST", "http://d"+path, rdr)
 	if err != nil {
 		return nil, err
@@ -346,10 +391,20 @@ func (u *upgradedConn) CloseWrite() error {
 	return u.Conn.Close()
 }
 
+// ErrDaemonOutdated marks a request the running daemon has no route for:
+// an older pvm started it. Handler errors, 404s included, are JSON.
+var ErrDaemonOutdated = errors.New("the running daemon is older than this pvm and lacks this request; restart it: pvm daemon restart")
+
 func decodeResp(resp *http.Response, out any) error {
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
+	}
+	if resp.StatusCode == http.StatusNotFound && strings.TrimSpace(string(data)) == "404 page not found" {
+		if resp.Request != nil && resp.Request.URL != nil {
+			return fmt.Errorf("%s %s: %w", resp.Request.Method, resp.Request.URL.Path, ErrDaemonOutdated)
+		}
+		return ErrDaemonOutdated
 	}
 	if resp.StatusCode >= 400 {
 		var e APIError

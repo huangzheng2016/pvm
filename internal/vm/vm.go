@@ -87,6 +87,10 @@ type Spec struct {
 	PrevTZ        string         `json:"prev_tz,omitempty"`
 	PrevLocale    string         `json:"prev_locale,omitempty"`
 
+	// Autostart starts the VM when the daemon starts at login (pvm
+	// autostart), in eco until it is ready.
+	Autostart bool `json:"autostart,omitempty"`
+
 	// IdentityReset marks a fresh clone whose guest identity (hostname,
 	// machine-id, ssh host keys) must be regenerated after first boot.
 	IdentityReset bool `json:"identity_reset,omitempty"`

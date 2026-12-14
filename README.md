@@ -176,6 +176,14 @@ Uploads skip `.gitignore` matches and `node_modules`; `.pvmignore` adds rules. p
 
 **The VM name can be left out.** `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
 
+### Power and starting at sign-in
+
+On Windows the daemon schedules every running VM and gateway by load. An idle one runs in **eco**: its vCPUs on the efficiency cores of a hybrid CPU, under Windows' power saving, and QEMU's 1 ms timer requests ignored, which takes an idle VM's QEMU from about a quarter of a core to under a tenth. A VM that is busy, that just had an app, the desktop or a command opened, or that you are typing into over `pvm ssh` or one of its windows runs in **perf**: its vCPUs on the performance cores, at full speed. It returns to eco after a minute of idle. `pvm ls` shows the mode in its POWER column, and only VMs out of eco keep the host awake. `pvm power off` (or `power: off` in `~/.pvm/config.yaml`) runs every VM at full speed.
+
+In both modes QEMU's own threads, which carry the disk, the network and the streams of `pvm ssh` and `pvm app`, run ahead of its vCPUs, so a busy VM keeps answering. `pvm ssh` reaches a VM over its `pvm.stream` channel instead of through the gateway: keystrokes echo in about 3 ms instead of 23. On Windows, idle vms give the memory they freed back to Windows on pvm-qemu `11.1.3-pvm3` and later; older builds cannot, and run without the balloon's free page reports, which froze the whole guest for seconds while its memory churned.
+
+`pvm autostart dev1 on` starts a VM when the daemon starts at sign-in, in eco until it is ready; `pvm autostart` lists them. The sign-in service of `pvm daemon install` starts them; on Windows the daemon updates a task from an earlier version by itself.
+
 ### Architecture
 
 The host `pvm` binary is the CLI and the daemon, and also runs as the VPS exit agent. VMs run a separate small guest agent. A managed gateway VM provides DNS, routing, the WireGuard tunnels and the kill switch.

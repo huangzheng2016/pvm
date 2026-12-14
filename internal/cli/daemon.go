@@ -67,13 +67,35 @@ func CmdDaemon(args []string) int {
 	}
 	switch args[0] {
 	case "run":
-		return daemonRun(p)
+		atLogin := len(args) == 2 && args[1] == "--at-login"
+		if len(args) > 1 && !atLogin {
+			return fatalf("usage: pvm daemon run [--at-login]")
+		}
+		return daemonRun(p, atLogin)
 	case "start":
+		atLogin := len(args) == 2 && args[1] == "--at-login"
+		if len(args) > 1 && !atLogin {
+			return fatalf("usage: pvm daemon start [--at-login]")
+		}
 		os.Remove(p.DaemonStopMark())
-		if _, err := daemon.Ensure(p); err != nil {
+		c, err := daemon.Ensure(p)
+		if err != nil {
 			return fatalf("%v", err)
 		}
 		fmt.Println("daemon started")
+		if atLogin {
+			// the login task: start the VMs set to autostart, also when
+			// the daemon was already running
+			var out struct {
+				Starting []string `json:"starting"`
+			}
+			if err := c.Post("/v1/autostart", nil, &out); err != nil {
+				return fatalf("start the autostart vms: %v", err)
+			}
+			if len(out.Starting) > 0 {
+				fmt.Printf("starting %s\n", strings.Join(out.Starting, ", "))
+			}
+		}
 		return 0
 	case "stop":
 		os.WriteFile(p.DaemonStopMark(), []byte("1\n"), 0o600)
@@ -168,7 +190,7 @@ func CmdDaemon(args []string) int {
 	return fatalf("unknown daemon subcommand %q", args[0])
 }
 
-func daemonRun(p *paths.Paths) int {
+func daemonRun(p *paths.Paths, atLogin bool) int {
 	if lw, err := diaglog.NewRotateWriter(p.DaemonLog(), diaglog.DefaultDaemonMaxBytes, 2, 0o600); err == nil {
 		defer lw.Close()
 		log.SetOutput(diaglog.NewRedactWriter(lw, diaglog.RedactorForPaths(p)))
@@ -188,6 +210,7 @@ func daemonRun(p *paths.Paths) int {
 	// The daemon runs without a usable QEMU: it resolves the selected
 	// build at each VM start and reports what blocks it.
 	srv := daemon.NewServer(p, cfg, nil, "", clusters)
+	srv.AtLogin = atLogin
 	fmt.Fprintf(os.Stderr, "pvm daemon: sock=%s\n", p.DaemonSock())
 	if err := daemon.Run(p, srv); err != nil {
 		return fatalf("daemon: %v", err)

@@ -45,4 +45,7 @@ func TestProtectedPIDIsNotOurVesperlane(t *testing.T) {
 	if match, err := verifyProcessIdentity(st); err != nil || match {
 		t.Fatalf("verifyProcessIdentity = %v, %v; want no match, no error", match, err)
 	}
+	if err := ApplyPower(pid, rec.Started, nil, PowerEco, HostCores{}); err == nil {
+		t.Fatal("ApplyPower changed a process that is not the recorded qemu")
+	}
 }

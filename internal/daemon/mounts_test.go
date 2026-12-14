@@ -78,6 +78,7 @@ func TestMountAPIRequiresRunningVM(t *testing.T) {
 
 func TestMountAPIGuardsSensitiveHostPaths(t *testing.T) {
 	s, spec, _ := newMountTestServer(t)
+	s.TC = &qemu.Toolchain{System: "qemu-system", Build: &qemu.BuildIdentity{ID: "11.1.3-pvm1"}, Caps: qemu.Caps{Virtio9p: true}}
 	withEnv := t.TempDir()
 	if err := os.WriteFile(filepath.Join(withEnv, ".env"), []byte("SECRET=x\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -338,7 +339,7 @@ func TestPrepareMountSlotsPreflightsAllSlots(t *testing.T) {
 
 func mountRollbackQMP(t *testing.T, reject bool) (*qemu.QMP, <-chan struct{}) {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "pvm-qmp-")
+	dir, err := os.MkdirTemp(shortTemp(), "pvm-qmp-")
 	if err != nil {
 		t.Fatal(err)
 	}

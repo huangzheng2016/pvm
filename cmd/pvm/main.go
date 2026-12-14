@@ -32,6 +32,9 @@ vm:
                 [--name ID] [--kiosk] [--no-attach]; pvm app ls [vm] | stop dev1 <id>|--all | attach dev1
                 pvm app config dev1 [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both]
   default       show or set the default vm: pvm default [<vm>|--clear]; pvm image default [<distro:version>|--clear]
+  autostart     vms that start when the daemon starts at login: pvm autostart [<vm> on|off]
+  power         schedule vms by load (windows): pvm power [auto|off]; idle vms run in eco on efficiency
+                cores, busy ones in perf on performance cores (POWER in pvm ls)
   doctor        diagnose local state consistency and permissions (read-only, redacted)
   audit         read-only health audit: pvm audit [dev1] | pvm audit dev1 --privacy (vm, route, tcp/udp/icmp probes, dns, ipv6, timezone, locale)
   diag          export a redacted diagnostic zip: pvm diag [output.zip] [--offline]
@@ -90,7 +93,7 @@ qemu:
 daemon:
   daemon start|stop|status|restart
   daemon run                foreground (used by launchd/systemd)
-  daemon install|uninstall  register as a login service
+  daemon install|uninstall  register as a login service, which also starts the autostart vms
 
 other:
   version       print version
@@ -215,6 +218,8 @@ func main() {
 		code = cli.CmdSnapshotPipeOut(args)
 	case "__snapshot-pipe-in":
 		code = cli.CmdSnapshotPipeIn(args)
+	case "__ssh-stream":
+		code = cli.CmdSSHStream(args)
 	case "__probe-rtt":
 		code = cli.CmdProbeRTT(args)
 	case "exec":
@@ -235,6 +240,10 @@ func main() {
 		code = cli.CmdApp(args)
 	case "audit":
 		code = cli.CmdAudit(args)
+	case "autostart":
+		code = cli.CmdAutostart(args)
+	case "power":
+		code = cli.CmdPower(args)
 	case "default":
 		code = cli.CmdDefault(args)
 	case "doctor":

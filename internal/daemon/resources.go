@@ -142,9 +142,15 @@ func (s *Server) watchBalloon(spec *vm.Spec, seq uint64) {
 		applied := limit
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
+		tick := 0
 		for range ticker.C {
 			if s.currentWatchSeq(spec.Name) != seq {
 				return
+			}
+			tick++
+			// an idle VM in eco is probed every 30 s, not every 5
+			if p := s.powerInfo(spec.Name); p != nil && p.Mode == qemu.PowerEco && tick%6 != 0 {
+				continue
 			}
 			if running, err := s.instance(spec).Running(); err != nil || running == nil {
 				return

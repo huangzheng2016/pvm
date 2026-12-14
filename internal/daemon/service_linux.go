@@ -30,7 +30,7 @@ func ServiceInstall(p *paths.Paths) error {
 Description=pvm daemon
 
 [Service]
-ExecStart=%s daemon run
+ExecStart=%s daemon run --at-login
 Restart=on-failure
 
 [Install]
@@ -49,6 +49,22 @@ WantedBy=default.target
 	return nil
 }
 
+// ServiceAtLogin reports the user unit: ServiceNone when there is none,
+// ServiceOld when it predates autostart, else ServiceCurrent.
+func ServiceAtLogin(p *paths.Paths) (ServiceState, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ServiceNone, err
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".config", "systemd", "user", "pvm.service"))
+	if os.IsNotExist(err) {
+		return ServiceNone, nil
+	} else if err != nil {
+		return ServiceNone, err
+	}
+	return serviceState(string(b)), nil
+}
+
 func ServiceUninstall(p *paths.Paths) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -57,3 +73,7 @@ func ServiceUninstall(p *paths.Paths) error {
 	exec.Command("systemctl", "--user", "disable", "--now", "pvm.service").Run()
 	return os.Remove(filepath.Join(home, ".config", "systemd", "user", "pvm.service"))
 }
+
+// RefreshLoginService leaves the service alone here: rewriting it would
+// restart the daemon. `pvm autostart` asks for `pvm daemon install`.
+func RefreshLoginService(p *paths.Paths) (bool, error) { return false, nil }

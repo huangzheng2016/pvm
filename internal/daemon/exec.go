@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -14,26 +15,95 @@ import (
 	"github.com/huangzheng2016/pvm/internal/agent"
 )
 
+type execRequest struct {
+	Cmd      []string `json:"cmd"`
+	TimeoutS int      `json:"timeout_s"`
+	StdinB64 string   `json:"stdin_b64"`
+}
+
 // handleExec bridges an HTTP request to the guest agent's virtio-serial
 // channel. Request: JSON {cmd:[...], timeout_s, stdin_b64}. Response:
 // ndjson stream of agent frames ({stream,data_b64}...{done,exit_code}),
 // so callers see output as it happens.
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	var req struct {
-		Cmd      []string `json:"cmd"`
-		TimeoutS int      `json:"timeout_s"`
-		StdinB64 string   `json:"stdin_b64"`
-	}
+	var req execRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err)
 		return
 	}
+	var stdin io.Reader
+	if req.StdinB64 != "" {
+		raw, err := base64.StdEncoding.DecodeString(req.StdinB64)
+		if err != nil {
+			writeErr(w, 400, fmt.Errorf("bad stdin_b64: %v", err))
+			return
+		}
+		stdin = bytes.NewReader(raw)
+	}
+	s.exec(w, r, req, stdin)
+}
+
+// handleExecStdin is handleExec with stdin streamed: the request body is
+// the JSON request on one line, then the command's stdin until the body
+// ends. The command starts at once, so a caller whose stdin stays open
+// (a pipe nobody writes to) is not held up, and output flows while stdin
+// is still being sent.
+func (s *Server) handleExecStdin(w http.ResponseWriter, r *http.Request) {
+	// Without full duplex the HTTP/1 server reads the rest of the body
+	// before the first response byte, which never comes for an open pipe.
+	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+		writeErr(w, 500, fmt.Errorf("exec stdin stream: %v", err))
+		return
+	}
+	req, stdin, err := splitExecStdin(r.Body)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
+	}
+	s.exec(w, r, req, stdin)
+}
+
+// splitExecStdin reads the JSON request line off body; the rest is stdin.
+func splitExecStdin(body io.Reader) (execRequest, io.Reader, error) {
+	var req execRequest
+	dec := json.NewDecoder(body)
+	if err := dec.Decode(&req); err != nil {
+		return req, nil, err
+	}
+	if req.StdinB64 != "" {
+		return req, nil, fmt.Errorf("stdin_b64 and a streamed stdin exclude each other")
+	}
+	return req, &afterJSONLine{br: bufio.NewReader(io.MultiReader(dec.Buffered(), body))}, nil
+}
+
+// afterJSONLine drops the newline that ends the JSON line on its first
+// read, so that the handler itself never waits for stdin bytes.
+type afterJSONLine struct {
+	br      *bufio.Reader
+	started bool
+}
+
+func (a *afterJSONLine) Read(p []byte) (int, error) {
+	if !a.started {
+		a.started = true
+		if b, err := a.br.Peek(1); err == nil && b[0] == '\n' {
+			a.br.Discard(1)
+		}
+	}
+	return a.br.Read(p)
+}
+
+func (s *Server) exec(w http.ResponseWriter, r *http.Request, req execRequest, stdin io.Reader) {
+	name := r.PathValue("name")
 	if len(req.Cmd) == 0 {
 		writeErr(w, 400, fmt.Errorf("empty cmd"))
 		return
 	}
 	spec, err := s.getSpec(name)
+	if err == nil {
+		s.powerHold(spec.Name, holdExec, reasonExec)
+		defer s.powerHold(spec.Name, holdExec, reasonExec)
+	}
 	if err != nil {
 		writeErr(w, 404, err)
 		return
@@ -44,16 +114,6 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	} else if st == nil {
 		writeErr(w, 409, fmt.Errorf("vm %s is not running", name))
 		return
-	}
-
-	var stdinRaw []byte
-	if req.StdinB64 != "" {
-		raw, derr := base64.StdEncoding.DecodeString(req.StdinB64)
-		if derr != nil {
-			writeErr(w, 400, fmt.Errorf("bad stdin_b64: %v", derr))
-			return
-		}
-		stdinRaw = raw
 	}
 
 	if req.TimeoutS <= 0 {
@@ -69,10 +129,6 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 502, err)
 		return
-	}
-	var stdin io.Reader
-	if stdinRaw != nil {
-		stdin = bytes.NewReader(stdinRaw)
 	}
 	// Once dispatched, a command may have run even when no frame arrives.
 	// Never replay it after a transport failure.

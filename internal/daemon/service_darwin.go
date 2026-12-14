@@ -35,7 +35,7 @@ func ServiceInstall(p *paths.Paths) error {
 <dict>
 	<key>Label</key><string>%s</string>
 	<key>ProgramArguments</key>
-	<array><string>%s</string><string>daemon</string><string>run</string></array>
+	<array><string>%s</string><string>daemon</string><string>run</string><string>--at-login</string></array>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><false/>
 	<key>StandardOutPath</key><string>%s</string>
@@ -55,6 +55,22 @@ func ServiceInstall(p *paths.Paths) error {
 	return nil
 }
 
+// ServiceAtLogin reports the launch agent: ServiceNone when there is
+// none, ServiceOld when it predates autostart, else ServiceCurrent.
+func ServiceAtLogin(p *paths.Paths) (ServiceState, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ServiceNone, err
+	}
+	b, err := os.ReadFile(filepath.Join(home, "Library", "LaunchAgents", launchdLabel+".plist"))
+	if os.IsNotExist(err) {
+		return ServiceNone, nil
+	} else if err != nil {
+		return ServiceNone, err
+	}
+	return serviceState(string(b)), nil
+}
+
 func ServiceUninstall(p *paths.Paths) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -64,3 +80,7 @@ func ServiceUninstall(p *paths.Paths) error {
 	exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d/%s", os.Getuid(), launchdLabel)).Run()
 	return os.Remove(path)
 }
+
+// RefreshLoginService leaves the service alone here: rewriting it would
+// restart the daemon. `pvm autostart` asks for `pvm daemon install`.
+func RefreshLoginService(p *paths.Paths) (bool, error) { return false, nil }

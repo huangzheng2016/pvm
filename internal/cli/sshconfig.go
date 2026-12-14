@@ -9,7 +9,7 @@ import (
 )
 
 // CmdSSHConfig prints an OpenSSH config block for a VM (including a
-// ProxyCommand hop through the cluster gateway). It is print-only and never
+// ProxyCommand over the VM's pvm.stream channel). It is print-only and never
 // writes to ~/.ssh.
 func CmdSSHConfig(args []string) int {
 	args = scanJSONFlag(args)
@@ -50,17 +50,8 @@ func CmdSSHConfig(args []string) int {
 			lines = append(lines, "    HostName "+spec.IP)
 		}
 		if info.GatewaySSH > 0 {
-			gwKey := p.SSHKey()
-			if info.GatewaySSHKeyName != "" {
-				gwKey = p.VMSSHKey(info.GatewaySSHKeyName)
-			}
-			gwUser := info.GatewayUser
-			if gwUser == "" {
-				gwUser = "pvmgw"
-			}
-			proxy := fmt.Sprintf("ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none -o ForwardAgent=no -i %s -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -W %%h:%%p -p %d %s@127.0.0.1",
-				vm.ProxyCommandQuote(gwKey), info.GatewaySSH, gwUser)
-			lines = append(lines, "    ProxyCommand "+proxy)
+			// over the VM's pvm.stream channel, or its gateway (sshProxy)
+			lines = append(lines, "    ProxyCommand "+sshProxy(spec.Name))
 		}
 	}
 	out := strings.Join(lines, "\n") + "\n"

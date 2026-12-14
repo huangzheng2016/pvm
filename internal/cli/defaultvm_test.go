@@ -131,6 +131,26 @@ func TestRmClearsDefaultVM(t *testing.T) {
 	}
 }
 
+func TestSplitVMArg(t *testing.T) {
+	_, c := fakeVMDaemon(t, "dev1")
+	for _, tc := range []struct {
+		args    []string
+		vm      string
+		command []string
+	}{
+		{nil, "", nil},
+		{[]string{"dev1"}, "dev1", []string{}},
+		{[]string{"dev1", "ls", "-l"}, "dev1", []string{"ls", "-l"}},
+		{[]string{"ls", "-l"}, "", []string{"ls", "-l"}},
+		{[]string{"--", "dev1"}, "", []string{"dev1"}},
+	} {
+		vm, cmd, err := splitVMArg(c, tc.args)
+		if err != nil || vm != tc.vm || strings.Join(cmd, " ") != strings.Join(tc.command, " ") || len(cmd) != len(tc.command) {
+			t.Errorf("splitVMArg(%q) = %q, %q, %v", tc.args, vm, cmd, err)
+		}
+	}
+}
+
 func TestConfirmYes(t *testing.T) {
 	for in, want := range map[string]bool{"\n": true, "": true, "y\n": true, "yes\n": true, "n\n": false, "No\n": false} {
 		if got := confirmYes(strings.NewReader(in), new(strings.Builder), "start?"); got != want {

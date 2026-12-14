@@ -170,7 +170,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		tc.SetNoDelay(true)
 	}
-	stream.Pipe(str, &hijackedConn{Conn: conn, r: buf.Reader})
+	stream.Pipe(str, s.watchInput(spec.Name, target, &hijackedConn{Conn: conn, r: buf.Reader}))
 }
 
 // hijackedConn reads through the server's buffer, which may already hold
@@ -246,7 +246,7 @@ func (s *Server) forwardStreamConn(f *streamForward, conn net.Conn) {
 		conn.Close()
 		return
 	}
-	stream.Pipe(st, conn)
+	stream.Pipe(st, s.watchInput(f.vm, f.target, conn))
 }
 
 func (f *streamForward) Close() {
