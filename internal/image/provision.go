@@ -13,13 +13,14 @@ var GoldenPackages = []string{
 	"build-essential", "git", "curl", "jq", "python3-pip",
 	"htop", "vim", "unzip", "ca-certificates",
 	"fonts-noto-cjk", "fonts-noto-core", "fonts-noto-color-emoji",
-	"sshfs", "firefox",
+	"sshfs", "gedit",
 }
 
-// mozillaKeyFingerprint pins the signing key of packages.mozilla.org.
-// Ubuntu's own firefox package only installs the snap, and Debian ships
-// firefox-esr, so firefox comes from Mozilla's repository on both.
-const mozillaKeyFingerprint = "35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3"
+// Firefox is each distribution's own: the snap on Ubuntu, firefox-esr on
+// Debian. Mozilla's deb, pinned over Ubuntu's, did not stay:
+// unattended-upgrades, which looks only at Ubuntu's archives, put back
+// Ubuntu's package, which installs the snap, and the next apt upgrade went
+// back to Mozilla's.
 
 // DesktopPackages omits a display manager; VNC sessions start per user on demand.
 var DesktopPackages = []string{
@@ -34,9 +35,19 @@ var DesktopPackages = []string{
 // lightdm/xserver-xorg come in via Recommends (xfce4-session -> light-locker
 // -> lightdm -> xserver-xorg) but VMs have no GPU: lightdm fails to start a
 // local Xorg and restart-loops. The TigerVNC stack needs neither; block them.
-func goldenInstallArgs() string {
-	return strings.Join(GoldenPackages, " ") + " " + strings.Join(DesktopPackages, " ") +
+func goldenInstallArgs(distro string) string {
+	return strings.Join(goldenPackages(distro), " ") + " " + strings.Join(DesktopPackages, " ") +
 		" lightdm- light-locker- xfce4-screensaver- xserver-xorg- xserver-xorg-core-"
+}
+
+// goldenPackages are the packages the bake installs with apt, besides the
+// desktop and Xpra. Ubuntu's firefox package installs the snap.
+func goldenPackages(distro string) []string {
+	firefox := "firefox"
+	if distro == "debian" {
+		firefox = "firefox-esr"
+	}
+	return append(append([]string{}, GoldenPackages...), firefox)
 }
 
 // prefetchDownloads is how many packages download at once. apt itself
@@ -49,7 +60,8 @@ const prefetchDownloads = 8
 // checked against the hash from the signed index before it enters the
 // cache. A file that fails to download is left to apt, which fetches it
 // the normal way, so a prefetch failure only costs time.
-var prefetchScript = `pvm_fetch_one() {
+func prefetchScript(distro string) string {
+	return `pvm_fetch_one() {
   local dest=/var/cache/apt/archives sum tmp
   case "$3" in
     SHA512) sum=sha512sum ;;
@@ -74,19 +86,56 @@ pvm_prefetch() {
   export -f pvm_fetch_one
   # --print-uris lines: 'URL' FILE SIZE HASHTYPE:HASH. A resolver error
   # here only skips the prefetch; the real apt-get run reports it.
-  if ! { apt-get -qq -y --print-uris upgrade && apt-get -qq -y --print-uris install ` + goldenInstallArgs() + `; } > "$list.uris"; then
+  if ! { apt-get -qq -y --print-uris upgrade && apt-get -qq -y --print-uris install ` + goldenInstallArgs(distro) + `; } > "$list.uris"; then
     echo "[provision] could not list package downloads; apt downloads them itself" >&2
   fi
   sed -n "s/^'\([^']*\)' \([^ ]*\) \([0-9]*\) \([A-Za-z0-9]*\):\([0-9a-fA-F]*\)$/\1 \2 \4 \5 \3/p" "$list.uris" | sort -u -k2,2 > "$list"
+  # apt 3 lists only MD5, too weak to trust a download by: take each file's
+  # SHA256 from the signed index instead, by the name apt gives the file
+  # (package_version_arch.deb, with the epoch's colon as %3a)
+  awk '{split($2, f, "_"); v = f[2]; gsub(/%3a/, ":", v); print f[1] "=" v}' "$list" | sort -u |
+    xargs -r apt-cache show --no-all-versions 2>/dev/null |
+    awk '/^Package: /{p = $2} /^Architecture: /{a = $2} /^Version: /{v = $2; gsub(/:/, "%3a", v)} /^SHA256: /{print p "_" v "_" a ".deb", $2}' > "$list.sha256"
+  awk 'FILENAME == ARGV[1] {s[$1] = $2; next} $3 != "SHA256" && $3 != "SHA512" && ($2 in s) {$3 = "SHA256"; $4 = s[$2]} {print}' "$list.sha256" "$list" > "$list.new" && mv -f "$list.new" "$list"
   echo "[provision] $(wc -l < "$list") packages, $(awk '{s+=$5} END {printf "%.0f", s/1048576}' "$list") MiB"
   cut -d' ' -f1-4 "$list" | xargs -r -n 4 -P ` + strconv.Itoa(prefetchDownloads) + ` bash -c 'pvm_fetch_one "$@"' _
   if [ -s "$pvm_prefetch_failed" ]; then
     echo "[provision] $(wc -l < "$pvm_prefetch_failed") packages were not prefetched; apt downloads them itself:" >&2
     sed 's/^/  /' "$pvm_prefetch_failed" >&2
   fi
-  rm -f "$list" "$list.uris" "$pvm_prefetch_failed"
+  rm -f "$list" "$list.uris" "$list.sha256" "$pvm_prefetch_failed"
   unset pvm_prefetch_failed
 }`
+}
+
+// firefoxSnapScript installs Ubuntu's Firefox snap before apt installs
+// Ubuntu's firefox package, whose own snap install would otherwise run
+// inside apt without the build proxy: snapd does not read the environment.
+func firefoxSnapScript(distro string, proxy ProxyConfig) string {
+	if distro != "ubuntu" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(`echo "[provision] installing the Firefox snap..."
+apt-get -y install snapd
+snap wait system seed.loaded
+`)
+	proxy.writeSnapProxy(&b)
+	b.WriteString("snap install firefox\n")
+	return b.String()
+}
+
+// snapGuardProvision installs SnapGuardScript where snapd comes with the
+// image: Ubuntu, for its Firefox.
+func snapGuardProvision(distro string) string {
+	if distro != "ubuntu" {
+		return ""
+	}
+	return `# a snap app started in the desktop says why it cannot start there
+bash <<'PVM_SNAP_GUARD'
+` + SnapGuardScript + `PVM_SNAP_GUARD
+`
+}
 
 func renderProvision(distro, buildUser string, proxy ProxyConfig) (string, error) {
 	switch distro {
@@ -125,36 +174,6 @@ fi
 		proxy.writeProvisionEnv(&b)
 		return b.String()
 	}() + `
-echo "[provision] adding the Mozilla APT repository..."
-apt-get update
-apt-get -y install ca-certificates curl gpg
-mozkey=$(mktemp)
-curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 https://packages.mozilla.org/apt/repo-signing-key.gpg -o "$mozkey"
-# exactly one primary key, and its fingerprint must match; a second key in
-# the file would otherwise be trusted for the repository as well
-mozfpr=$(GNUPGHOME=$(mktemp -d) gpg --show-keys --with-colons "$mozkey" | awk -F: '$1=="pub"{n++} $1=="fpr"&&f==""{f=$10} END{if(n==1)print f}')
-if [ "$mozfpr" != "` + mozillaKeyFingerprint + `" ]; then
-  echo "Mozilla signing key fingerprint mismatch: got '$mozfpr'" >&2
-  exit 1
-fi
-install -d -m 0755 /etc/apt/keyrings
-install -m 0644 "$mozkey" /etc/apt/keyrings/packages.mozilla.org.asc
-rm -f "$mozkey"
-cat > /etc/apt/sources.list.d/mozilla.sources <<'EOF'
-Types: deb
-URIs: https://packages.mozilla.org/apt
-Suites: mozilla
-Components: main
-Signed-By: /etc/apt/keyrings/packages.mozilla.org.asc
-EOF
-# priority 1000 lets Mozilla's firefox beat Ubuntu's higher-epoch snap
-# transitional package
-cat > /etc/apt/preferences.d/mozilla <<'EOF'
-Package: *
-Pin: origin packages.mozilla.org
-Pin-Priority: 1000
-EOF
-
 echo "[provision] adding the xpra APT repository..."
 ` + XpraRepoScript + `
 echo "[provision] updating package lists..."
@@ -162,13 +181,13 @@ apt-get update
 # e.g. debian forky has no tigervnc: fail before the long upgrade
 apt-cache show tigervnc-standalone-server novnc websockify >/dev/null 2>&1 || { echo "desktop packages (tigervnc/novnc/websockify) unavailable on this release" >&2; exit 1; }
 apt-cache show ` + strings.Join(XpraPackages, " ") + ` >/dev/null 2>&1 || { echo "xpra packages unavailable for this release from xpra.org" >&2; exit 1; }
-` + prefetchScript + `
+` + prefetchScript(distro) + `
 echo "[provision] downloading packages in parallel..."
 pvm_prefetch
 echo "[provision] upgrading system packages (this may take 5-10 minutes)..."
 apt-get -y upgrade
-echo "[provision] installing docker, build tools, and desktop packages (this may take 10-15 minutes)..."
-apt-get -y install ` + goldenInstallArgs() + `
+` + firefoxSnapScript(distro, proxy) + `echo "[provision] installing docker, build tools, and desktop packages (this may take 10-15 minutes)..."
+apt-get -y install ` + goldenInstallArgs(distro) + `
 # without recommends: they pull in CUPS and a web client
 apt-get -y install --no-install-recommends ` + strings.Join(XpraPackages, " ") + `
 ` + XpraMaskScript + `
@@ -181,12 +200,7 @@ EOF
 
 mkdir -p /etc/skel/.config/autostart
 cat > /etc/skel/.config/autostart/ibus.desktop <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=IBus
-Exec=ibus-daemon -drx
-X-GNOME-Autostart-enabled=true
-EOF
+` + IbusAutostart + `EOF
 
 cat > /etc/skel/.config/autostart/xfce4-screensaver.desktop <<'EOF'
 [Desktop Entry]
@@ -196,6 +210,18 @@ Exec=xfce4-screensaver
 Hidden=true
 EOF
 
+# gedit opens text files: the image has no other editor
+cat > /etc/xdg/mimeapps.list <<'EOF'
+[Default Applications]
+text/plain=org.gnome.gedit.desktop
+EOF
+# the image has no mail client, so xfce4-settings' Mail Reader entry
+# could only ask for one
+if [ -f /usr/share/applications/xfce4-mail-reader.desktop ]; then
+  install -d -m 0755 /usr/local/share/applications
+  sed '/^\[Desktop Entry\]$/a NoDisplay=true' /usr/share/applications/xfce4-mail-reader.desktop > /usr/local/share/applications/xfce4-mail-reader.desktop
+fi
+` + snapGuardProvision(distro) + `
 mkdir -p /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml
 cat > /etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-screensaver.xml <<'EOF'
 <?xml version="1.1" encoding="UTF-8"?>

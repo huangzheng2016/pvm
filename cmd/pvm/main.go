@@ -27,10 +27,11 @@ vm:
                 (create needs a running vm; rm needs the vm stopped)
   exec          run a command via the guest agent (no network needed): pvm exec [--yes] [dev1] cmd...
   logs          stream a vm console: pvm logs [dev1] [--follow] [--tail N]
-  desktop       open the vm's native xfce desktop: pvm desktop dev1 [--open] [--stop] [--size WxH] [--public]
-  app           show one vm app as a host window (xpra): pvm app dev1 -- gedit | pvm app dev1 https://example.com
-                [--name ID] [--kiosk] [--no-attach]; pvm app ls [vm] | stop dev1 <id>|--all | attach dev1
-                pvm app config dev1 [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both]
+  desktop       open the vm's xfce desktop: pvm desktop [dev1] [--legacy|--modern] [--open] [--stop] [--size WxH] [--public] [--yes]
+                (--legacy, the default: a noVNC page; --modern: an xpra window with the vm's app settings)
+  app           show one vm app as a host window (xpra): pvm app [dev1] -- gedit | pvm app [dev1] https://example.com
+                [--name ID] [--kiosk] [--no-attach] [--yes]; pvm app ls [vm] | stop [dev1] <id>|--all | attach [dev1]
+                pvm app config [dev1] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both] [--motion default|system|reduce|full]
   default       show or set the default vm: pvm default [<vm>|--clear]; pvm image default [<distro:version>|--clear]
   autostart     vms that start when the daemon starts at login: pvm autostart [<vm> on|off]
   power         schedule vms by load (windows): pvm power [auto|off]; idle vms run in eco on efficiency

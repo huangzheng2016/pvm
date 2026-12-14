@@ -43,6 +43,21 @@ func runStream(sysfsRoot string) {
 	}
 }
 
+// The X displays of the pvm app server and of pvm desktop's Xpra server.
+const (
+	appDisplay     = ":100"
+	desktopDisplay = ":101"
+)
+
+// clipDisplay cuts the :desktop suffix off a clipboard target and returns
+// the display it names.
+func clipDisplay(rest string) (string, string) {
+	if r, ok := strings.CutSuffix(rest, ":desktop"); ok {
+		return r, desktopDisplay
+	}
+	return rest, appDisplay
+}
+
 // keepOpen stops a session from closing the port it runs on.
 type keepOpen struct{ *os.File }
 
@@ -51,27 +66,32 @@ func (keepOpen) Close() error { return nil }
 // streamTarget connects an allowed stream target.
 func streamTarget(target string) (io.ReadWriteCloser, error) {
 	if rest, ok := strings.CutPrefix(target, "clip:"); ok {
+		// clip:<uid>:<kind>, with :desktop for pvm desktop's display
+		rest, display := clipDisplay(rest)
 		uid, kind, _ := strings.Cut(rest, ":")
 		n, err := strconv.Atoi(uid)
 		if err != nil || strconv.Itoa(n) != uid {
 			return nil, fmt.Errorf("bad uid in target %q", target)
 		}
-		return clipboardSink(n, kind)
+		return clipboardSink(n, kind, display)
 	}
 	if uid, ok := strings.CutPrefix(target, "clipout:"); ok {
+		uid, display := clipDisplay(uid)
 		uid, ok = strings.CutSuffix(uid, ":files")
 		n, err := strconv.Atoi(uid)
 		if !ok || err != nil || strconv.Itoa(n) != uid {
 			return nil, fmt.Errorf("bad clipboard target %q", target)
 		}
-		return clipFilesSource(n)
+		return clipFilesSource(n, display)
 	}
-	if uid, ok := strings.CutPrefix(target, "xpra:"); ok {
-		n, err := strconv.Atoi(uid)
-		if err != nil || strconv.Itoa(n) != uid {
-			return nil, fmt.Errorf("bad uid in target %q", target)
+	for prefix, socket := range map[string]string{"xpra:": xpraSocket, "xpradesk:": xpraDesktopSocket} {
+		if uid, ok := strings.CutPrefix(target, prefix); ok {
+			n, err := strconv.Atoi(uid)
+			if err != nil || strconv.Itoa(n) != uid {
+				return nil, fmt.Errorf("bad uid in target %q", target)
+			}
+			return dialUserSocket("/", n, socket)
 		}
-		return dialUserSocket("/", n, xpraSocket)
 	}
 	if portStr, ok := strings.CutPrefix(target, "tcp:"); ok {
 		// Host port maps over pvm.stream: only guest loopback is reachable,

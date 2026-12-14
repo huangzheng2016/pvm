@@ -131,24 +131,33 @@ pvm route ls
 - `pvm dashboard` 在本机回环地址上提供只读状态页；`pvm diag` 导出脱敏的诊断压缩包。
 - `pvm audit dev1 --privacy`、`pvm doctor` 和 `pvm route explain dev1 example.com` 只检查本地配置，不做网络探测。
 
-### 虚拟机应用作为宿主机窗口
+### 应用作为宿主机窗口
 
-`pvm app` 通过 [Xpra](https://xpra.org) 把虚拟机里的单个程序或网页显示为宿主机窗口。宿主机需要 Xpra 6.5 客户端，Windows 安装包已自带；虚拟机里第一次运行 app 时，会从 xpra.org 的仓库安装 Xpra 服务端。
+`pvm app` 通过 [Xpra](https://xpra.org) 把虚拟机里的单个程序或网页显示为宿主机窗口。宿主机需要 Xpra 6.5 客户端，Windows 安装包已自带；Linux 上要把 xpra.org 的软件源固定到 6.5，写法见 `pvm skill`。
 
 ```bash
 pvm app dev1 -- gedit
 pvm app dev1 https://mail.example.com --kiosk
-pvm app ls
 pvm app config dev1 --clipboard both --drop on --audio both
-pvm app attach dev1
+pvm app ls
 pvm app stop dev1 --all
 ```
 
-剪贴板和拖放默认关闭，需按虚拟机单独开启。使用 `--clipboard to-guest` 或 `both` 时，宿主机内容只在该虚拟机的窗口切到前台、或窗口在前台时复制，才会进入虚拟机；被密码管理器标记为排除的内容永远不会发送。文本、图片，以及在 Windows 宿主机上的文件和文件夹，都可以双向复制粘贴。用宿主机输入法（比如微软拼音）输入的中文，或表情面板里的 emoji，也能正常输入到应用里。声音从宿主机扬声器播放；`--audio both` 还会把宿主机的麦克风借给虚拟机。
+- **剪贴板和拖放**默认关闭，需按虚拟机开启。宿主机内容只在该虚拟机的窗口位于前台时进入虚拟机，被密码管理器标记为排除的内容永远不会发送。
+- **输入法**：宿主机输入法（比如微软拼音或表情面板）输入的文字能到达应用。
+- **声音**在宿主机播放；`--audio both` 还会把麦克风借给虚拟机。
+- **速度**：`--render-cpus N` 限制 Chromium 和 Electron 应用的渲染进程（默认 2 个），`--gpu gl` 让它们用虚拟机的 virgl GPU 绘制，更省 CPU，但传到宿主机的帧数更少（默认 `off` 为软件绘制），`--scale 1.25|1.5|2` 让虚拟机少画像素。`--motion reduce|full|system` 设置应用是否播放动画：reduce 去掉滑动和缩放，system 跟随宿主机自己的设置；默认值在 Windows 较慢的兼容 CPU 上为减少，在 PerfVM 上跟随宿主机。
+- **密钥环**：`--keyring host` 用保存在宿主机上的密码加密虚拟机的 login 密钥环，Claude Desktop 等应用因此保持登录。默认的 `off` 交给虚拟机自己管理。
 
-### 浏览器桌面
+用 `pvm app config` 修改的设置对已打开的窗口立即生效。详见 [docs/design/app.md](https://github.com/BitterOrange/pvm/blob/4e14241/docs/design/app.md)。
 
-`pvm desktop dev1` 通过 TigerVNC 和 noVNC 在回环地址上提供虚拟机自己的 XFCE 桌面，分辨率随浏览器窗口调整。新虚拟机通过 `pvm.stream` 传输；没有该端口的虚拟机继续使用原有 gateway 映射和中继，并在重启后自动迁移。`--public` 会监听 `0.0.0.0`，但仍需 VNC 认证。
+### 桌面
+
+`pvm desktop dev1` 通过 noVNC 在浏览器标签页里打开虚拟机的 XFCE 桌面，地址只在本机回环上。`--public` 监听所有网卡，仍需要 VNC 密码。
+
+`pvm desktop dev1 --modern` 把同一个桌面作为宿主机上的一个窗口打开，和 `pvm app` 一样经由 Xpra，沿用该虚拟机 `pvm app config` 的剪贴板、文件拖放和声音设置，并支持宿主机输入法。调整窗口大小时桌面随之改变。目前需要显式选择；`--legacy` 表示 noVNC 页面，在 1.6.x 把 `--modern` 改为默认之前它仍是默认。`pvm desktop dev1 --stop` 停止任一种。
+
+snap 应用（例如 Ubuntu 的 Firefox）在两种桌面里都无法启动；尝试启动时会弹窗说明，并给出改用的 `pvm app` 命令。
 
 ### 工作区
 
@@ -209,7 +218,7 @@ pvm qemu use --vm dev1 --virgl    # Windows：给一台虚拟机加 virgl GPU，
 
 在 Windows（WHPX）上，运行在本 pvm 验证过的构建上（见 `pvm qemu ls` 的 PERFVM 列，即 pvm-qemu 构建）的虚拟机都是 **PerfVM**：它使用宿主机的 CPU 特性，包括 AVX。pvm 会设置客户机内核参数，重启一次检查参数，再以 PerfVM 重启虚拟机。在其他构建（例如官方构建）上，虚拟机使用不带 AVX 的兼容 CPU。没有单台虚拟机的开关：由虚拟机的构建决定，所以用 `pvm qemu use <tag>|official --vm dev1` 切换。如果 PerfVM 在你的主机上出问题，在 `~/.pvm/config.yaml` 里设置 `perfvm: off`，所有虚拟机下次启动时都改用兼容 CPU。RAM 快照只能恢复到拍摄时的 CPU 配置：虚拟机有快照时 pvm 拒绝把它换到另一个构建；设置 `perfvm: off` 后，快照会恢复失败，需要先删除（`pvm snapshot rm dev1`）。
 
-在 Windows 上，虚拟机可以带 virgl GPU（默认不带）：`pvm create --virgl`，或执行 `pvm qemu use --vm dev1 --virgl`（运行中的虚拟机从下次启动起生效）。客户机的 OpenGL 随后通过 QEMU 里的 virglrenderer 和 ANGLE（Direct3D 11）在宿主机 GPU 上运行，前提是构建带有它（见 `pvm qemu ls` 的 VIRGL 列；Windows 上为 `11.1.3-pvm2` 及之后的构建）。带 virgl GPU 的虚拟机没有 RAM 快照，因为 QEMU 无法保存它的 GPU 状态。限制：客户机看到的是 OpenGL 2.1。
+在 Windows 上，虚拟机可以带 virgl GPU（默认不带）：`pvm create --virgl`，或执行 `pvm qemu use --vm dev1 --virgl`（运行中的虚拟机从下次启动起生效）。客户机的 OpenGL 随后通过 QEMU 里的 virglrenderer 和 ANGLE（Direct3D 11）在宿主机 GPU 上运行，前提是构建带有它（见 `pvm qemu ls` 的 VIRGL 列；Windows 上为 `11.1.3-pvm2` 及之后的构建）。随后用 `pvm app` 启动的应用和 `pvm desktop` 的桌面运行在一个通过 DRI3 在这个 GPU 上渲染 OpenGL 的 X 服务器上（TigerVNC 的 Xtigervnc，需要虚拟机里有 TigerVNC 1.14 或更新版本：Ubuntu 26.04 和 Debian 13 都有；版本更旧时应用会拒绝启动，并说明如何关闭 GPU），因此所有 X 客户端都会用到它，snap 也不例外。带 virgl GPU 的虚拟机没有 RAM 快照，因为 QEMU 无法保存它的 GPU 状态。Chrome、VS Code、Claude Desktop 等 Chromium 和 Electron 应用可以用 `pvm app config dev1 --gpu gl` 在它上面绘制，经由 ANGLE 使用客户机的 OpenGL：更省 CPU，但每一帧都要从 GPU 读回，传到宿主机的帧数比默认的软件绘制少。限制：客户机看到的是 OpenGL 2.1，pvm 只对 Chromium 应用把它报成 3.3（Firefox 里 WebGL 1 和 2 可用）。
 
 ## 支持的镜像和宿主机
 

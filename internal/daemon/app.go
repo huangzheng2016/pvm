@@ -18,10 +18,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/huangzheng2016/pvm/internal/fsutil"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/vm"
+	"github.com/huangzheng2016/pvm/internal/workspace"
 )
 
 // `pvm app` shows single guest applications as host windows through Xpra.
@@ -30,7 +32,11 @@ import (
 // The server and each app run as user systemd units, which stop the whole
 // process tree. The host reaches the server's unix socket over pvm.stream.
 const (
-	appDisplay    = ":100"
+	appDisplay = ":100"
+	// where Xpra writes the display's cookie; a snap app, such as Firefox
+	// on core26, has its own home and finds no cookie unless told
+	appXauthority = `"$HOME/.Xauthority"`
+	appXEnv       = `-E DISPLAY=` + appDisplay + ` -E XAUTHORITY=` + appXauthority
 	appServerUnit = "pvm-xpra"
 	appUnitPrefix = "pvm-app-"
 	// All web apps of a VM are windows of one Firefox, so they share
@@ -67,6 +73,81 @@ type appState struct {
 	// Audio is out (the default: VM sound plays on the host), both (the
 	// host microphone also reaches the VM) or off.
 	Audio string `json:"audio,omitempty"`
+	// AudioSilence is skip (the default: nothing is sent while the VM plays
+	// nothing) or send.
+	AudioSilence string `json:"audio_silence,omitempty"`
+	// RenderCPUs is how many vCPUs the renderers of a Chromium app may
+	// use; nil is defaultRenderCPUs and 0 is no limit.
+	RenderCPUs *int `json:"render_cpus,omitempty"`
+	// Scale is how much the host client enlarges the VM's windows, one of
+	// appScales; 0 is 1, no scaling.
+	Scale float64 `json:"scale,omitempty"`
+	// Keyring is off (the default: pvm leaves the VM's keyring alone) or
+	// host (the login keyring is encrypted with a password kept on the
+	// host and unlocked before apps start). Empty is not decided yet: the
+	// next server start moves pvm's earlier empty-password keyring to
+	// host, and records off for a VM without one.
+	Keyring string `json:"keyring,omitempty"`
+	// GPU is how Chromium and Electron apps draw: off (the default, in
+	// software) or gl (on the virgl GPU).
+	GPU string `json:"gpu,omitempty"`
+	// Motion is whether apps animate: system, reduce or full; empty is
+	// the default for the VM's CPU (motion.go).
+	Motion string `json:"motion,omitempty"`
+}
+
+var gpuModes = []string{"off", "gl"}
+
+func (st *appState) gpu() string {
+	if st.GPU == "" {
+		return "off"
+	}
+	return st.GPU
+}
+
+var keyringModes = []string{"off", "host"}
+
+func (st *appState) keyring() string {
+	if st.Keyring == "" {
+		return "off"
+	}
+	return st.Keyring
+}
+
+// appScales are the window scales offered. At 1.25 the VM draws its
+// windows at 64% of the pixels, with Xpra lowering the DPI it reports to
+// match, so text keeps its size on the host.
+var appScales = []float64{1, 1.25, 1.5, 2}
+
+func (st *appState) scale() float64 {
+	if st.Scale == 0 {
+		return 1
+	}
+	return st.Scale
+}
+
+// scaleList is appScales for an error message: "1, 1.25, 1.5 or 2".
+func scaleList() string {
+	var s []string
+	for _, v := range appScales {
+		s = append(s, strconv.FormatFloat(v, 'f', -1, 64))
+	}
+	return strings.Join(s[:len(s)-1], ", ") + " or " + s[len(s)-1]
+}
+
+// defaultRenderCPUs: in a 10-vCPU WHPX VM, Claude Desktop scrolled and
+// redrew visibly faster with its renderers on 2 vCPUs than on all of
+// them, and slower on 1.
+const defaultRenderCPUs = 2
+
+// maxRenderCPUs bounds the setting; QEMU caps a VM's vCPUs lower.
+const maxRenderCPUs = 256
+
+func (st *appState) renderCPUs() int {
+	if st.RenderCPUs == nil {
+		return defaultRenderCPUs
+	}
+	return *st.RenderCPUs
 }
 
 var clipboardModes = []string{"off", "to-guest", "to-host", "both"}
@@ -80,11 +161,50 @@ func (st *appState) audio() string {
 	return st.Audio
 }
 
+var audioSilenceModes = []string{"skip", "send"}
+
+func (st *appState) audioSilence() string {
+	if st.AudioSilence == "" {
+		return "skip"
+	}
+	return st.AudioSilence
+}
+
 func (st *appState) clipboard() string {
 	if st.Clipboard == "" {
 		return "off"
 	}
 	return st.Clipboard
+}
+
+// appAttached reports whether a client is connected to the VM's server.
+func (s *Server) appAttached(name string) bool {
+	s.apps.mu.Lock()
+	f := s.apps.fwd[name]
+	s.apps.mu.Unlock()
+	return f != nil && f.active.Load() > 0
+}
+
+// appRescaleScript resizes and moves the VM's windows by ratio, the old
+// scale over the new one, so that a client attached with the new scale
+// shows them at the size and place they had on the host. Maximized and
+// fullscreen windows follow the screen by themselves. Without xprop the
+// state cannot be read, and nothing is moved.
+func appRescaleScript(ratio float64) string {
+	r := strconv.FormatFloat(ratio, 'f', -1, 64)
+	return `export DISPLAY=` + appDisplay + `
+command -v xprop >/dev/null || exit 0
+wmctrl -lG | while read -r id desk x y w h rest; do
+  case $(xprop -id "$id" _NET_WM_STATE 2>/dev/null) in *MAXIMIZED*|*FULLSCREEN*) continue ;; esac
+  set -- $(awk -v r=` + r + ` -v x="$x" -v y="$y" -v w="$w" -v h="$h" 'BEGIN { printf "%d %d %d %d", x * r, y * r, w * r + 0.5, h * r + 0.5 }')
+  xdotool windowsize "$id" "$3" "$4" windowmove "$id" "$1" "$2" || true
+done
+`
+}
+
+// policy is the answer of the app config routes, with the defaults named.
+func (st *appState) policy() map[string]any {
+	return map[string]any{"clipboard": st.clipboard(), "drop": st.Drop, "audio": st.audio(), "audio_silence": st.audioSilence(), "render_cpus": st.renderCPUs(), "scale": st.scale(), "keyring": st.keyring(), "gpu": st.gpu()}
 }
 
 // clipToGuest reports whether host clipboard content may enter the VM.
@@ -111,9 +231,14 @@ type appAttach struct {
 	Clipboard    string `json:"clipboard"`
 	Drop         bool   `json:"drop"`
 	Audio        string `json:"audio"`
+	// Scale is the client's --desktop-scaling, 1 for none.
+	Scale float64 `json:"scale"`
 	// Connected is true while a client is attached or one was started in
 	// the last appAttachGrace; the CLI then starts no second client.
 	Connected bool `json:"connected"`
+	// Desktop is set for pvm desktop's server, whose clipboard is that of
+	// its own display.
+	Desktop bool `json:"desktop,omitempty"`
 }
 
 type appStartRequest struct {
@@ -121,11 +246,16 @@ type appStartRequest struct {
 	Argv  []string `json:"argv"`
 	URL   string   `json:"url"`
 	Kiosk bool     `json:"kiosk"`
+	// Cwd is the guest directory a command starts in, inside the
+	// workspace CwdRoot. Both are empty outside a workspace.
+	Cwd     string `json:"cwd"`
+	CwdRoot string `json:"cwd_root"`
 }
 
 type appStartResponse struct {
 	App    appView   `json:"app"`
 	Attach appAttach `json:"attach"`
+	Note   string    `json:"note,omitempty"`
 }
 
 const appAttachGrace = 20 * time.Second
@@ -172,12 +302,25 @@ func (s *Server) saveAppState(name string, st *appState) error {
 
 // appSecret returns the host copy of the VM's Xpra password, creating it.
 func (s *Server) appSecret(name string) (string, string, error) {
-	p := filepath.Join(s.appDir(name), "xpra.secret")
+	return s.appSecretFile(name, "xpra.secret")
+}
+
+// appKeyringSecret is the password of the VM's login keyring when its
+// keyring setting is host. It is kept like the Xpra secret: never
+// replaced, as the keyring could not be opened without it.
+func (s *Server) appKeyringSecret(name string) (string, string, error) {
+	return s.appSecretFile(name, "keyring.secret")
+}
+
+// appSecretFile returns a random secret kept in the VM's app directory,
+// made on first use; a damaged one is an error, never silently replaced.
+func (s *Server) appSecretFile(name, file string) (string, string, error) {
+	p := filepath.Join(s.appDir(name), file)
 	raw, err := os.ReadFile(p)
 	if err == nil {
 		secret := strings.TrimSpace(string(raw))
 		if len(secret) != 64 {
-			return "", "", fmt.Errorf("invalid xpra secret in %s; restore it or move it away and retry", p)
+			return "", "", fmt.Errorf("invalid secret in %s; restore it or move it away and retry", p)
 		}
 		return p, secret, nil
 	}
@@ -221,17 +364,93 @@ func appInstallScript(late bool) string {
 	return script + " && { [ \"$(systemctl is-enabled xpra-server.socket 2>/dev/null)\" = masked ] || ! systemctl cat xpra-server.socket >/dev/null 2>&1 || sudo -n sh -c " + shellQuote(image.XpraMaskScript) + "; }"
 }
 
+// appGPUScript readies a VM with a virgl GPU for an Xpra server on
+// Xtigervnc, whose DRI3 lets every X client, snaps included, render
+// OpenGL on the GPU: it installs TigerVNC unless it is there, refuses a
+// TigerVNC without -rendernode (before 1.14), and gives the VM user the
+// render node. It runs as the VM user at every server start.
+func appGPUScript(name string) string {
+	return aptInstallMissing("Xtigervnc", "tigervnc-standalone-server") + `
+# TigerVNC 1.15 prints no version, so the option itself is looked for
+if ! Xtigervnc -help 2>&1 | grep -q -- '-rendernode '; then
+  v=$(dpkg-query -W -f='${Version}' tigervnc-standalone-server 2>/dev/null | sed 's/[+~-].*//')
+  echo "the virgl GPU needs TigerVNC 1.14 or newer in the vm, for DRI3; it has ${v:-another} (Ubuntu 26.04 and Debian 13 have it); create the vm from a newer image, or turn the GPU off: pvm qemu use --vm ` + name + ` --no-virgl" >&2
+  exit 1
+fi
+` + appRenderNodeScript
+}
+
+// appRenderNodeScript gives the VM user the render node of the virgl GPU
+// through an ACL: a render group added now would reach the X servers only
+// once the user manager, which linger keeps from boot, restarts. The node
+// comes back without the ACL at boot.
+var appRenderNodeScript = aptInstallMissing("setfacl", "acl") + `
+found=
+for n in /dev/dri/renderD*; do
+  [ -e "$n" ] || continue
+  found=1
+  { [ -r "$n" ] && [ -w "$n" ]; } || sudo -n setfacl -m "u:$USER:rw" "$n"
+done
+if [ -z "$found" ]; then
+  echo "the vm has no render node: its virgl GPU did not come up (see dmesg | grep -i virtio_gpu in the vm)" >&2
+  exit 1
+fi
+`
+
+// aptInstallMissing installs pkg unless cmd is there, updating the
+// package lists only when the first try fails. It runs as the VM user.
+func aptInstallMissing(cmd, pkg string) string {
+	const apt = "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -q -o DPkg::Lock::Timeout=300"
+	return `command -v ` + cmd + ` >/dev/null 2>&1 || ` + apt + ` install -y --no-install-recommends ` + pkg + ` || { ` + apt + ` update && ` + apt + ` install -y --no-install-recommends ` + pkg + `; }`
+}
+
+// xpraXServer returns, with gpu, the server script's lines that set xvnc
+// to the Xpra option that runs the display on Xtigervnc with the virgl
+// GPU's render node, for DRI3, in place of Xvfb, and the environment and
+// option that use them; the lines need d, the runtime directory. Xvnc
+// needs an RFB listener: a private socket, closed to input and the
+// clipboard, on which xpra-start.py keeps a client that does nothing
+// (without one TigerVNC ticks its frame clock at 1 Hz, and vsynced OpenGL
+// apps drew a frame a second). The screen starts at size, as Xpra picks
+// only sizes Xvnc already lists: from 8192x4096, as with Xvfb, the first
+// resize to the client failed and the framebuffer stayed that large.
+func xpraXServer(display, size string, gpu bool) (script, env, opt string) {
+	if !gpu {
+		return "", "", ""
+	}
+	rfb := "$d/vnc-" + strings.TrimPrefix(display, ":") + ".sock"
+	return `  node=$(ls /dev/dri/renderD* | head -n 1)
+  rm -f "` + rfb + `"
+  xvnc="--xvfb=Xtigervnc -rendernode $node -rfbport -1 -rfbunixpath ` + rfb + ` -rfbunixmode 0600 -SecurityTypes None -AcceptKeyEvents=0 -AcceptPointerEvents=0 -AcceptCutText=0 -SendCutText=0 -AcceptSetDesktopSize=0 -nolisten tcp -noreset -auth \$XAUTHORITY -geometry ` + size + ` -depth 24 +extension GLX +extension Composite +extension RANDR +extension RENDER -extension DOUBLE-BUFFER"
+`, ` -E "PVM_RFB_HOLD=` + rfb + `"`, ` "$xvnc"`
+}
+
 // xpraStartPy starts the Xpra server and types text a host input method
 // commits; see the file.
 //
 //go:embed xpra_start.py
 var xpraStartPy string
 
-// appServerScript starts the Xpra server unit unless it runs, and waits
-// for its display. The password arrives on stdin. Linger keeps the user
-// manager, and with it the server, alive after the ssh session ends.
-func appServerScript() string {
-	opts := []string{
+// appServerInput is the stdin of appServerScript: the Xpra secret, the
+// keyring password, empty unless the keyring setting needs it,
+// keyring.py up to appKeyringEnd, and xpra-start.py.
+func appServerInput(secret, keyringPassword string) string {
+	return secret + "\n" + keyringPassword + "\n" + keyringPy + "\n" + appKeyringEnd + "\n" + xpraStartPy
+}
+
+// appKeyringEnd ends keyring.py on the server script's stdin.
+const appKeyringEnd = "# pvm: end of keyring.py"
+
+// keyringPy encrypts and unlocks the Secret Service keyring for the apps;
+// see the file.
+//
+//go:embed keyring.py
+var keyringPy string
+
+// xpraServerOpts are the options of both Xpra servers, the app server's
+// and pvm desktop's.
+func xpraServerOpts() []string {
+	return []string{
 		// the server runs its own PulseAudio; the client decides whether
 		// sound and the microphone flow
 		"--daemon=no", "--mdns=no", "--pulseaudio=yes", "--speaker=on", "--microphone=on",
@@ -241,43 +460,119 @@ func appServerScript() string {
 		// guest to host only; host content enters the guest through pvm's
 		// focus-gated bridge, and the client decides whether it accepts
 		"--clipboard=yes", "--clipboard-direction=to-client",
-		"--systemd-run=no", "--dbus-launch=no", "--exit-with-children=no",
+		"--systemd-run=no",
 		// latency first: no video encoder (the guest has no AVX under
 		// WHPX), fast lossless or near-lossless picture encodings
 		"--speed=100", "--min-speed=80", "--quality=80", "--min-quality=50",
 		"--encodings=rgb,webp,jpeg,png", "--video-encoders=none",
 	}
+}
+
+// appServerScript starts the Xpra server unit unless it runs, and waits
+// for its display. Its stdin is appServerInput: the passwords, which stay
+// off the guest's process list, and the scripts, as the ssh command line
+// was cut off at about 8 KB. Linger keeps the user manager, and with it
+// the server, alive after the ssh session ends. silence is the VM's
+// audio_silence, which the server's audio processes read when a client
+// attaches. keyring is off, host or auto (see keyring.py); with host the
+// keyring is unlocked on every run, before any app starts, and a keyring
+// that cannot be unlocked fails the script. With gpu, the display runs on
+// Xtigervnc with the virgl GPU (xvncServer), after appGPUScript.
+func appServerScript(silence, keyring string, gpu bool) string {
+	opts := append(xpraServerOpts(), "--dbus-launch=no", "--exit-with-children=no")
+	xvnc, xvncEnv, xvncOpt := xpraXServer(appDisplay, "1920x1080", gpu)
 	return `set -e
 loginctl show-user "$USER" -p Linger 2>/dev/null | grep -qx Linger=yes || sudo -n loginctl enable-linger "$USER"
 d="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pvm"
 mkdir -p "$d"
 chmod 700 "$d"
-(umask 077; cat > "$d/xpra.secret")
-cat > "$d/xpra-start.py" <<'PVMEOF'
-` + xpraStartPy + `PVMEOF
+IFS= read -r secret
+IFS= read -r keyring_pw
+(umask 077; printf %s "$secret" > "$d/xpra.secret")
+while IFS= read -r line && [ "$line" != '` + appKeyringEnd + `' ]; do printf '%s\n' "$line"; done > "$d/keyring.py"
+cat > "$d/xpra-start.py"
+printf %s ` + shellQuote(silence) + ` > "$d/audio-silence"
 # services D-Bus starts for apps, such as the desktop portal's GTK
 # backend, need the display; without it the portal hung until a timeout
 # and GTK apps waited a minute for it before showing a window. Apps play
 # sound into the PulseAudio of the Xpra server, not the session's.
-env="DISPLAY=` + appDisplay + `"
+# Chromium picks its key store by the desktop: with none named it keeps
+# keys in plain text, and Electron's safeStorage, which Claude Desktop
+# needs to keep its sign-in, reports itself unavailable. The VM's desktop
+# is Xfce, for which Chromium uses the Secret Service.
+env="DISPLAY=` + appDisplay + ` XDG_CURRENT_DESKTOP=XFCE"
 command -v pulseaudio >/dev/null && env="$env PULSE_SERVER=unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/xpra/` + strings.TrimPrefix(appDisplay, ":") + `/pulse/native"
 dbus-update-activation-environment --systemd $env 2>/dev/null || systemctl --user set-environment $env
 systemctl --user reset-failed xdg-desktop-portal.service xdg-desktop-portal-gtk.service >/dev/null 2>&1 || true
+keyring=` + shellQuote(keyring) + `
+if [ "$keyring" != off ] && command -v gnome-keyring-daemon >/dev/null; then
+  rc=0
+  printf %s "$keyring_pw" | python3 "$d/keyring.py" "$keyring" || rc=$?
+  if [ "$rc" = 3 ]; then
+    echo "the login keyring in the vm has a password pvm did not set, so pvm leaves it locked and starts no app; keep it with --keyring off, or move ~/.local/share/keyrings/login.keyring away in the vm for pvm to make a new one (the secrets in it are lost)" >&2
+    exit 3
+  elif [ "$rc" != 0 ]; then
+    echo "could not unlock the keyring, so no app starts: apps would fall back to another key and lose their sign-in" >&2
+    exit 1
+  fi
+fi
 if ! systemctl --user is-active --quiet ` + appServerUnit + `; then
   systemctl --user reset-failed ` + appServerUnit + ` >/dev/null 2>&1 || true
   rm -f "$d/xpra.sock"
-  # the server starts that PulseAudio, which refuses to while PULSE_SERVER
-  # names a server
-  systemd-run --user --quiet --collect --unit=` + appServerUnit + ` -E DISPLAY=` + appDisplay + ` -- env -u PULSE_SERVER python3 "$d/xpra-start.py" start ` + appDisplay + ` --bind="$d/xpra.sock,auth=file:filename=$d/xpra.secret" ` + strings.Join(opts, " ") + `
+` + xvnc + `  # the server starts that PulseAudio, which refuses to while PULSE_SERVER
+  # names a server; its audio processes start through xpra-start.py too.
+  # Without XDG_RUNTIME_DIR it took the autospawn lock in /tmp, which the
+  # desktop server's PulseAudio shares: the second one waited on it for
+  # good, without a socket, and its server forwarded no sound.
+  # A stop signals only the server: it tells its clients it shuts down and
+  # ends its X server itself. Signalled with it, the X server went first,
+  # the server died on the X error, and clients saw a lost connection and
+  # kept reconnecting.
+  systemd-run --user --quiet --collect --unit=` + appServerUnit + ` -p KillMode=mixed -E DISPLAY=` + appDisplay + ` -E "XPRA_AUDIO_COMMAND=python3 $d/xpra-start.py" -E "PULSE_RUNTIME_PATH=$(dirname "$d")/xpra/` + strings.TrimPrefix(appDisplay, ":") + `/pulse"` + xvncEnv + ` -- env -u PULSE_SERVER python3 "$d/xpra-start.py" start ` + appDisplay + ` --bind="$d/xpra.sock,auth=file:filename=$d/xpra.secret"` + xvncOpt + ` ` + strings.Join(opts, " ") + `
 fi
-for i in $(seq 1 60); do
-  if [ -S "$d/xpra.sock" ] && DISPLAY=` + appDisplay + ` xset q >/dev/null 2>&1; then exit 0; fi
+up=
+for i in $(seq 1 300); do
+  if [ -S "$d/xpra.sock" ] && DISPLAY=` + appDisplay + ` xset q >/dev/null 2>&1; then up=1; break; fi
   systemctl --user is-active --quiet ` + appServerUnit + ` || break
-  sleep 0.5
+  sleep 0.1
 done
-echo "xpra server did not come up:" >&2
-journalctl --user -u ` + appServerUnit + ` -n 30 --no-pager >&2 || true
-exit 1
+if [ -z "$up" ]; then
+  echo "xpra server did not come up:" >&2
+  journalctl --user -u ` + appServerUnit + ` -n 30 --no-pager >&2 || true
+  exit 1
+fi
+` + appSnapAudio(appDisplay)
+}
+
+// appSnapAudio routes the sound of snap apps through the Xpra server on
+// display. Their launcher, as Ubuntu's Firefox's does, points them at the
+// session's PulseAudio, whatever PULSE_SERVER says, and that one has only a
+// null sink: their sound went nowhere. Tunnels from it to the server's
+// PulseAudio, made its default sink and source, carry their sound to the
+// host and the host's microphone to them; other apps keep going to the
+// server's PulseAudio directly. Streams already playing move to the
+// tunnel. A tunnel unloads itself when the server goes away, so this runs
+// whenever the server is checked; with the app and the desktop server
+// both running, the one checked last gets the sound. Sound is not worth
+// failing an app for.
+func appSnapAudio(display string) string {
+	n := strings.TrimPrefix(display, ":")
+	return `r="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+xp="$r/xpra/` + n + `/pulse/native"
+sp="--server=unix:$r/pulse/native"
+if command -v pactl >/dev/null && [ -S "$r/pulse/native" ]; then
+  for i in $(seq 1 50); do [ -S "$xp" ] && break; sleep 0.1; done
+  mods=$(pactl $sp list short modules 2>/dev/null || true)
+  printf '%s\n' "$mods" | grep -q "module-tunnel-sink	server=unix:$xp " ||
+    pactl $sp load-module module-tunnel-sink "server=unix:$xp" sink_name=pvm-xpra-` + n + ` >/dev/null 2>&1 || true
+  printf '%s\n' "$mods" | grep -q "module-tunnel-source	server=unix:$xp " ||
+    pactl $sp load-module module-tunnel-source "server=unix:$xp" source=Xpra-Mic-Source source_name=pvm-xpra-mic-` + n + ` >/dev/null 2>&1 || true
+  pactl $sp set-default-sink pvm-xpra-` + n + ` >/dev/null 2>&1 || true
+  pactl $sp set-default-source pvm-xpra-mic-` + n + ` >/dev/null 2>&1 || true
+  for i in $(pactl $sp list short sink-inputs 2>/dev/null | cut -f1); do
+    pactl $sp move-sink-input "$i" pvm-xpra-` + n + ` >/dev/null 2>&1 || true
+  done
+fi
 `
 }
 
@@ -285,7 +580,30 @@ exit 1
 // or first-run pages, and links that open a new tab open a new window,
 // because tabs are hidden. Popups, marked popup-window by Firefox, keep
 // their read-only address bar, so a sign-in window shows where it is.
-const webappProfile = `profile="$HOME/.local/share/pvm/webapps/profile"
+// The snap's AppArmor profile denies Firefox hidden directories in the
+// home, so it could not lock a profile under ~/.local: a second Firefox
+// did not find the running one and stopped at "Firefox is already
+// running". With the snap the profile lives in the snap's own directory,
+// and one made before moves there with its logins.
+func webappProfile(reduced bool) string {
+	motion := "0"
+	if reduced {
+		motion = "1"
+	}
+	return strings.Replace(webappProfileScript, "@MOTION@", motion, 1)
+}
+
+// the snap's Firefox keeps its own GTK settings, so the profile says
+// whether to reduce motion itself
+const webappProfileScript = `profile="$HOME/.local/share/pvm/webapps/profile"
+if [ -e /snap/bin/firefox ]; then
+  old=$profile
+  profile="$HOME/snap/firefox/common/pvm-webapps"
+  if [ -d "$old" ] && [ ! -e "$profile" ]; then
+    mkdir -p "${profile%/*}"
+    mv "$old" "$profile"
+  fi
+fi
 mkdir -p "$profile/chrome"
 cat > "$profile/user.js" <<'EOF'
 user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
@@ -300,6 +618,7 @@ user_pref("browser.preonboarding.enabled", false);
 user_pref("termsofuse.bypassNotification", true);
 user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
 user_pref("browser.link.open_newwindow", 2);
+user_pref("ui.prefersReducedMotion", @MOTION@);
 EOF
 cat > "$profile/chrome/userChrome.css" <<'EOF'
 #TabsToolbar, #PersonalToolbar { visibility: collapse !important; }
@@ -314,7 +633,7 @@ const webappWindows = `webapp_windows() { wmctrl -lx 2>/dev/null | awk '$3 == "N
 
 // webappLaunchScript opens a URL as a new window of the VM's shared
 // Firefox, starting it if needed, and prints the window as WINDOW=<id>.
-func webappLaunchScript(a *appRecord) string {
+func webappLaunchScript(a *appRecord, reduced bool) string {
 	url := shellQuote(a.URL)
 	kiosk := ""
 	if a.Kiosk {
@@ -326,20 +645,20 @@ if ! command -v firefox >/dev/null 2>&1; then
   echo "NOT_INSTALLED"
   exit 3
 fi
-export DISPLAY=` + appDisplay + `
-` + webappProfile + webappWindows + `before=$(mktemp)
+export DISPLAY=` + appDisplay + ` XAUTHORITY=` + appXauthority + `
+` + webappProfile(reduced) + webappWindows + `before=$(mktemp)
 webapp_windows > "$before"
 if systemctl --user is-active --quiet ` + webappUnit + `; then
   firefox --profile "$profile" --new-window ` + url + ` >/dev/null 2>&1
 else
   systemctl --user reset-failed ` + webappUnit + ` >/dev/null 2>&1 || true
-  systemd-run --user --quiet --collect --unit=` + webappUnit + ` -E DISPLAY=` + appDisplay + ` -- firefox --profile "$profile" --class ` + webappClass + ` --name ` + webappClass + ` ` + url + `
+  systemd-run --user --quiet --collect --unit=` + webappUnit + ` ` + appXEnv + ` -- firefox --profile "$profile" --class ` + webappClass + ` --name ` + webappClass + ` ` + url + `
 fi
 win=
-for i in $(seq 1 60); do
+for i in $(seq 1 300); do
   win=$(webapp_windows | grep -vxF -f "$before" | head -1 || true)
   [ -n "$win" ] && break
-  sleep 0.5
+  sleep 0.1
 done
 rm -f "$before"
 if [ -z "$win" ]; then
@@ -383,24 +702,118 @@ for lib in libgtk-nocsd.so.0 libgtk3-nocsd.so.0; do
 done
 `
 
-// appChromium sets nogpu to --disable-gpu when the program is a
-// Chromium build, such as Electron apps and Chrome, which ship V8's
-// startup snapshot next to the binary. The VM has no usable GPU, so
+// appChromium sets chromium when the program is a Chromium build, such
+// as Electron apps and Chrome, which ship V8's startup snapshot next to
+// the binary, and then gpu and gpuenv to the options and environment of
+// the gpu setting. off is --disable-gpu: without a GPU
 // Chromium would emulate OpenGL in software and then composite, which is
-// slower than its plain software drawing: resizing, scrolling and hover
-// lagged. A launcher script that execs Chromium is not recognized.
-const appChromium = `nogpu=
-bin=$(readlink -f "$(command -v "$1")")
-[ -f "${bin%/*}/v8_context_snapshot.bin" ] && nogpu=--disable-gpu
+// slower than its plain software drawing; resizing, scrolling and hover
+// lagged. gl is ANGLE on the virgl GPU's OpenGL. virgl offers OpenGL
+// 2.1 and Chromium's GPU process needs 3.3, so Mesa claims 3.3 for the
+// app alone, as Firefox broke with that claim. ANGLE on the GPU's OpenGL
+// ES 3.1 drew windows that reached the X server black.
+//
+// Without the virgl GPU, gl draws in software instead and prints
+// appGPUSoftware, so that the app starts and pvm says why it draws in
+// software. A launcher script that execs Chromium is not recognized.
+func appChromium(gpu string, virgl bool) string {
+	need := ""
+	if gpu != "off" && !virgl {
+		gpu, need = "off", `  echo "`+appGPUSoftware+`"
 `
+	}
+	opts := map[string]string{
+		"off": `gpu=--disable-gpu`,
+		"gl":  `gpu="--use-gl=angle --use-angle=gl" gpuenv="-E MESA_GL_VERSION_OVERRIDE=3.3COMPAT -E MESA_GLSL_VERSION_OVERRIDE=330"`,
+	}[gpu]
+	return `chromium= gpu= gpuenv=
+bin=$(readlink -f "$(command -v "$1")")
+if [ -f "${bin%/*}/v8_context_snapshot.bin" ]; then
+  chromium=1
+` + need + `  ` + opts + `
+fi
+`
+}
+
+// appGPUSoftware is the line the launch script prints when a Chromium app
+// set to draw on the virgl GPU draws in software, as the VM has none.
+const appGPUSoftware = "GPU_SOFTWARE"
+
+// appRenderUnpinned is the line the launch script prints when it was to
+// limit a Chromium app's renderers and found none.
+const appRenderUnpinned = "RENDER_UNPINNED"
+
+// appRenderPin defines pin_render, which puts the zygotes and renderers
+// of the app's unit on vCPUs 0 to n-1, every thread of them. Renderers
+// fork from the zygotes and inherit it; the browser, GPU and utility
+// processes keep every vCPU, and so do programs the app runs, such as
+// Claude Desktop's Claude Code. Software drawing on many vCPUs was slower
+// under WHPX, where vCPU exits are costly, than on a few.
+func appRenderPin(unit string, n int) string {
+	return `pin_render() {
+  cg=/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value ` + unit + `)
+  pinned=
+  for p in $(cat "$cg/cgroup.procs" 2>/dev/null); do
+    case " $(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) " in
+      *" --type=zygote "*|*" --type=renderer "*) taskset -a -p -c 0-` + strconv.Itoa(n-1) + ` "$p" >/dev/null 2>&1 && pinned=1 ;;
+    esac
+  done
+  [ -n "$pinned" ]
+}
+`
+}
+
+// Lines the launch script prints about the working directory.
+const (
+	appCwdFallback = "CWD_FALLBACK"
+	appCwdMissing  = "NO_WORKSPACE"
+)
+
+// appWorkDir sets dir to cwd. A sync workspace may not have every host
+// folder yet, so a missing cwd falls back to root and says so on stdout;
+// without root the app does not start.
+func appWorkDir(cwd, root string) string {
+	return `dir=` + shellQuote(cwd) + `
+if [ ! -d "$dir" ]; then
+  dir=` + shellQuote(root) + `
+  if [ ! -d "$dir" ]; then
+    echo "` + appCwdMissing + `"
+    exit 4
+  fi
+  echo "` + appCwdFallback + `"
+fi
+`
+}
 
 // appLaunchScript starts app as a user unit on the Xpra display and fails
 // if it exits within the first seconds; web apps go to webappLaunchScript.
-func appLaunchScript(a *appRecord) string {
+// A command starts in cwd when one is given.
+// A Chromium app's renderers are limited to renderCPUs vCPUs when the VM
+// has more; 0 is no limit. gpu is how a Chromium app draws (off or gl),
+// and virgl whether the VM has the virgl GPU.
+func appLaunchScript(a *appRecord, cwd, root string, renderCPUs int, gpu string, virgl, reduced bool) string {
 	if a.Kind == "url" {
-		return webappLaunchScript(a)
+		return webappLaunchScript(a, reduced)
 	}
 	unit := appUnitPrefix + a.ID
+	workDir, workDirOpt := "", ""
+	if cwd != "" {
+		workDir, workDirOpt = appWorkDir(cwd, root), ` --working-directory="$dir"`
+	}
+	pin, pinWait, pinAgain := "", "", ""
+	if renderCPUs > 0 {
+		// the zygotes are pinned as soon as they show, before most
+		// renderers fork; a renderer forked before that is pinned after
+		pin = appRenderPin(unit, renderCPUs) + `limit=
+[ -n "$chromium" ] && [ "$(nproc)" -gt ` + strconv.Itoa(renderCPUs) + ` ] && limit=1
+`
+		pinWait = `if [ -n "$limit" ]; then
+  for i in $(seq 1 50); do pin_render && break; sleep 0.2; done
+fi
+`
+		pinAgain = `if [ -n "$limit" ] && ! pin_render; then echo "` + appRenderUnpinned + `"; fi
+`
+	}
 	words := make([]string, len(a.Argv))
 	for i, w := range a.Argv {
 		words[i] = shellQuote(w)
@@ -411,17 +824,28 @@ if ! command -v "$1" >/dev/null 2>&1; then
   echo "NOT_INSTALLED"
   exit 3
 fi
-` + appNoCSD + appChromium + `prog=$1
+` + workDir + appNoCSD + appChromium(gpu, virgl) + appMotion(reduced) + pin + `prog=$1
 shift
 systemctl --user reset-failed ` + unit + ` >/dev/null 2>&1 || true
-systemd-run --user --quiet --collect --unit=` + unit + ` -E DISPLAY=` + appDisplay + ` $nocsd -- "$prog" $nogpu "$@"
-sleep 2
-if ! systemctl --user is-active --quiet ` + unit + `; then
+before=$(DISPLAY=` + appDisplay + ` wmctrl -l 2>/dev/null | awk '{print $1}')
+systemd-run --user --quiet --collect --unit=` + unit + workDirOpt + ` ` + appXEnv + ` $nocsd $gpuenv -- "$prog" $gpu $motion "$@"
+` + pinWait + `# up to 2 s for a new window. An app that ends without one failed; one
+# that hands its window to a running instance, as Thunar does, ends with
+# one, and a unit that ended is gone (--collect) with its exit status.
+win=
+for i in $(seq 1 30); do
+  if DISPLAY=` + appDisplay + ` wmctrl -l 2>/dev/null | before="$before" awk 'BEGIN {n = split(ENVIRON["before"], w, "\n"); for (i = 1; i <= n; i++) old[w[i]] = 1} !($1 in old) {f = 1} END {exit !f}'; then
+    win=1
+    break
+  fi
+  sleep 0.05
+done
+if [ -z "$win" ] && ! systemctl --user is-active --quiet ` + unit + `; then
   echo "app exited right away:" >&2
   journalctl --user -u ` + unit + ` -n 30 --no-pager >&2 || true
   exit 1
 fi
-`
+` + pinAgain
 }
 
 // appID derives an id from the command or URL when none is given.
@@ -477,6 +901,28 @@ func validateAppRequest(req *appStartRequest) error {
 	if req.Kiosk && req.URL == "" {
 		return fmt.Errorf("--kiosk applies to URLs only")
 	}
+	return validateAppCwd(req)
+}
+
+// validateAppCwd accepts a workspace's guest root and a directory in it.
+// Host folder names end up in cwd, so spaces and non-ASCII are allowed.
+func validateAppCwd(req *appStartRequest) error {
+	if req.Cwd == "" && req.CwdRoot == "" {
+		return nil
+	}
+	if req.URL != "" {
+		return fmt.Errorf("cwd applies to commands only")
+	}
+	id, ok := strings.CutPrefix(req.CwdRoot, workspace.GuestRoot+"/")
+	if !ok || workspace.ValidID(id) != nil {
+		return fmt.Errorf("invalid cwd_root %q: want %s/<workspace>", req.CwdRoot, workspace.GuestRoot)
+	}
+	if req.Cwd != req.CwdRoot && !strings.HasPrefix(req.Cwd, req.CwdRoot+"/") {
+		return fmt.Errorf("invalid cwd %q: not inside %s", req.Cwd, req.CwdRoot)
+	}
+	if req.Cwd != path.Clean(req.Cwd) || strings.ContainsFunc(req.Cwd, unicode.IsControl) {
+		return fmt.Errorf("invalid cwd %q: want a clean path without control characters", req.Cwd)
+	}
 	return nil
 }
 
@@ -501,16 +947,42 @@ func (s *Server) appVM(w http.ResponseWriter, name string) (*vm.Spec, bool) {
 }
 
 // ensureAppServer installs and starts the VM's Xpra server.
-func (s *Server) ensureAppServer(ctx context.Context, spec *vm.Spec) error {
-	if out, err := s.sshRunCtx(ctx, spec, appInstallScript(false)); err != nil {
+func (s *Server) ensureAppServer(ctx context.Context, spec *vm.Spec, st *appState) error {
+	if out, err := s.guestRunCtx(ctx, spec, appInstallScript(false)); err != nil {
 		return fmt.Errorf("install xpra in %s: %v%s", spec.Name, err, indentOutput(out))
+	}
+	if spec.Virgl {
+		if out, err := s.guestRunCtx(ctx, spec, appGPUScript(spec.Name)); err != nil {
+			return fmt.Errorf("set up the virgl GPU in %s: %v%s", spec.Name, err, indentOutput(out))
+		}
 	}
 	_, secret, err := s.appSecret(spec.Name)
 	if err != nil {
 		return err
 	}
-	if out, err := s.sshRunInputCtx(ctx, spec, appServerScript(), secret); err != nil {
+	keyring, keyringPassword := st.Keyring, ""
+	if keyring == "" {
+		keyring = "auto"
+	}
+	if keyring != "off" {
+		if _, keyringPassword, err = s.appKeyringSecret(spec.Name); err != nil {
+			return err
+		}
+	}
+	out, err := s.guestRunInputCtx(ctx, spec, appServerScript(st.audioSilence(), keyring, spec.Virgl), appServerInput(secret, keyringPassword))
+	if err != nil {
 		return fmt.Errorf("start xpra server in %s: %v%s", spec.Name, err, indentOutput(out))
+	}
+	// the caller holds the app lock
+	if keyring == "auto" {
+		st.Keyring = "off"
+		if hasLine(out, "PVM_KEYRING=host") {
+			st.Keyring = "host"
+			log.Printf("app %s: moved the keyring pvm made to host", spec.Name)
+		}
+		if err := s.saveAppState(spec.Name, st); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -556,6 +1028,7 @@ func (s *Server) stopAppForward(name string) {
 // would otherwise keep reconnecting to a VM that is gone, with a window
 // left on the host.
 func (s *Server) closeAppClients(spec *vm.Spec) {
+	s.closeDesktopXpra(spec)
 	s.apps.mu.Lock()
 	f := s.apps.fwd[spec.Name]
 	s.apps.mu.Unlock()
@@ -565,7 +1038,7 @@ func (s *Server) closeAppClients(spec *vm.Spec) {
 	if run, err := s.instance(spec).Running(); err == nil && run != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if out, err := s.sshRunCtx(ctx, spec, "systemctl --user stop "+appServerUnit+" 2>&1 || true"); err != nil {
+		if out, err := s.guestRunCtx(ctx, spec, "if systemctl --user is-active --quiet "+appServerUnit+"; then systemctl --user stop "+appServerUnit+"; fi"); err != nil {
 			log.Printf("stop xpra server in %s: %v%s", spec.Name, err, indentOutput(out))
 		}
 	}
@@ -586,9 +1059,11 @@ func (s *Server) recoverAppForwards(specs []*vm.Spec) {
 	}
 }
 
-// attachInfo reports whether a client is attached, and when none is,
-// reserves the start of one for the caller. force reports none.
-func (s *Server) attachInfo(spec *vm.Spec, st *appState, f *streamForward, force bool) (appAttach, error) {
+// attachInfo reports whether a client is attached, and with reserve, when
+// none is, reserves the start of one for the caller. force reports none.
+// An app start does not reserve: pvm app asks for a client before the
+// app, and pvm app --no-attach starts none.
+func (s *Server) attachInfo(spec *vm.Spec, st *appState, f *streamForward, force, reserve bool) (appAttach, error) {
 	pw, _, err := s.appSecret(spec.Name)
 	if err != nil {
 		return appAttach{}, err
@@ -596,13 +1071,13 @@ func (s *Server) attachInfo(spec *vm.Spec, st *appState, f *streamForward, force
 	s.apps.mu.Lock()
 	defer s.apps.mu.Unlock()
 	connected := !force && (f.active.Load() > 0 || time.Since(s.apps.pending[spec.Name]) < appAttachGrace)
-	if !connected {
+	if !connected && reserve {
 		if s.apps.pending == nil {
 			s.apps.pending = make(map[string]time.Time)
 		}
 		s.apps.pending[spec.Name] = time.Now()
 	}
-	return appAttach{Port: f.port(), PasswordFile: pw, Title: "@title@ [" + spec.Name + "]", Clipboard: st.clipboard(), Drop: st.Drop, Audio: st.audio(), Connected: connected}, nil
+	return appAttach{Port: f.port(), PasswordFile: pw, Title: "@title@ [" + spec.Name + "]", Clipboard: st.clipboard(), Drop: st.Drop, Audio: st.audio(), Scale: st.scale(), Connected: connected}, nil
 }
 
 func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
@@ -610,6 +1085,7 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.powerHold(spec.Name, holdApp, reasonApp)
 	var req appStartRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, fmt.Errorf("bad request: %v", err))
@@ -646,7 +1122,7 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 		kind = "url"
 	}
 	rec := appRecord{ID: id, Kind: kind, Argv: req.Argv, URL: req.URL, Kiosk: req.Kiosk, Created: time.Now().UTC()}
-	if err := s.ensureAppServer(ctx, spec); err != nil {
+	if err := s.ensureAppServer(ctx, spec, st); err != nil {
 		writeErr(w, 500, err)
 		return
 	}
@@ -658,14 +1134,18 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 	}
 	rollback := func() {
 		st.Apps = slices.DeleteFunc(st.Apps, func(a appRecord) bool { return a.ID == id })
-		s.sshRunCtx(context.Background(), spec, appStopScript([]appRecord{rec}, st.hasWebapps()))
+		s.guestRunCtx(context.Background(), spec, appStopScript([]appRecord{rec}, st.hasWebapps()))
 		if err := s.saveAppState(spec.Name, st); err != nil {
 			log.Printf("app %s/%s: roll back record: %v", spec.Name, id, err)
 		}
 	}
-	out, err := s.sshRunCtx(ctx, spec, appLaunchScript(&rec))
+	out, err := s.guestRunCtx(ctx, spec, appLaunchScript(&rec, req.Cwd, req.CwdRoot, st.renderCPUs(), st.gpu(), spec.Virgl, s.reducedMotion(spec, st)))
 	if err != nil {
 		rollback()
+		if hasLine(out, appCwdMissing) {
+			writeErr(w, 400, fmt.Errorf("%s is not in %s", req.CwdRoot, spec.Name))
+			return
+		}
 		if strings.Contains(out, "NOT_INSTALLED") {
 			prog := rec.Argv
 			if kind == "url" {
@@ -705,19 +1185,42 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	att, err := s.attachInfo(spec, st, f, false)
+	att, err := s.attachInfo(spec, st, f, false, false)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
 	}
-	writeJSON(w, 201, appStartResponse{App: appView{VM: spec.Name, appRecord: rec, State: "running"}, Attach: att})
+	note := ""
+	if hasLine(out, appCwdFallback) {
+		note = fmt.Sprintf("%s is not in the vm; starting in %s", req.Cwd, req.CwdRoot)
+	}
+	if hasLine(out, appGPUSoftware) {
+		gpuNote := fmt.Sprintf("%s draws in software: %s has no virgl GPU", rec.Argv[0], spec.Name)
+		if spec.VirglNext {
+			gpuNote += " until its next start"
+		} else {
+			gpuNote += fmt.Sprintf("; give it one from its next start with `pvm qemu use --vm %s --virgl`", spec.Name)
+		}
+		if note != "" {
+			note += "; "
+		}
+		note += gpuNote
+	}
+	if hasLine(out, appRenderUnpinned) {
+		log.Printf("app %s/%s: no Chromium renderer found to limit to %d vCPUs", spec.Name, id, st.renderCPUs())
+	}
+	writeJSON(w, 201, appStartResponse{App: appView{VM: spec.Name, appRecord: rec, State: "running"}, Attach: att, Note: note})
+}
+
+func hasLine(out, line string) bool {
+	return slices.Contains(strings.Split(strings.ReplaceAll(out, "\r", ""), "\n"), line)
 }
 
 // appUnitsActive returns which apps run, or nil when it cannot tell: an
 // app with its own unit runs while the unit is active, a web app while
 // its window exists in the shared Firefox.
 func (s *Server) appUnitsActive(ctx context.Context, spec *vm.Spec, apps []appRecord) map[string]bool {
-	out, err := s.sshRunCtx(ctx, spec, "systemctl --user list-units --no-legend --plain --state=active '"+appUnitPrefix+"*' 2>/dev/null || true; echo ---; "+webappWindows+"DISPLAY="+appDisplay+" webapp_windows")
+	out, err := s.guestRunCtx(ctx, spec, "systemctl --user list-units --no-legend --plain --state=active '"+appUnitPrefix+"*' 2>/dev/null || true; echo ---; "+webappWindows+"DISPLAY="+appDisplay+" webapp_windows")
 	if err != nil {
 		return nil
 	}
@@ -865,7 +1368,7 @@ func (s *Server) handleAppStop(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	st.Apps = slices.DeleteFunc(st.Apps, func(a appRecord) bool { return slices.Contains(stop, a.ID) })
 	if vmUp && len(stop) > 0 {
-		if out, err := s.sshRunCtx(ctx, spec, appStopScript(stopRecs, st.hasWebapps())); err != nil {
+		if out, err := s.guestRunCtx(ctx, spec, appStopScript(stopRecs, st.hasWebapps())); err != nil {
 			writeErr(w, 500, fmt.Errorf("stop apps in %s: %v%s", name, err, indentOutput(out)))
 			return
 		}
@@ -877,7 +1380,7 @@ func (s *Server) handleAppStop(w http.ResponseWriter, r *http.Request) {
 	if len(st.Apps) == 0 {
 		// the last app is gone: the server and its client go too
 		if vmUp {
-			if out, err := s.sshRunCtx(ctx, spec, "if systemctl --user is-active --quiet "+appServerUnit+"; then systemctl --user stop "+appServerUnit+"; fi"); err != nil {
+			if out, err := s.guestRunCtx(ctx, spec, "if systemctl --user is-active --quiet "+appServerUnit+"; then systemctl --user stop "+appServerUnit+"; fi"); err != nil {
 				writeErr(w, 500, fmt.Errorf("stop xpra server in %s: %v%s", name, err, indentOutput(out)))
 				return
 			}
@@ -892,6 +1395,7 @@ func (s *Server) handleAppAttach(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.powerHold(spec.Name, holdApp, reasonApp)
 	lock := s.appLock(spec.Name)
 	lock.Lock()
 	defer lock.Unlock()
@@ -900,13 +1404,21 @@ func (s *Server) handleAppAttach(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
-	if len(st.Apps) == 0 {
+	// serve: pvm app, before it starts an app, so that a new client
+	// starts while the app does; with a client connected, there is
+	// nothing to do
+	serve := r.URL.Query().Get("serve") == "1"
+	if serve && s.appAttached(spec.Name) {
+		writeJSON(w, 200, appAttach{Connected: true})
+		return
+	}
+	if len(st.Apps) == 0 && !serve {
 		writeErr(w, 404, fmt.Errorf("no apps run in %s; start one with `pvm app %s -- <command>`", spec.Name, spec.Name))
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	if err := s.ensureAppServer(ctx, spec); err != nil {
+	if err := s.ensureAppServer(ctx, spec, st); err != nil {
 		writeErr(w, 500, err)
 		return
 	}
@@ -922,7 +1434,7 @@ func (s *Server) handleAppAttach(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	att, err := s.attachInfo(spec, st, f, r.URL.Query().Get("force") == "1")
+	att, err := s.attachInfo(spec, st, f, r.URL.Query().Get("force") == "1", true)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
@@ -934,14 +1446,21 @@ func (s *Server) handleAppAttach(w http.ResponseWriter, r *http.Request) {
 // one until it is attached again.
 func (s *Server) handleAppConfig(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if _, err := s.getSpec(name); err != nil {
+	spec, err := s.getSpec(name)
+	if err != nil {
 		writeErr(w, 404, err)
 		return
 	}
 	var req struct {
-		Clipboard string `json:"clipboard"`
-		Drop      *bool  `json:"drop"`
-		Audio     string `json:"audio"`
+		Clipboard    string   `json:"clipboard"`
+		Drop         *bool    `json:"drop"`
+		Audio        string   `json:"audio"`
+		AudioSilence string   `json:"audio_silence"`
+		RenderCPUs   *int     `json:"render_cpus"`
+		Scale        *float64 `json:"scale"`
+		Keyring      string   `json:"keyring"`
+		GPU          string   `json:"gpu"`
+		Motion       string   `json:"motion"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, fmt.Errorf("bad request: %v", err))
@@ -955,6 +1474,7 @@ func (s *Server) handleAppConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
+	oldScale := st.scale()
 	if req.Clipboard != "" {
 		if !slices.Contains(clipboardModes, req.Clipboard) {
 			writeErr(w, 400, fmt.Errorf("--clipboard must be one of %s", strings.Join(clipboardModes, ", ")))
@@ -978,11 +1498,115 @@ func (s *Server) handleAppConfig(w http.ResponseWriter, r *http.Request) {
 			st.Audio = ""
 		}
 	}
+	if req.AudioSilence != "" {
+		if !slices.Contains(audioSilenceModes, req.AudioSilence) {
+			writeErr(w, 400, fmt.Errorf("--audio-silence must be one of %s", strings.Join(audioSilenceModes, ", ")))
+			return
+		}
+		st.AudioSilence = req.AudioSilence
+		if st.AudioSilence == "skip" {
+			st.AudioSilence = ""
+		}
+	}
+	if req.RenderCPUs != nil {
+		n := *req.RenderCPUs
+		if n < 0 || n > maxRenderCPUs {
+			writeErr(w, 400, fmt.Errorf("--render-cpus must be 0 (no limit) to %d", maxRenderCPUs))
+			return
+		}
+		st.RenderCPUs = &n
+		if n == defaultRenderCPUs {
+			st.RenderCPUs = nil
+		}
+	}
+	if req.Scale != nil {
+		if !slices.Contains(appScales, *req.Scale) {
+			writeErr(w, 400, fmt.Errorf("--scale must be %s", scaleList()))
+			return
+		}
+		st.Scale = *req.Scale
+		if st.Scale == 1 {
+			st.Scale = 0
+		}
+	}
+	if req.Keyring != "" {
+		if !slices.Contains(keyringModes, req.Keyring) {
+			writeErr(w, 400, fmt.Errorf("--keyring must be one of %s", strings.Join(keyringModes, ", ")))
+			return
+		}
+		// off is kept too: a decided VM is never moved to host
+		st.Keyring = req.Keyring
+	}
+	if req.GPU != "" {
+		if !slices.Contains(gpuModes, req.GPU) {
+			writeErr(w, 400, fmt.Errorf("--gpu must be one of %s", strings.Join(gpuModes, ", ")))
+			return
+		}
+		st.GPU = req.GPU
+		if st.GPU == "off" {
+			st.GPU = ""
+		}
+	}
+	if req.Motion != "" {
+		if !slices.Contains(motionModes, req.Motion) {
+			writeErr(w, 400, fmt.Errorf("--motion must be one of %s", strings.Join(motionModes, ", ")))
+			return
+		}
+		st.Motion = req.Motion
+		if st.Motion == "default" {
+			st.Motion = ""
+		}
+	}
 	if err := s.saveAppState(name, st); err != nil {
 		writeErr(w, 500, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"clipboard": st.clipboard(), "drop": st.Drop, "audio": st.audio()})
+	out := st.policy()
+	for k, v := range s.motionView(spec, st) {
+		out[k] = v
+	}
+	for k, v := range s.virglView(spec) {
+		out[k] = v
+	}
+	// the CLI attaches a connected client again, which takes the new
+	// settings; before that, the windows are sized for the new scale
+	attached := s.appAttached(name)
+	out["attached"] = attached
+	out["desktop_attached"] = s.desktopXpraAttached(name)
+	if attached && st.scale() != oldScale {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		if msg, err := s.guestRunCtx(ctx, spec, appRescaleScript(oldScale/st.scale())); err != nil {
+			out["rescale_error"] = strings.TrimSpace(err.Error() + " " + msg)
+		}
+	}
+	writeJSON(w, 200, out)
+}
+
+// handleAppConfigGet reports a VM's app policy.
+func (s *Server) handleAppConfigGet(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if _, err := s.getSpec(name); err != nil {
+		writeErr(w, 404, err)
+		return
+	}
+	lock := s.appLock(name)
+	lock.Lock()
+	defer lock.Unlock()
+	st, err := s.loadAppState(name)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	out := st.policy()
+	spec, _ := s.getSpec(name)
+	for k, v := range s.motionView(spec, st) {
+		out[k] = v
+	}
+	for k, v := range s.virglView(spec) {
+		out[k] = v
+	}
+	writeJSON(w, 200, out)
 }
 
 // clipTarget turns the API's clip:<kind> into the guest's
@@ -991,7 +1615,7 @@ func (s *Server) handleAppConfig(w http.ResponseWriter, r *http.Request) {
 // clipout:<uid>:files, refused unless the VM's clipboard may reach the
 // host.
 func (s *Server) clipTarget(spec *vm.Spec, target string) (string, int, error) {
-	if target == "clipout:files" {
+	if target == "clipout:files" || target == "clipout:files:desktop" {
 		st, err := s.loadAppState(spec.Name)
 		if err != nil {
 			return "", 500, err
@@ -999,11 +1623,16 @@ func (s *Server) clipTarget(spec *vm.Spec, target string) (string, int, error) {
 		if !st.clipToHost() {
 			return "", 403, fmt.Errorf("the clipboard of %s may not reach the host; allow it with `pvm app config %s --clipboard to-host`", spec.Name, spec.Name)
 		}
-		return "clipout:" + strconv.Itoa(spec.GuestUID) + ":files", 0, nil
+		return "clipout:" + strconv.Itoa(spec.GuestUID) + strings.TrimPrefix(target, "clipout"), 0, nil
 	}
 	kind, ok := strings.CutPrefix(target, "clip:")
 	if !ok {
 		return target, 0, nil
+	}
+	kind, desktop := strings.CutSuffix(kind, ":desktop")
+	suffix := ""
+	if desktop {
+		suffix = ":desktop"
 	}
 	if kind != "text" && kind != "png" && kind != "files" {
 		return "", 400, fmt.Errorf("unknown clipboard kind %q", kind)
@@ -1015,7 +1644,7 @@ func (s *Server) clipTarget(spec *vm.Spec, target string) (string, int, error) {
 	if !st.clipToGuest() {
 		return "", 403, fmt.Errorf("the host clipboard may not enter %s; allow it with `pvm app config %s --clipboard to-guest`", spec.Name, spec.Name)
 	}
-	return "clip:" + strconv.Itoa(spec.GuestUID) + ":" + kind, 0, nil
+	return "clip:" + strconv.Itoa(spec.GuestUID) + ":" + kind + suffix, 0, nil
 }
 
 // appPrepareFrame is one line of the prepare stream: output, or the end.
@@ -1051,17 +1680,25 @@ func (s *Server) handleAppPrepare(w http.ResponseWriter, r *http.Request) {
 			rc.Flush()
 		}
 	}
-	_, err := s.sshRunCtx(ctx, spec, appInstalledCheck())
-	if err == nil {
-		send(appPrepareFrame{Done: true})
-		return
-	}
-	err = s.sshStreamCtx(ctx, spec, appInstallScript(true), lineWriter(func(l string) { send(appPrepareFrame{Out: l}) }))
+	installed, err := s.prepareAppSupport(ctx, spec, func(l string) { send(appPrepareFrame{Out: l}) })
 	if err != nil {
-		send(appPrepareFrame{Done: true, Error: fmt.Sprintf("install xpra in %s: %v", spec.Name, err)})
+		send(appPrepareFrame{Done: true, Error: err.Error()})
 		return
 	}
-	send(appPrepareFrame{Done: true, Installed: true})
+	send(appPrepareFrame{Done: true, Installed: installed})
+}
+
+// prepareAppSupport installs Xpra and the late packages unless they are
+// there, passing the installer's output to out line by line. It reports
+// whether it installed anything.
+func (s *Server) prepareAppSupport(ctx context.Context, spec *vm.Spec, out func(string)) (bool, error) {
+	if _, err := s.guestRunCtx(ctx, spec, appInstalledCheck()); err == nil {
+		return false, nil
+	}
+	if err := s.sshStreamCtx(ctx, spec, appInstallScript(true), lineWriter(out)); err != nil {
+		return false, fmt.Errorf("install xpra in %s: %v", spec.Name, err)
+	}
+	return true, nil
 }
 
 // appInstalledCheck exits 0 when the VM needs no install step. A late
@@ -1109,4 +1746,15 @@ func (lw *lineWriterT) Close() error {
 	}
 	lw.buf = nil
 	return nil
+}
+
+// virglView is what --gpu gl needs: whether the VM has the virgl GPU or
+// gets it at its next start, and whether its build has one (left out
+// when the build cannot be resolved).
+func (s *Server) virglView(spec *vm.Spec) map[string]any {
+	out := map[string]any{"virgl": spec.Virgl, "virgl_next": spec.VirglNext}
+	if tc, _, err := s.qemuFor(spec); err == nil {
+		out["virgl_ok"] = checkVirglRequest(true, tc) == nil
+	}
+	return out
 }

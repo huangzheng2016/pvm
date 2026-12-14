@@ -20,18 +20,32 @@ const clipboardBridgeSupported = true
 
 const jxaStateScript = `ObjC.import("AppKit");
 const pb = $.NSPasteboard.generalPasteboard;
-const front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
 JSON.stringify({
   count: Number(pb.changeCount),
-  types: pb.types ? ObjC.deepUnwrap(pb.types) : [],
-  front: front ? front.localizedName.js : "",
-  pid: front ? Number(front.processIdentifier) : 0
+  types: pb.types ? ObjC.deepUnwrap(pb.types) : []
 });`
+
+// jxaPollScript runs for as long as the bridge and prints a line whenever
+// the pasteboard's change count or the frontmost process changes; one
+// osascript per poll cost several percent of the host's CPU. The run loop
+// must turn for frontmostApplication to follow app switches.
+const jxaPollScript = `ObjC.import("AppKit");
+const out = $.NSFileHandle.fileHandleWithStandardOutput;
+const ws = $.NSWorkspace.sharedWorkspace, pb = $.NSPasteboard.generalPasteboard, rl = $.NSRunLoop.currentRunLoop;
+let last = "";
+for (;;) {
+  const f = ws.frontmostApplication;
+  const line = JSON.stringify({count: Number(pb.changeCount), pid: f ? Number(f.processIdentifier) : 0});
+  if (line !== last) {
+    out.writeData($(line + "\n").dataUsingEncoding($.NSUTF8StringEncoding));
+    last = line;
+  }
+  rl.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.2));
+}`
 
 type darwinClipState struct {
 	Count int      `json:"count"`
 	Types []string `json:"types"`
-	Front string   `json:"front"`
 	PID   int      `json:"pid"`
 }
 
@@ -74,10 +88,11 @@ func darwinReadClipboard(types []string) (clipContent, bool) {
 	if hasType(types, "public.file-url") || hasType(types, "NSFilenamesPboardType") {
 		out, err := runJXA(`ObjC.import("AppKit");
 const pb = $.NSPasteboard.generalPasteboard;
-let paths = ObjC.deepUnwrap(pb.propertyListForType("NSFilenamesPboardType") || []);
+// a JS array reaches Objective-C with its first element only
+const urls = pb.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL), $({NSPasteboardURLReadingFileURLsOnlyKey: true}));
+let paths = urls ? ObjC.unwrap(urls).map(u => ObjC.unwrap(u.path)) : [];
 if (!paths.length) {
-  const urls = pb.readObjectsForClassesOptions([$.NSURL], $({NSPasteboardURLReadingFileURLsOnlyKey: true}));
-  paths = urls ? ObjC.deepUnwrap(urls).map(u => ObjC.unwrap(u.path)) : [];
+  paths = ObjC.deepUnwrap(pb.propertyListForType("NSFilenamesPboardType") || []);
 }
 JSON.stringify(paths);`)
 		if err == nil {
@@ -121,9 +136,13 @@ func darwinSetClipboardFiles(paths []string) (int, error) {
 	out, err := runJXA(`ObjC.import("AppKit");
 const paths = ` + string(payload) + `;
 const pb = $.NSPasteboard.generalPasteboard;
-pb.clearContents;
-const urls = paths.map(p => $.NSURL.fileURLWithPath($(p)));
-pb.writeObjects(urls);
+// writeObjects with several URLs kept only the first once osascript
+// exited; the file list type is written at once, and the pasteboard
+// still offers one file URL per path from it
+pb.declareTypesOwner($.NSArray.arrayWithObject("NSFilenamesPboardType"), null);
+const list = $.NSMutableArray.array;
+paths.forEach(p => list.addObject($(p)));
+pb.setPropertyListForType(list, "NSFilenamesPboardType");
 Number(pb.changeCount);`)
 	if err != nil {
 		return 0, err
@@ -131,31 +150,34 @@ Number(pb.changeCount);`)
 	return strconv.Atoi(strings.TrimSpace(out))
 }
 
-func darwinFetchVMFiles(b clipBridge, have string) (string, error) {
+// darwinFetchVMFiles puts the files on the VM's clipboard on the host's,
+// unless they are the ones under key have, and returns the pasteboard's
+// change count after that and the files' key, or "" for nothing.
+func darwinFetchVMFiles(b clipBridge, have string) (int, string, error) {
 	s, err := b.openFiles()
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
 	defer s.Close()
 	r := bufio.NewReader(s)
 	line, err := r.ReadString('\n')
 	if err != nil {
-		return "", fmt.Errorf("read file list: %w", err)
+		return 0, "", fmt.Errorf("read file list: %w", err)
 	}
 	key := strings.TrimSpace(line)
 	if key == "" || key == have {
 		_, _ = s.Write([]byte("n"))
-		return "", nil
+		return 0, "", nil
 	}
 	if _, err := s.Write([]byte("y")); err != nil {
-		return "", err
+		return 0, "", err
 	}
 	if err := os.MkdirAll(b.stage, 0o700); err != nil {
-		return "", err
+		return 0, "", err
 	}
 	dir, err := os.MkdirTemp(b.stage, "")
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
 	tops, err := extractClipFiles(r, dir, os.Stderr)
 	if err == nil && len(tops) == 0 {
@@ -163,11 +185,12 @@ func darwinFetchVMFiles(b clipBridge, have string) (string, error) {
 	}
 	if err != nil {
 		os.RemoveAll(dir)
-		return "", err
+		return 0, "", err
 	}
-	if _, err := darwinSetClipboardFiles(tops); err != nil {
+	count, err := darwinSetClipboardFiles(tops)
+	if err != nil {
 		os.RemoveAll(dir)
-		return "", err
+		return 0, "", err
 	}
 	if old, err := os.ReadDir(b.stage); err == nil {
 		for _, e := range old {
@@ -176,30 +199,85 @@ func darwinFetchVMFiles(b clipBridge, have string) (string, error) {
 			}
 		}
 	}
-	return key, nil
+	return count, key, nil
 }
 
+// watchClipboard runs the poll script and sends its states until stop is
+// called or the script ends, which closes the channel.
+func watchClipboard() (<-chan darwinClipState, func(), error) {
+	cmd := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", jxaPollScript)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	ch := make(chan darwinClipState)
+	go func() {
+		defer close(ch)
+		sc := bufio.NewScanner(out)
+		for sc.Scan() {
+			var st darwinClipState
+			if json.Unmarshal(sc.Bytes(), &st) == nil {
+				ch <- st
+			}
+		}
+		cmd.Wait()
+	}()
+	stop := func() {
+		cmd.Process.Kill()
+		for range ch {
+		}
+	}
+	return ch, stop, nil
+}
+
+// runClipboardBridge follows the pasteboard and the frontmost process until
+// the Xpra client exits. Xpra marks nothing it puts on the pasteboard, so a
+// change while the client is in front counts as the guest's, as do files
+// the bridge put there; neither goes back to the guest.
 func runClipboardBridge(vm string, clientPID int, clientDir string, b clipBridge) error {
-	suffix := " [" + vm + "]"
-	_ = suffix
+	states, stop, err := watchClipboard()
+	if err != nil {
+		return fmt.Errorf("watch clipboard: %w", err)
+	}
+	defer func() { stop() }()
+	alive := time.NewTicker(time.Second)
+	defer alive.Stop()
 	var focused bool
-	seenCount := -1
+	seen, fromVM := -1, -1
 	var sent [32]byte
 	fetched := ""
 	for {
-		if err := syscall.Kill(clientPID, 0); err != nil {
-			return nil
-		}
-		st, err := darwinClipboardState()
-		if err != nil {
-			time.Sleep(time.Second)
+		var st darwinClipState
+		select {
+		case s, ok := <-states:
+			if !ok {
+				fmt.Fprintf(os.Stderr, "clipboard watcher for %s ended; restarting it\n", vm)
+				time.Sleep(time.Second)
+				if states, stop, err = watchClipboard(); err != nil {
+					return fmt.Errorf("watch clipboard: %w", err)
+				}
+				continue
+			}
+			st = s
+		case <-alive.C:
+			if err := syscall.Kill(clientPID, 0); err != nil {
+				return nil
+			}
 			continue
 		}
-		appName := strings.TrimSuffix(filepath.Base(clientDir), ".app")
-		nowFocused := st.PID == clientPID || strings.EqualFold(st.Front, appName) || strings.EqualFold(st.Front, "Xpra")
-		fromVM := false
-		if b.toGuest && nowFocused && (!focused || st.Count != seenCount) && !fromVM {
-			if c, ok := darwinReadClipboard(st.Types); ok {
+		nowFocused := st.PID == clientPID
+		changed := seen >= 0 && st.Count != seen
+		if changed && focused && nowFocused {
+			fromVM = st.Count
+		}
+		if b.toGuest && nowFocused && !focused && st.Count != fromVM {
+			if cur, err := darwinClipboardState(); err != nil {
+				fmt.Fprintf(os.Stderr, "clipboard to %s: %v\n", vm, err)
+			} else if c, ok := darwinReadClipboard(cur.Types); ok {
 				if sum := c.sum(); sum != sent {
 					if err := b.send(c); err != nil {
 						fmt.Fprintf(os.Stderr, "clipboard to %s: %v\n", vm, err)
@@ -209,15 +287,14 @@ func runClipboardBridge(vm string, clientPID int, clientDir string, b clipBridge
 				}
 			}
 		}
-		if b.toHost && focused && !nowFocused {
-			key, err := darwinFetchVMFiles(b, fetched)
+		if b.toHost && focused && (!nowFocused || changed) {
+			count, key, err := darwinFetchVMFiles(b, fetched)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "files from %s: %v\n", vm, err)
 			} else if key != "" {
-				fetched = key
+				fetched, fromVM, st.Count = key, count, count
 			}
 		}
-		focused, seenCount = nowFocused, st.Count
-		time.Sleep(200 * time.Millisecond)
+		focused, seen = nowFocused, st.Count
 	}
 }

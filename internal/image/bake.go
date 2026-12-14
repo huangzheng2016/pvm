@@ -300,7 +300,7 @@ func Bake(o *BakeOptions) (result *GoldenEntry, retErr error) {
 		Version: version, Distro: ref.Distro, ImageVersion: ref.Version,
 		File:       goldenFileName(ref.Distro, ref.Version, version),
 		BaseDigest: digest, BuiltAt: time.Now(),
-		Packages:   append(append(append([]string{}, GoldenPackages...), DesktopPackages...), XpraPackages...),
+		Packages:   append(append(goldenPackages(ref.Distro), DesktopPackages...), XpraPackages...),
 		KernelArgs: spec.KernelArgs,
 	}
 	if o.TC != nil && o.TC.Build != nil {

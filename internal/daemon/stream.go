@@ -24,12 +24,15 @@ var streamTargets = map[string]bool{"echo": true, "discard": true, "source": tru
 // clipboard targets.
 func validStreamTarget(target string) bool {
 	switch target {
-	case "clip:text", "clip:png", "clip:files", "clipout:files":
+	case "clip:text", "clip:png", "clip:files", "clipout:files",
+		"clip:text:desktop", "clip:png:desktop", "clip:files:desktop", "clipout:files:desktop":
 		return true
 	}
-	if uid, ok := strings.CutPrefix(target, "xpra:"); ok {
-		n, err := strconv.Atoi(uid)
-		return err == nil && n > 0 && strconv.Itoa(n) == uid
+	for _, prefix := range []string{"xpra:", "xpradesk:"} {
+		if uid, ok := strings.CutPrefix(target, prefix); ok {
+			n, err := strconv.Atoi(uid)
+			return err == nil && n > 0 && strconv.Itoa(n) == uid
+		}
 	}
 	if portStr, ok := strings.CutPrefix(target, "tcp:"); ok {
 		n, err := strconv.Atoi(portStr)

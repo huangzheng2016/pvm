@@ -97,10 +97,20 @@ func (p ProxyConfig) writeProvisionEnv(b *strings.Builder) {
 	b.WriteString("EOF\numask \"$pvm_build_umask\"\nunset pvm_build_umask\n")
 }
 
+// writeSnapProxy points snapd at the build proxy; writeCleanup unsets it.
+func (p ProxyConfig) writeSnapProxy(b *strings.Builder) {
+	p = p.normalized()
+	if !p.enabled() {
+		return
+	}
+	fmt.Fprintf(b, "snap set system proxy.http=%s proxy.https=%s\n", shellQuote(p.HTTPProxy), shellQuote(p.HTTPSProxy))
+}
+
 func (p ProxyConfig) writeCleanup(b *strings.Builder) {
 	if !p.enabled() {
 		return
 	}
+	b.WriteString("if command -v snap >/dev/null; then snap unset system proxy.http proxy.https; fi\n")
 	b.WriteString("rm -f /run/pvm-build-proxy.env /etc/systemd/system/docker.service.d/pvm-proxy.conf\n")
 	b.WriteString("systemctl daemon-reload || true\n")
 }

@@ -133,22 +133,31 @@ pvm route ls
 
 ### Apps as host windows
 
-`pvm app` shows single programs or web pages from a VM as host windows through [Xpra](https://xpra.org). The host needs the Xpra 6.5 client, which the Windows installers include; the first app in a VM installs the Xpra server there from xpra.org's repository.
+`pvm app` shows single programs or web pages from a VM as host windows through [Xpra](https://xpra.org). The host needs the Xpra 6.5 client, which the Windows installers include; on Linux, pin xpra.org's repository to 6.5, as `pvm skill` shows.
 
 ```bash
 pvm app dev1 -- gedit
 pvm app dev1 https://mail.example.com --kiosk
-pvm app ls
 pvm app config dev1 --clipboard both --drop on --audio both
-pvm app attach dev1
+pvm app ls
 pvm app stop dev1 --all
 ```
 
-Clipboard and drops are off until you enable them per VM. With `--clipboard to-guest` or `both`, host content enters the VM only when one of its windows comes to the front or you copy while it is there, and content that password managers mark as excluded is never sent. Text, images and, on Windows hosts, files and folders copy both ways. Text typed with a host input method, such as Chinese with Microsoft Pinyin or emoji from the emoji panel, reaches the app as well. Sound plays on the host's speakers; `--audio both` also lends the VM the host's microphone.
+- **Clipboard and drops** are off until enabled per VM. Host content enters the VM only while one of its windows is in front, and never content that password managers mark as excluded.
+- **Input methods**: text from a host input method, such as Microsoft Pinyin or the emoji panel, reaches the app.
+- **Sound** plays on the host; `--audio both` also lends the VM the microphone.
+- **Speed**: `--render-cpus N` limits the renderers of Chromium and Electron apps (2 by default), `--gpu gl` has them draw on the VM's virgl GPU, with less CPU but fewer frames reaching the host (the default, `off`, draws in software), and `--scale 1.25|1.5|2` draws fewer pixels in the VM. `--motion reduce|full|system` sets whether apps animate: reduce drops sliding and zooming, system follows the host's own setting, and the default reduces on the slower compatible CPU of Windows and follows the host on a PerfVM.
+- **Keyring**: `--keyring host` encrypts the VM's login keyring with a password kept on the host, so apps such as Claude Desktop stay signed in. The default, `off`, leaves it to the VM.
 
-### Browser desktop
+Changes made with `pvm app config` apply to open windows at once. See [docs/design/app.md](https://github.com/BitterOrange/pvm/blob/4e14241/docs/design/app.md).
 
-`pvm desktop dev1` serves the VM's own XFCE desktop through TigerVNC and noVNC on a loopback URL, resized to the browser window. New VMs carry it over `pvm.stream`; VMs without that port keep the existing gateway map/relay and migrate after a restart. `--public` listens on `0.0.0.0` and still requires VNC authentication.
+### Desktop
+
+`pvm desktop dev1` opens the VM's XFCE desktop in a browser tab through noVNC, on a loopback URL. `--public` listens on all interfaces and still requires the VNC password.
+
+`pvm desktop dev1 --modern` opens the same desktop in one window on the host, through Xpra like `pvm app`, with the VM's `pvm app config` settings for the clipboard, file drops and sound, and the host input method. Resizing the window resizes the desktop. It is opt-in for now; `--legacy` names the noVNC page, which is the default until 1.6.x makes `--modern` the default. `pvm desktop dev1 --stop` stops either.
+
+Snap apps, such as Ubuntu's Firefox, cannot start in either desktop; trying shows a dialog that names the `pvm app` command to use instead.
 
 ### Workspaces
 
@@ -209,7 +218,7 @@ Each VM runs on the default build unless you pin it, with `pvm create --qemu <ta
 
 On Windows (WHPX), every VM on a build this pvm validated for it (the PERFVM column of `pvm qemu ls`: the pvm-qemu builds) is a **PerfVM**: it gets the host's CPU features, AVX among them. pvm sets the guest kernel args, checks them on a restart, and restarts the VM as a PerfVM. On other builds, such as the official one, VMs run a compatible CPU without AVX. There is no per-VM switch: a VM's build decides, so `pvm qemu use <tag>|official --vm dev1` changes it. `perfvm: off` in `~/.pvm/config.yaml` is the way out if PerfVMs misbehave on your host: every VM runs the compatible CPU from its next start. A RAM snapshot restores only into the CPU it was taken with: pvm refuses to move a VM that holds one to another build, and after `perfvm: off` its restore fails until you drop it (`pvm snapshot rm dev1`).
 
-On Windows, a VM can have a virgl GPU (off by default): `pvm create --virgl`, or `pvm qemu use --vm dev1 --virgl`, which a running VM gets at its next start. The guest's OpenGL then runs on the host's GPU, through virglrenderer and ANGLE (Direct3D 11) in QEMU, on a build that has it (the VIRGL column of `pvm qemu ls`; `11.1.3-pvm2` and later on Windows). A VM with a virgl GPU has no RAM snapshots, as QEMU cannot save its GPU state. Limits: the guest sees OpenGL 2.1.
+On Windows, a VM can have a virgl GPU (off by default): `pvm create --virgl`, or `pvm qemu use --vm dev1 --virgl`, which a running VM gets at its next start. The guest's OpenGL then runs on the host's GPU, through virglrenderer and ANGLE (Direct3D 11) in QEMU, on a build that has it (the VIRGL column of `pvm qemu ls`; `11.1.3-pvm2` and later on Windows). Apps started with `pvm app` and the desktop of `pvm desktop` then run on an X server that renders OpenGL on that GPU through DRI3 (TigerVNC's Xtigervnc, which needs TigerVNC 1.14 or newer in the VM: Ubuntu 26.04 and Debian 13 have it; on an older one apps refuse to start and say how to turn the GPU off), so every X client uses it, snaps included. A VM with a virgl GPU has no RAM snapshots, as QEMU cannot save its GPU state. Chromium and Electron apps, such as Chrome, VS Code and Claude Desktop, draw on it with `pvm app config dev1 --gpu gl`, through ANGLE on the guest's OpenGL: they take less CPU, but each frame is read back from the GPU, so fewer frames reach the host than when they draw in software, the default. Limits: the guest sees OpenGL 2.1, which pvm raises to 3.3 for Chromium apps alone (WebGL 1 and 2 work in Firefox).
 
 ## Supported images and hosts
 

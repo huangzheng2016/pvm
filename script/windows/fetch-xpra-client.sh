@@ -14,7 +14,7 @@ set -euo pipefail
 XPRA_ZIP=Xpra-Light-x86_64_6.5.5-r0.zip
 XPRA_SHA256=878adf94ade4f04c888a9053edd940b0ff012ecfa5f23ce73a47a79c79ac45fe
 XPRA_KEY_FPR=B4993B57323148E37977E5D873254CAD17978FAF
-XPRA_BASE_URL=${XPRA_BASE_URL:-https://xpra.org/dists/windows}
+XPRA_BASE_URL=${XPRA_BASE_URL:-https://xpra.org/dists/MSWindows/x86_64}
 
 [ $# -eq 1 ] || { echo "usage: $0 <dest>" >&2; exit 2; }
 DEST=$1
@@ -51,12 +51,16 @@ src=$(find "$WORK/unpacked" -mindepth 1 -maxdepth 1 -type d)
   || { echo "error: unexpected layout in $XPRA_ZIP" >&2; exit 1; }
 cp -R "$src"/. "$DEST"/
 PATCH_DIR=$(cd "$(dirname "$0")/xpra-patch" && pwd)
-[ -f "$DEST/lib/xpra/client/gui/keyboard_helper.pyc" ]   || { echo "error: $XPRA_ZIP has no lib/xpra/client/gui/keyboard_helper.pyc to patch" >&2; exit 1; }
-cp "$PATCH_DIR/keyboard_helper.py" "$DEST/lib/xpra/client/gui/"
+for m in client/gui/keyboard_helper client/gui/window_base client/subsystem/audio audio/src; do
+  [ -f "$DEST/lib/xpra/$m.pyc" ] || { echo "error: $XPRA_ZIP has no lib/xpra/$m.pyc to patch" >&2; exit 1; }
+  cp "$PATCH_DIR/${m##*/}.py" "$DEST/lib/xpra/$m.py"
+done
 cat > "$DEST/XPRA-SOURCE.txt" <<EOF
 This folder holds the Xpra client ${XPRA_ZIP%.zip}, as published at
-$XPRA_BASE_URL/$XPRA_ZIP, with one file added by pvm:
-lib/xpra/client/gui/keyboard_helper.py, whose source is the file itself.
+$XPRA_BASE_URL/$XPRA_ZIP, with four files added by pvm:
+lib/xpra/client/gui/keyboard_helper.py, lib/xpra/client/gui/window_base.py,
+lib/xpra/client/subsystem/audio.py and lib/xpra/audio/src.py, whose source
+is each file itself.
 Xpra is free software under the GNU General Public License version 2 or
 later; see share/xpra/COPYING. Its source code is available at
 https://github.com/Xpra-org/xpra and https://xpra.org/src/.

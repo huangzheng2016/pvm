@@ -315,19 +315,3 @@ func TestExitSetAuto(t *testing.T) {
 		t.Fatal("a bad time zone must be refused")
 	}
 }
-
-func captureStderr(t *testing.T, fn func()) string {
-	t.Helper()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := os.Stderr
-	os.Stderr = w
-	fn()
-	os.Stderr = old
-	w.Close()
-	out, _ := io.ReadAll(r)
-	r.Close()
-	return string(out)
-}

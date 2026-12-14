@@ -48,14 +48,14 @@ exec python3 -c "$PVM_CLIP_FILES_PY" "$@"
 // for the files as a tar, anything else ends the stream, so the host
 // skips files it already holds. Files that came from the host are not
 // offered back.
-func clipFilesSource(uid int) (io.ReadWriteCloser, error) {
+func clipFilesSource(uid int, display string) (io.ReadWriteCloser, error) {
 	u, err := clipUser(uid)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := asUser(ctx, u, nil, "sh", "-c", "xclip -selection clipboard -o -t x-special/gnome-copied-files 2>/dev/null || xclip -selection clipboard -o -t text/uri-list 2>/dev/null || true").Output()
+	out, err := asUser(ctx, u, display, nil, "sh", "-c", "xclip -selection clipboard -o -t x-special/gnome-copied-files 2>/dev/null || xclip -selection clipboard -o -t text/uri-list 2>/dev/null || true").Output()
 	if err != nil {
 		return nil, fmt.Errorf("read clipboard: %w", err)
 	}
@@ -89,7 +89,7 @@ func clipFilesSource(uid int) (io.ReadWriteCloser, error) {
 		for _, p := range paths {
 			args = append(args, "-C", path.Dir(p), "./"+path.Base(p))
 		}
-		cmd := asUser(context.Background(), u, nil, args...)
+		cmd := asUser(context.Background(), u, display, nil, args...)
 		cmd.Stdout = outW
 		outW.CloseWithError(cmd.Run())
 	}()

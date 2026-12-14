@@ -17,6 +17,7 @@ import (
 	"log"
 
 	"github.com/huangzheng2016/pvm/internal/fsutil"
+	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
@@ -107,6 +108,7 @@ func (s *Server) handleDesktop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, err)
 		return
 	}
+	s.powerHold(spec.Name, holdApp, reasonApp)
 	if spec.Role == "gateway" || spec.ClusterID == 0 {
 		writeErr(w, 400, fmt.Errorf("vm %s is not a cluster vm", name))
 		return
@@ -332,6 +334,10 @@ func (s *Server) handleDesktopStop(w http.ResponseWriter, r *http.Request) {
 	if st, err := s.instance(spec).Running(); err == nil && st != nil {
 		_, _ = s.sshRun(spec, fmt.Sprintf("vncserver -kill %s >/dev/null 2>&1; fuser -k %d/tcp >/dev/null 2>&1 || true", desktopVNCDisplay, desktopWebPort))
 	}
+	if err := s.stopDesktopXpra(spec); err != nil {
+		writeErr(w, 500, err)
+		return
+	}
 	s.stopDesktopForward(name)
 	if err := s.removeDesktopMaps(r.Context(), spec, s.pushGatewayConfigCtx); err != nil {
 		writeErr(w, 500, err)
@@ -366,21 +372,38 @@ func (s *Server) startDesktopSession(spec *vm.Spec, st *desktopState) error {
 	xstartup := `#!/bin/sh
 unset SESSION_MANAGER
 unset DBUS_SESSION_BUS_ADDRESS
+# for the snap guard: snap apps cannot start on this session bus
+export PVM_DESKTOP=1
 exec startxfce4
 `
+	// The files are named on the command line: TigerVNC 1.15 reads its
+	// own from ~/.config/tigervnc, and moves ~/.vnc there only while that
+	// does not exist, so a password in ~/.vnc went unread and vncserver
+	// asked for one.
 	script := fmt.Sprintf(`set -e
-mkdir -p "$HOME/.vnc" "$HOME/.config"
-cat > "$HOME/.vnc/xstartup" <<'EOF'
+d="$HOME/.config/pvm/vnc"
+mkdir -p "$d"
+cat > "$d/xstartup" <<'EOF'
 %sEOF
-chmod +x "$HOME/.vnc/xstartup"
-printf '%%s' %s | vncpasswd -f > "$HOME/.vnc/passwd"
-chmod 600 "$HOME/.vnc/passwd"
+chmod +x "$d/xstartup"
+(umask 077; printf '%%s' %s | vncpasswd -f > "$d/passwd")
 vncserver -kill %s >/dev/null 2>&1 || true
 fuser -k %d/tcp >/dev/null 2>&1 || true
-vncserver %s -geometry %s -depth 24 -FrameRate 60 -SecurityTypes VncAuth -localhost yes
+vncserver %s -geometry %s -depth 24 -FrameRate 60 -SecurityTypes VncAuth -localhost yes -PasswordFile "$d/passwd" -xstartup "$d/xstartup"
 for i in $(seq 1 15); do fuser %d/tcp >/dev/null 2>&1 || break; sleep 1; done
 nohup websockify -D --web /usr/share/novnc %d 127.0.0.1:%d >/dev/null 2>&1
 `, xstartup, shellQuote(st.Password), desktopVNCDisplay, desktopWebPort, desktopVNCDisplay, st.Size, desktopWebPort, desktopWebPort, desktopVNCPort)
+	// the session's Xvnc renders OpenGL on a virgl GPU's render node by
+	// itself once the user may open it
+	if spec.Virgl {
+		script = "set -e\n" + appRenderNodeScript + script
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	err := s.installSnapGuard(ctx, spec)
+	cancel()
+	if err != nil {
+		return err
+	}
 	if out, err := s.sshRun(spec, script); err != nil {
 		return fmt.Errorf("start desktop session: %v\n%s", err, out)
 	}
@@ -392,4 +415,18 @@ nohup websockify -D --web /usr/share/novnc %d 127.0.0.1:%d >/dev/null 2>&1
 		time.Sleep(2 * time.Second)
 	}
 	return fmt.Errorf("novnc did not become ready on :%d within 60s", desktopWebPort)
+}
+
+// installSnapGuard puts pvm's guard in front of /usr/bin/snap before a
+// desktop starts (image.SnapGuardScript). It runs as root through the
+// agent, with the script on stdin: inline it outgrew the command line.
+func (s *Server) installSnapGuard(ctx context.Context, spec *vm.Spec) error {
+	out, code, err := s.runGuestCapture(ctx, spec.Name, []string{"bash", "-s"}, image.SnapGuardScript, 60)
+	if err != nil {
+		return fmt.Errorf("install the snap guard: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("install the snap guard: exit status %d: %s", code, strings.TrimSpace(out))
+	}
+	return nil
 }

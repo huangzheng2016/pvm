@@ -18,12 +18,12 @@ import (
 	"time"
 )
 
-// appDisplay is the X display of the pvm app server.
-const appDisplay = ":100"
-
-// xpraSocket is the VM user's Xpra server socket, relative to its
-// runtime directory.
-const xpraSocket = "pvm/xpra.sock"
+// The VM user's Xpra server sockets, for apps and for pvm desktop,
+// relative to its runtime directory.
+const (
+	xpraSocket        = "pvm/xpra.sock"
+	xpraDesktopSocket = "pvm/xpra-desktop.sock"
+)
 
 // dialUserSocket connects the unix socket rel under uid's runtime
 // directory. The agent runs as root, so the directory and socket must
@@ -71,7 +71,9 @@ const maxClipboard = 16 << 20
 // clipMIME maps a clipboard target kind to the X selection type.
 var clipMIME = map[string]string{"text": "UTF8_STRING", "png": "image/png"}
 
-// clipUser looks up a login user for the clipboard targets.
+// clipUser looks up the user of the clipboard targets. The VM user's uid
+// follows the host user's, which is below 1000 on macOS, so any user but
+// root is accepted, as for the xpra target.
 func clipUser(uid int) (*user.User, error) {
 	if uid <= 0 {
 		return nil, fmt.Errorf("uid %d is not a user", uid)
@@ -79,16 +81,16 @@ func clipUser(uid int) (*user.User, error) {
 	return user.LookupId(strconv.Itoa(uid))
 }
 
-// asUser runs argv as u on the pvm app display.
-func asUser(ctx context.Context, u *user.User, extraEnv []string, argv ...string) *exec.Cmd {
-	args := append([]string{"-u", u.Username, "--", "env", "DISPLAY=" + appDisplay, "HOME=" + u.HomeDir, "XDG_RUNTIME_DIR=/run/user/" + u.Uid}, extraEnv...)
+// asUser runs argv as u on display.
+func asUser(ctx context.Context, u *user.User, display string, extraEnv []string, argv ...string) *exec.Cmd {
+	args := append([]string{"-u", u.Username, "--", "env", "DISPLAY=" + display, "HOME=" + u.HomeDir, "XDG_RUNTIME_DIR=/run/user/" + u.Uid}, extraEnv...)
 	return exec.CommandContext(ctx, "runuser", append(args, argv...)...)
 }
 
 // clipboardSink sets uid's clipboard on the pvm app display from what the
 // host writes, as that user, through xclip. xclip keeps serving the
 // selection in the background after the stream ends.
-func clipboardSink(uid int, kind string) (io.ReadWriteCloser, error) {
+func clipboardSink(uid int, kind, display string) (io.ReadWriteCloser, error) {
 	mime, ok := clipMIME[kind]
 	if !ok && kind != "files" {
 		return nil, fmt.Errorf("unknown clipboard kind %q", kind)
@@ -100,10 +102,10 @@ func clipboardSink(uid int, kind string) (io.ReadWriteCloser, error) {
 	var cmd *exec.Cmd
 	limit := int64(maxClipboard)
 	if kind == "files" {
-		cmd = asUser(context.Background(), u, []string{"PVM_CLIP_FILES_PY=" + clipFilesPy}, "sh", "-c", clipFilesScript)
+		cmd = asUser(context.Background(), u, display, []string{"PVM_CLIP_FILES_PY=" + clipFilesPy}, "sh", "-c", clipFilesScript)
 		limit = maxClipFiles
 	} else {
-		cmd = asUser(context.Background(), u, nil, "xclip", "-selection", "clipboard", "-t", mime, "-i")
+		cmd = asUser(context.Background(), u, display, nil, "xclip", "-selection", "clipboard", "-t", mime, "-i")
 	}
 	r, w := io.Pipe()
 	// past the limit tar sees a cut archive and fails

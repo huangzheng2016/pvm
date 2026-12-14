@@ -19,13 +19,40 @@ var XpraPackages = []string{"xpra-server", "xpra-x11", "xpra-codecs", "xclip", "
 
 // XpraMaskScript masks the packaged system-wide Xpra service, whose socket
 // listens on every interface; pvm runs its own server per user.
+// IbusAutostart starts ibus for the VNC desktop's Xfce session. Under
+// Xpra, which runs ibus for its display with pvm's engine, it stays out:
+// its -r replaced that ibus, and its panel took pvm's engine away.
+const IbusAutostart = `[Desktop Entry]
+Type=Application
+Name=IBus
+Exec=sh -c 'test -n "$XPRA_SESSION_DIR" || exec ibus-daemon -drx'
+X-GNOME-Autostart-enabled=true
+`
+
+// IbusAutostartV1 is the IbusAutostart of older images, which
+// started ibus under Xpra too.
+const IbusAutostartV1 = `[Desktop Entry]
+Type=Application
+Name=IBus
+Exec=ibus-daemon -drx
+X-GNOME-Autostart-enabled=true
+`
+
 const XpraMaskScript = `systemctl mask --now xpra-server.socket xpra-server.service
+`
+
+// gpgCurlScript installs gpg and curl unless they are there: Debian's
+// cloud images come without gpg. It runs as root under bash.
+const gpgCurlScript = `if ! command -v gpg >/dev/null || ! command -v curl >/dev/null; then
+  apt-get -q -o DPkg::Lock::Timeout=300 update
+  DEBIAN_FRONTEND=noninteractive apt-get -q -o DPkg::Lock::Timeout=300 install -y --no-install-recommends gpg curl ca-certificates
+fi
 `
 
 // XpraRepoScript adds xpra.org's APT repository for the running release,
 // pinned to XpraVersion. It runs as root under bash and fails unless the
 // downloaded key has exactly one primary key with the pinned fingerprint.
-const XpraRepoScript = `. /etc/os-release
+const XpraRepoScript = gpgCurlScript + `. /etc/os-release
 xprakey=$(mktemp)
 curl -fsSL --retry 3 --connect-timeout 20 --max-time 120 https://xpra.org/xpra.asc -o "$xprakey"
 xprafpr=$(GNUPGHOME=$(mktemp -d) gpg --show-keys --with-colons "$xprakey" | awk -F: '$1=="pub"{n++} $1=="fpr"&&f==""{f=$10} END{if(n==1)print f}')

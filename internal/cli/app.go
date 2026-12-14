@@ -20,12 +20,12 @@ import (
 	"github.com/huangzheng2016/pvm/internal/paths"
 )
 
-const appUsage = `<vm> <url> [--name ID] [--kiosk] [--no-attach]
-       pvm app <vm> [--name ID] [--no-attach] -- <command> [args...]
+const appUsage = `[<vm>] <url> [--name ID] [--kiosk] [--no-attach] [--yes]
+       pvm app [<vm>] [--name ID] [--no-attach] [--yes] -- <command> [args...]
        pvm app ls [<vm>]
-       pvm app stop <vm> [<id> | --all]
-       pvm app attach <vm>
-       pvm app config <vm> [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both]`
+       pvm app stop [<vm>] [<id> | --all]
+       pvm app attach [<vm>] [--yes]
+       pvm app config [<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--motion default|system|reduce|full]`
 
 type appView struct {
 	VM    string   `json:"vm"`
@@ -38,13 +38,17 @@ type appView struct {
 }
 
 type appAttach struct {
-	Port         int    `json:"port"`
-	PasswordFile string `json:"password_file"`
-	Title        string `json:"title"`
-	Clipboard    string `json:"clipboard"`
-	Drop         bool   `json:"drop"`
-	Audio        string `json:"audio"`
-	Connected    bool   `json:"connected"`
+	Port         int     `json:"port"`
+	PasswordFile string  `json:"password_file"`
+	Title        string  `json:"title"`
+	Clipboard    string  `json:"clipboard"`
+	Drop         bool    `json:"drop"`
+	Audio        string  `json:"audio"`
+	Scale        float64 `json:"scale"`
+	Connected    bool    `json:"connected"`
+	// Desktop is set for pvm desktop's server: the clipboard bridge then
+	// serves the desktop's display.
+	Desktop bool `json:"desktop"`
 }
 
 func CmdApp(args []string) int {
@@ -60,7 +64,7 @@ func CmdApp(args []string) int {
 		if len(args) > 2 {
 			return fatalf("usage: pvm app ls [<vm>]")
 		}
-		c, err := daemon.Ensure(p)
+		c, err := ensureDaemon(p)
 		if err != nil {
 			return fatalf("%v", err)
 		}
@@ -84,21 +88,36 @@ func CmdApp(args []string) int {
 		tw.Flush()
 		return 0
 	case "stop":
-		fs := newFlagSet("app stop", "<vm> [<id> | --all]")
+		fs := newFlagSet("app stop", "[<vm>] [<id> | --all]")
 		all := fs.Bool("all", false, "stop every app in the vm")
 		if err := fs.Parse(partitionFlags(args[1:])); err != nil {
 			return 2
 		}
-		if fs.NArg() < 1 || fs.NArg() > 2 || (fs.NArg() == 2) == *all {
-			return fatalf("usage: pvm app stop <vm> <id> | pvm app stop <vm> --all")
+		if fs.NArg() > 2 || (fs.NArg() == 0 && !*all) || (fs.NArg() == 2 && *all) {
+			return fatalf("usage: pvm app stop [<vm>] <id> | pvm app stop [<vm>] --all")
 		}
-		c, err := daemon.Ensure(p)
+		c, err := ensureDaemon(p)
 		if err != nil {
 			return fatalf("%v", err)
 		}
-		path := "/v1/vms/" + fs.Arg(0) + "/apps"
-		if fs.NArg() == 2 {
-			path += "/" + fs.Arg(1)
+		vmName, id := "", ""
+		switch fs.NArg() {
+		case 2:
+			vmName, id = fs.Arg(0), fs.Arg(1)
+		case 1:
+			// one word is the vm with --all, otherwise the app id
+			if *all {
+				vmName = fs.Arg(0)
+			} else {
+				id = fs.Arg(0)
+			}
+		}
+		if vmName, _, _, err = resolveVM(c, p, vmName); err != nil {
+			return fatalf("%v", err)
+		}
+		path := "/v1/vms/" + vmName + "/apps"
+		if id != "" {
+			path += "/" + id
 		}
 		var out struct {
 			Stopped []string `json:"stopped"`
@@ -107,41 +126,59 @@ func CmdApp(args []string) int {
 			return fatalf("%v", err)
 		}
 		if len(out.Stopped) == 0 {
-			fmt.Printf("no apps were running in %s\n", fs.Arg(0))
+			fmt.Printf("no apps were running in %s\n", vmName)
 		} else {
-			fmt.Printf("stopped %s in %s\n", strings.Join(out.Stopped, ", "), fs.Arg(0))
+			fmt.Printf("stopped %s in %s\n", strings.Join(out.Stopped, ", "), vmName)
 		}
 		return 0
 	case "attach":
-		if len(args) != 2 {
-			return fatalf("usage: pvm app attach <vm>")
+		fs := newFlagSet("app attach", "[<vm>] [--yes]")
+		yes := fs.Bool("yes", false, "start a stopped vm without asking")
+		if err := fs.Parse(partitionFlags(args[1:])); err != nil {
+			return 2
 		}
-		c, err := daemon.Ensure(p)
+		if fs.NArg() > 1 {
+			return fatalf("usage: pvm app attach [<vm>] [--yes]")
+		}
+		c, err := ensureDaemon(p)
 		if err != nil {
 			return fatalf("%v", err)
 		}
+		vmName, _, _, err := resolveVM(c, p, fs.Arg(0))
+		if err != nil {
+			return fatalf("%v", err)
+		}
+		if err := vmUp(c, vmName, *yes); err != nil {
+			return fatalf("%v", err)
+		}
 		var att appAttach
-		if err := prepareApp(c, args[1]); err != nil {
+		if err := prepareApp(c, vmName); err != nil {
 			return fatalf("%v", err)
 		}
-		if err := c.Post("/v1/vms/"+args[1]+"/apps/attach?force=1", nil, &att); err != nil {
+		if err := c.Post("/v1/vms/"+vmName+"/apps/attach?force=1", nil, &att); err != nil {
 			return fatalf("%v", err)
 		}
-		if err := startXpraClient(args[1], att); err != nil {
+		if err := startXpraClient(vmName, att); err != nil {
 			return fatalf("%v", err)
 		}
-		fmt.Printf("xpra client started for %s\n", args[1])
+		fmt.Printf("xpra client started for %s\n", vmName)
 		return 0
 	case "config":
-		const usage = "<vm> [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both]"
+		const usage = "[<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--motion default|system|reduce|full]"
 		fs := newFlagSet("app config", usage)
 		clip := fs.String("clipboard", "", "off, to-guest (host to vm), to-host (vm to host) or both")
 		drop := fs.String("drop", "", "on: files dropped on the vm's windows upload into ~/Downloads in the vm")
 		audio := fs.String("audio", "", "out (vm sound on the host speakers), both (also the host microphone into the vm) or off")
+		silence := fs.String("audio-silence", "", "skip (default: no sound is sent while the vm plays none, which saves cpu) or send")
+		renderCPUs := fs.Int("render-cpus", -1, "vCPUs the renderers of Chromium and Electron apps may use (default 2; 0: no limit)")
+		gpu := fs.String("gpu", "", "how Chromium and Electron apps draw: off (default: in software, which reaches the host at more frames a second) or gl (on the vm's virgl GPU, which takes less cpu)")
+		keyring := fs.String("keyring", "", "off (default: pvm leaves the vm's keyring alone) or host (the login keyring is encrypted with a password kept on this host and unlocked before apps start)")
+		motion := fs.String("motion", "", "whether apps in the vm animate: system (follow this host's setting), reduce, full, or default (reduce on the compatible cpu of windows, else system)")
+		scale := fs.String("scale", "", "how much the host enlarges the vm's windows: 1 (default), 1.25, 1.5 or 2; the vm draws them at fewer pixels, which is faster and softer")
 		if err := fs.Parse(flagsFirst(fs, args[1:])); err != nil {
 			return 2
 		}
-		if fs.NArg() != 1 || (*drop != "" && *drop != "on" && *drop != "off") {
+		if fs.NArg() > 1 || (*drop != "" && *drop != "on" && *drop != "off") {
 			return fatalf("usage: pvm app config %s", usage)
 		}
 		body := map[string]any{}
@@ -154,23 +191,75 @@ func CmdApp(args []string) int {
 		if *audio != "" {
 			body["audio"] = *audio
 		}
-		c, err := daemon.Ensure(p)
+		if *silence != "" {
+			body["audio_silence"] = *silence
+		}
+		if *renderCPUs >= 0 {
+			body["render_cpus"] = *renderCPUs
+		} else if *renderCPUs != -1 {
+			return fatalf("--render-cpus must be 0 (no limit) or more")
+		}
+		if *scale != "" {
+			v, err := strconv.ParseFloat(*scale, 64)
+			if err != nil {
+				return fatalf("--scale must be 1, 1.25, 1.5 or 2")
+			}
+			body["scale"] = v
+		}
+		if *keyring != "" {
+			body["keyring"] = *keyring
+		}
+		if *gpu != "" {
+			body["gpu"] = *gpu
+		}
+		if *motion != "" {
+			body["motion"] = *motion
+		}
+		c, err := ensureDaemon(p)
+		if err != nil {
+			return fatalf("%v", err)
+		}
+		vmName, _, _, err := resolveVM(c, p, fs.Arg(0))
 		if err != nil {
 			return fatalf("%v", err)
 		}
 		var out struct {
-			Clipboard string `json:"clipboard"`
-			Drop      bool   `json:"drop"`
-			Audio     string `json:"audio"`
+			Clipboard    string  `json:"clipboard"`
+			Drop         bool    `json:"drop"`
+			Audio        string  `json:"audio"`
+			AudioSilence string  `json:"audio_silence"`
+			RenderCPUs   int     `json:"render_cpus"`
+			Scale        float64 `json:"scale"`
+			Keyring      string  `json:"keyring"`
+			GPU          string  `json:"gpu"`
+			Motion       string  `json:"motion"`
+			MotionMode   string  `json:"motion_mode"`
+			Virgl        bool    `json:"virgl"`
+			VirglNext    bool    `json:"virgl_next"`
+			VirglOK      bool    `json:"virgl_ok"`
+			// Attached is a client connected to the vm; RescaleError says
+			// why its windows were not sized for a new scale.
+			Attached     bool   `json:"attached"`
+			RescaleError string `json:"rescale_error"`
+			// DesktopAttached is a client of pvm desktop --modern.
+			DesktopAttached bool `json:"desktop_attached"`
 		}
-		if err := c.Put("/v1/vms/"+fs.Arg(0)+"/apps/config", body, &out); err != nil {
+		if err := c.Put("/v1/vms/"+vmName+"/apps/config", body, &out); err != nil {
 			return fatalf("%v", err)
 		}
 		dropS := "off"
 		if out.Drop {
 			dropS = "on"
 		}
-		fmt.Printf("%s: clipboard %s, drop %s, audio %s\n", fs.Arg(0), out.Clipboard, dropS, out.Audio)
+		renderS := "no limit"
+		if out.RenderCPUs > 0 {
+			renderS = strconv.Itoa(out.RenderCPUs)
+		}
+		motionS := out.Motion
+		if out.Motion == "default" {
+			motionS += " (" + out.MotionMode + ")"
+		}
+		fmt.Printf("%s: clipboard %s, drop %s, audio %s, audio silence %s, render cpus %s, gpu %s, scale %s, keyring %s, motion %s\n", vmName, out.Clipboard, dropS, out.Audio, out.AudioSilence, renderS, out.GPU, strconv.FormatFloat(out.Scale, 'f', -1, 64), out.Keyring, motionS)
 		if out.Clipboard == "to-guest" || out.Clipboard == "both" {
 			fmt.Println("host clipboard content enters the vm when one of its windows comes to the front, and when you copy while it is there")
 		}
@@ -180,9 +269,62 @@ func CmdApp(args []string) int {
 		if out.Drop {
 			fmt.Println("files dropped on its windows upload into ~/Downloads in the vm; files the vm sends need your confirmation")
 		}
-		if len(body) > 0 {
-			fmt.Printf("it applies to clients attached from now on: pvm app attach %s\n", fs.Arg(0))
+		if _, ok := body["render_cpus"]; ok {
+			fmt.Println("render cpus apply to apps started from now on")
+			delete(body, "render_cpus")
 		}
+		if _, ok := body["gpu"]; ok {
+			fmt.Println("the gpu setting applies to Chromium and Electron apps started from now on")
+			if out.GPU == "gl" && !out.Virgl {
+				if code := offerVirgl(p, vmName, out.VirglNext, out.VirglOK); code != 0 {
+					return code
+				}
+			}
+			delete(body, "gpu")
+		}
+		if _, ok := body["motion"]; ok {
+			fmt.Println("the motion setting applies to apps started from now on")
+			delete(body, "motion")
+		}
+		if _, ok := body["keyring"]; ok {
+			if out.Keyring == "host" {
+				fmt.Println("the login keyring in the vm gets a password kept on this host, and is unlocked before apps start, from the next app start or attach on")
+			} else {
+				fmt.Println("pvm no longer unlocks the keyring in the vm: once the vm restarts, apps that kept secrets in it, such as Claude Desktop, ask for its password or must sign in again")
+			}
+			delete(body, "keyring")
+		}
+		if len(body) == 0 {
+			return 0
+		}
+		// the rest is the client's: a connected one is attached again
+		if out.DesktopAttached {
+			var att appAttach
+			if err := c.Post("/v1/vms/"+vmName+"/desktop/xpra?force=1", nil, &att); err != nil {
+				return fatalf("the setting is saved, but opening the desktop again failed: %v; run pvm desktop %s --modern", err, vmName)
+			}
+			if err := startXpraClient(vmName, att); err != nil {
+				return fatalf("the setting is saved, but opening the desktop again failed: %v; run pvm desktop %s --modern", err, vmName)
+			}
+			fmt.Printf("opened the desktop of %s again, so it applies there now\n", vmName)
+		}
+		if !out.Attached {
+			if !out.DesktopAttached {
+				fmt.Printf("it applies the next time its windows are attached: pvm app attach %s\n", vmName)
+			}
+			return 0
+		}
+		if out.RescaleError != "" {
+			fmt.Fprintf(os.Stderr, "its windows were not resized for the new scale: %s\n", out.RescaleError)
+		}
+		var att appAttach
+		if err := c.Post("/v1/vms/"+vmName+"/apps/attach?force=1", nil, &att); err != nil {
+			return fatalf("the setting is saved, but attaching the windows again failed: %v; run pvm app attach %s", err, vmName)
+		}
+		if err := startXpraClient(vmName, att); err != nil {
+			return fatalf("the setting is saved, but attaching the windows again failed: %v; run pvm app attach %s", err, vmName)
+		}
+		fmt.Printf("attached the windows of %s again, so it applies now\n", vmName)
 		return 0
 	case "__clipboard":
 		return cmdAppClipboardBridge(p, args[1:])
@@ -199,51 +341,110 @@ func cmdAppStart(p *paths.Paths, args []string) int {
 	name := fs.String("name", "", "app id (default: derived from the command or URL)")
 	kiosk := fs.Bool("kiosk", false, "open the URL full screen")
 	noAttach := fs.Bool("no-attach", false, "start the app without opening a host window")
+	yes := fs.Bool("yes", false, "start a stopped vm without asking")
 	if err := fs.Parse(flagsFirst(fs, args)); err != nil {
 		return 2
 	}
 	pos := fs.Args()
 	body := map[string]any{"id": *name, "kiosk": *kiosk}
+	vmName := ""
 	switch {
-	case len(pos) == 1 && len(cmd) > 0:
+	case len(pos) <= 1 && len(cmd) > 0:
 		body["argv"] = cmd
-	case len(pos) == 2 && len(cmd) == 0:
-		u, err := url.Parse(pos[1])
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-			return fatalf("%q is not a URL; to run a command use: pvm app %s -- %s", pos[1], pos[0], pos[1])
+		if len(pos) == 1 {
+			vmName = pos[0]
 		}
-		body["url"] = pos[1]
+	case (len(pos) == 1 || len(pos) == 2) && len(cmd) == 0:
+		target := pos[len(pos)-1]
+		u, err := url.Parse(target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			if len(pos) == 1 {
+				return fatalf("%q is not a URL; to run a command use: pvm app -- %s", target, target)
+			}
+			return fatalf("%q is not a URL; to run a command use: pvm app %s -- %s", target, pos[0], target)
+		}
+		body["url"] = target
+		if len(pos) == 2 {
+			vmName = pos[0]
+		}
 	default:
 		return fatalf("usage: pvm app %s", appUsage)
 	}
-	vmName := pos[0]
 	client := ""
+	versionOK := make(chan error, 1)
 	if !*noAttach {
-		// fail before starting anything in the guest
+		// fail before starting anything in the guest; the version check
+		// runs meanwhile
 		var err error
-		if client, err = findXpraClient(); err != nil {
+		if client, err = locateXpraClient(); err != nil {
 			return fatalf("%v", err)
 		}
+		go func() { versionOK <- xpraVersionOK(client) }()
+	} else {
+		versionOK <- nil
 	}
-	c, err := daemon.Ensure(p)
+	c, err := ensureDaemon(p)
 	if err != nil {
+		return fatalf("%v", err)
+	}
+	vmName, ws, rel, err := resolveVM(c, p, vmName)
+	if err != nil {
+		return fatalf("%v", err)
+	}
+	// web apps share one Firefox, which has its working directory already
+	if dir, ok := guestDir(ws, rel); ok && len(cmd) > 0 {
+		body["cwd"], body["cwd_root"] = dir, ws.GuestPath
+	}
+	if err := vmUp(c, vmName, *yes); err != nil {
 		return fatalf("%v", err)
 	}
 	if err := prepareApp(c, vmName); err != nil {
 		return fatalf("%v", err)
 	}
+	if err := <-versionOK; err != nil {
+		return fatalf("%v", err)
+	}
+	// a client that has to start does so while the app starts: each
+	// took seconds
+	clientStarted := false
+	clientErr := make(chan error, 1)
+	if !*noAttach {
+		var att appAttach
+		if err := c.Post("/v1/vms/"+vmName+"/apps/attach?serve=1", nil, &att); err != nil {
+			return fatalf("%v", err)
+		}
+		if !att.Connected {
+			clientStarted = true
+			go func() { clientErr <- startXpraClientAt(vmName, client, att) }()
+		}
+	}
+	if !clientStarted {
+		clientErr <- nil
+	}
 	fmt.Fprintf(os.Stderr, "starting in %s...\n", vmName)
 	var out struct {
 		App    appView   `json:"app"`
 		Attach appAttach `json:"attach"`
+		Note   string    `json:"note"`
 	}
 	if err := c.Post("/v1/vms/"+vmName+"/apps", body, &out); err != nil {
+		if clientStarted {
+			closeIdleAppServer(c, vmName, clientErr)
+		}
 		return fatalf("%v", err)
+	}
+	if err := <-clientErr; err != nil {
+		return fatalf("%v; the app runs, retry with `pvm app attach %s`", err, vmName)
+	}
+	if out.Note != "" {
+		fmt.Fprintf(os.Stderr, "pvm: %s\n", out.Note)
 	}
 	fmt.Printf("started %s in %s\n", out.App.ID, vmName)
 	switch {
 	case *noAttach:
 		fmt.Printf("open its window with: pvm app attach %s\n", vmName)
+	case clientStarted && out.Attach.Connected:
+		fmt.Println("xpra client started; its window opens shortly")
 	case out.Attach.Connected:
 		fmt.Println("its window opens in the running xpra client")
 	default:
@@ -253,6 +454,22 @@ func cmdAppStart(p *paths.Paths, args []string) int {
 		fmt.Println("xpra client started; its window opens shortly")
 	}
 	return 0
+}
+
+// closeIdleAppServer stops the Xpra server, and so the client started for
+// an app that then failed, unless other apps run there; such a client has
+// no window to close.
+func closeIdleAppServer(c *daemon.Client, vm string, clientErr <-chan error) {
+	<-clientErr
+	var list struct {
+		Apps []appView `json:"apps"`
+	}
+	if err := c.Get("/v1/vms/"+vm+"/apps", &list); err != nil || len(list.Apps) > 0 {
+		return
+	}
+	if err := c.Delete("/v1/vms/"+vm+"/apps", nil); err != nil {
+		fmt.Fprintf(os.Stderr, "pvm: close the xpra client: %v; run `pvm app stop %s --all`\n", err, vm)
+	}
 }
 
 // flagsFirst moves flags before positionals so flag.Parse sees them; a
@@ -294,11 +511,21 @@ func indexOf(args []string, s string) int {
 // findXpraClient returns the host Xpra client: PVM_XPRA, the copy the
 // Windows installer puts next to pvm, or a system install.
 func findXpraClient() (string, error) {
+	p, err := locateXpraClient()
+	if err != nil {
+		return "", err
+	}
+	return p, xpraVersionOK(p)
+}
+
+// locateXpraClient finds the client without checking its version, which
+// runs it and so takes most of a second.
+func locateXpraClient() (string, error) {
 	if p := os.Getenv("PVM_XPRA"); p != "" {
 		if _, err := os.Stat(p); err != nil {
 			return "", fmt.Errorf("PVM_XPRA: %w", err)
 		}
-		return p, xpraVersionOK(p)
+		return p, nil
 	}
 	var cands []string
 	switch runtime.GOOS {
@@ -320,7 +547,7 @@ func findXpraClient() (string, error) {
 	}
 	for _, p := range cands {
 		if _, err := os.Stat(p); err == nil {
-			return p, xpraVersionOK(p)
+			return p, nil
 		}
 	}
 	hint := map[string]string{
@@ -328,7 +555,7 @@ func findXpraClient() (string, error) {
 		"darwin":  "install Xpra.app from https://xpra.org",
 	}[runtime.GOOS]
 	if hint == "" {
-		hint = "install the xpra client from the xpra.org repository"
+		hint = "install the " + image.XpraVersion + ".x client from the xpra.org repository and pin it there, as its newest packages are a later release line (see `pvm skill`)"
 	}
 	return "", fmt.Errorf("no Xpra %s.x client found; %s (or set PVM_XPRA to its path)", image.XpraVersion, hint)
 }
@@ -352,7 +579,7 @@ func xpraVersionOK(client string) error {
 		v = v[i+1:]
 	}
 	if !strings.HasPrefix(v, "xpra v"+image.XpraVersion+".") {
-		return fmt.Errorf("%s is %q; pvm app needs Xpra %s.x on host and guest", client, v, image.XpraVersion)
+		return fmt.Errorf("%s is %q; pvm app needs Xpra %s.x on host and guest (on Linux, pin the xpra packages to %s.* in /etc/apt/preferences.d; see `pvm skill`)", client, v, image.XpraVersion, image.XpraVersion)
 	}
 	return nil
 }
@@ -384,6 +611,24 @@ const xpraWindowMetadata = "title,icon-title,pid,iconic,size-constraints,class-i
 // host content goes in through the clipboard bridge, which sends it only
 // while one of the VM's windows is in front, and the bridge also carries
 // files the guest copies.
+// xpraClientEnv is what the Xpra client's environment adds on goos at
+// the window scale.
+func xpraClientEnv(goos string, scale float64) []string {
+	var env []string
+	if goos == "windows" {
+		env = append(env, "XPRA_METADATA_SUPPORTED="+xpraWindowMetadata)
+	}
+	if scale > 1 {
+		// the client enlarges a window it takes for text, such as gedit's,
+		// with a bicubic filter at a scale like 1.25, on the CPU over the
+		// whole window at every update: its frame acks took about 110 ms
+		// for a dragged selection, and the server paces updates by them.
+		// Bilinear, which other windows get already, took about 30.
+		env = append(env, "XPRA_SCALING_FILTER=bilinear")
+	}
+	return env
+}
+
 func startXpraClientAt(vm, client string, att appAttach) error {
 	toGuest := att.Clipboard == "to-guest" || att.Clipboard == "both"
 	toHost := att.Clipboard == "to-host" || att.Clipboard == "both"
@@ -411,6 +656,9 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 		"--notifications=no", "--tray=no", "--splash=no", "--reconnect=yes",
 		// the client's defaults win over the server's: keep encoding fast
 		"--min-speed=80", "--min-quality=50",
+		// the server sends pictures only; testing the video decoders
+		// took the Windows client 4 of its 8 s to start
+		"--video-decoders=none",
 	)
 	// the host's default output and input devices
 	switch att.Audio {
@@ -421,6 +669,11 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 	default:
 		args = append(args, "--speaker=no", "--microphone=no")
 	}
+	// the server's windows and DPI shrink by the scale and the client
+	// enlarges them again; Xpra's own default is no scaling
+	if att.Scale > 1 {
+		args = append(args, "--desktop-scaling="+strconv.FormatFloat(att.Scale, 'f', -1, 64))
+	}
 	if runtime.GOOS == "windows" {
 		// OpenGL painting on Windows slows the client's frame acks, and the
 		// server paces updates by them: a full-window animation ran at 22
@@ -428,8 +681,13 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 		args = append(args, "--opengl=no")
 	}
 	c := exec.Command(client, args...)
-	if runtime.GOOS == "windows" {
-		c.Env = append(os.Environ(), "XPRA_METADATA_SUPPORTED="+xpraWindowMetadata)
+	if env := xpraClientEnv(runtime.GOOS, att.Scale); len(env) > 0 {
+		c.Env = append(os.Environ(), env...)
+	}
+	if runtime.GOOS == "darwin" && !att.Drop {
+		// without file transfer, the 6.5 macOS menu fails while building
+		// its Server menu on an attribute only file transfer sets
+		c.Env = append(os.Environ(), "XPRA_SHOW_UPLOAD_MENU=0")
 	}
 	logPath := filepath.Join(filepath.Dir(att.PasswordFile), "client.log")
 	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
@@ -457,8 +715,16 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 		if err != nil {
 			return err
 		}
-		b := exec.Command(self, "app", "__clipboard", vm, strconv.Itoa(c.Process.Pid), filepath.Dir(client), att.Clipboard)
-		if f, err := os.OpenFile(filepath.Join(filepath.Dir(att.PasswordFile), "clipboard.log"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
+		bargs := []string{"app", "__clipboard", vm, strconv.Itoa(c.Process.Pid), filepath.Dir(client), att.Clipboard}
+		if att.Desktop {
+			bargs = append(bargs, "desktop")
+		}
+		b := exec.Command(self, bargs...)
+		logName := "clipboard.log"
+		if att.Desktop {
+			logName = "clipboard-desktop.log"
+		}
+		if f, err := os.OpenFile(filepath.Join(filepath.Dir(att.PasswordFile), logName), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
 			b.Stdout, b.Stderr = f, f
 			defer f.Close()
 		}
@@ -478,8 +744,13 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 // cmdAppClipboardBridge runs until the Xpra client exits; see
 // runClipboardBridge.
 func cmdAppClipboardBridge(p *paths.Paths, args []string) int {
-	if len(args) != 4 {
-		return fatalf("usage: pvm app __clipboard <vm> <client-pid> <client-dir> <clipboard-mode>")
+	if len(args) != 4 && (len(args) != 5 || args[4] != "desktop") {
+		return fatalf("usage: pvm app __clipboard <vm> <client-pid> <client-dir> <clipboard-mode> [desktop]")
+	}
+	// the desktop's Xpra server has a display of its own
+	suffix := ""
+	if len(args) == 5 {
+		suffix = ":desktop"
 	}
 	pid, err := strconv.Atoi(args[1])
 	if err != nil {
@@ -487,7 +758,7 @@ func cmdAppClipboardBridge(p *paths.Paths, args []string) int {
 	}
 	c := daemon.NewClient(p)
 	open := func(kind string) (io.ReadWriteCloser, error) {
-		return c.Upgrade("/v1/vms/" + args[0] + "/stream?target=clip:" + kind)
+		return c.Upgrade("/v1/vms/" + args[0] + "/stream?target=clip:" + kind + suffix)
 	}
 	mode := args[3]
 	b := clipBridge{
@@ -495,7 +766,7 @@ func cmdAppClipboardBridge(p *paths.Paths, args []string) int {
 		toHost:  mode == "to-host" || mode == "both",
 		send:    func(cc clipContent) error { return sendClipboard(open, cc) },
 		openFiles: func() (io.ReadWriteCloser, error) {
-			return c.Upgrade("/v1/vms/" + args[0] + "/stream?target=clipout:files")
+			return c.Upgrade("/v1/vms/" + args[0] + "/stream?target=clipout:files" + suffix)
 		},
 		stage: filepath.Join(p.VMDir(args[0]), "app", "clipboard"),
 	}
@@ -542,4 +813,27 @@ func prepareApp(c *daemon.Client, vm string) error {
 			return nil
 		}
 	}
+}
+
+// offerVirgl handles --gpu gl on a VM without the virgl GPU: those apps
+// draw in software until it has one. At a terminal it asks to give the VM
+// the GPU from its next start, which also ends its RAM snapshots;
+// elsewhere it names the command.
+func offerVirgl(p *paths.Paths, vm string, next, ok bool) int {
+	switch {
+	case next:
+		fmt.Printf("%s gets the virgl GPU at its next start; until then those apps draw in software\n", vm)
+		return 0
+	case !ok:
+		fmt.Printf("%s's qemu build has no virgl GPU, so those apps draw in software; a build with one is in pvm qemu ls (VIRGL)\n", vm)
+		return 0
+	case !stdinIsTTY():
+		fmt.Printf("%s has no virgl GPU, so those apps draw in software; give it one from its next start with `pvm qemu use --vm %s --virgl`\n", vm, vm)
+		return 0
+	}
+	if !confirmAction(os.Stdin, os.Stdout, vm+" has no virgl GPU, so those apps draw in software. Give it one from its next start? A VM with a virgl GPU has no RAM snapshots") {
+		fmt.Println("those apps draw in software")
+		return 0
+	}
+	return qemuUseVM(p, vm, "", true, false)
 }

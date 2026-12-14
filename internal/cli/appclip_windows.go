@@ -33,7 +33,6 @@ var (
 	procGetClipboardSeq     = user32.NewProc("GetClipboardSequenceNumber")
 	procGetClipboardOwner   = user32.NewProc("GetClipboardOwner")
 	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
-	procGetWindowTextW      = user32.NewProc("GetWindowTextW")
 	procGetWindowThreadPID  = user32.NewProc("GetWindowThreadProcessId")
 	procEmptyClipboard      = user32.NewProc("EmptyClipboard")
 	procSetClipboardData    = user32.NewProc("SetClipboardData")
@@ -105,10 +104,11 @@ func windowProcess(hwnd uintptr) string {
 	return windows.UTF16ToString(buf[:n])
 }
 
-func windowTitle(hwnd uintptr) string {
-	buf := make([]uint16, 512)
-	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	return windows.UTF16ToString(buf[:n])
+// windowPID returns the id of the process owning hwnd.
+func windowPID(hwnd uintptr) uint32 {
+	var pid uint32
+	procGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	return pid
 }
 
 // inDir reports whether path is a file under dir, case-insensitively.
@@ -313,7 +313,6 @@ func runClipboardBridge(vm string, clientPID int, clientDir string, b clipBridge
 		return fmt.Errorf("create clipboard window: %v", err)
 	}
 	defer procDestroyWindow.Call(hwnd)
-	suffix := " [" + vm + "]"
 	var focused bool
 	var seenSeq uint32
 	var sent [32]byte
@@ -327,7 +326,12 @@ func runClipboardBridge(vm string, clientPID int, clientDir string, b clipBridge
 		}
 		pumpMessages()
 		fg, _, _ := procGetForegroundWindow.Call()
-		nowFocused := fg != 0 && strings.HasSuffix(windowTitle(fg), suffix) && inDir(windowProcess(fg), clientDir)
+		// this client's own windows, as on macOS: the title does not tell
+		// the app windows from pvm desktop's, which shows another display.
+		// Content any Xpra client put on the clipboard still counts as
+		// the VM's: the clients pass it on to their servers and then
+		// take the clipboard back, the other client possibly last.
+		nowFocused := fg != 0 && windowPID(fg) == uint32(clientPID)
 		seq := clipboardSeq()
 		owner, _, _ := procGetClipboardOwner.Call()
 		fromVM := owner == hwnd || inDir(windowProcess(owner), clientDir)

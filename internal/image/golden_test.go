@@ -103,10 +103,11 @@ func TestRenderProvision(t *testing.T) {
 		"truncate -s 0 /etc/machine-id",
 		"sed -i '/^pvmshare /d' /etc/fstab",
 		"userdel -rf baker",
-		"sshfs firefox",
-		"Signed-By: /etc/apt/keyrings/packages.mozilla.org.asc",
-		"Pin: origin packages.mozilla.org",
-		`if [ "$mozfpr" != "` + mozillaKeyFingerprint + `" ]`,
+		"sshfs gedit firefox ",
+		"snap install firefox",
+		"text/plain=org.gnome.gedit.desktop",
+		"dpkg-divert --local --quiet --rename --divert /usr/bin/snap.real --add /usr/bin/snap",
+		"/usr/local/share/applications/xfce4-mail-reader.desktop",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("provision script missing %q", want)
@@ -115,8 +116,18 @@ func TestRenderProvision(t *testing.T) {
 	if p, u := strings.Index(s, "\npvm_prefetch\n"), strings.Index(s, "apt-get -y upgrade"); p < 0 || p > u {
 		t.Error("packages must be prefetched before the upgrade")
 	}
-	if strings.Index(s, "/etc/apt/sources.list.d/mozilla.sources") > strings.Index(s, "updating package lists") {
-		t.Error("the Mozilla repository must be added before the main apt-get update")
+	if strings.Contains(s, "mozilla") {
+		t.Error("Ubuntu's Firefox is its own snap, not Mozilla's deb")
+	}
+	if strings.Index(s, "snap install firefox") > strings.Index(s, "apt-get -y install docker.io") {
+		t.Error("the Firefox snap must be installed before apt installs Ubuntu's firefox package")
+	}
+	d, err := renderProvision("debian", "baker", ProxyConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(d, "sshfs gedit firefox-esr ") || strings.Contains(d, "snap") || strings.Contains(d, "mozilla") {
+		t.Error("Debian's Firefox is its own firefox-esr")
 	}
 	if x := strings.Index(s, "/etc/apt/sources.list.d/xpra.sources"); x < 0 || x > strings.Index(s, "updating package lists") {
 		t.Error("the xpra repository must be added before the main apt-get update")
@@ -153,6 +164,8 @@ func TestRenderProvisionProxyLifecycle(t *testing.T) {
 		"http://10.0.2.2:8080", "http://user:pass@10.0.2.2:8081", "socks5://10.0.2.2:1080",
 		"/run/pvm-build-proxy.env", "/etc/systemd/system/docker.service.d/pvm-proxy.conf",
 		"rm -f /run/pvm-build-proxy.env /etc/systemd/system/docker.service.d/pvm-proxy.conf",
+		"snap set system proxy.http='http://10.0.2.2:8080' proxy.https='http://user:pass@10.0.2.2:8081'",
+		"snap unset system proxy.http proxy.https",
 	} {
 		if !strings.Contains(s, want) {
 			t.Errorf("proxy provision missing %q", want)
@@ -168,7 +181,7 @@ func TestRenderProvisionWithoutProxyHasNoProxyArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"pvm-build-proxy.env", "pvm-proxy.conf"} {
+	for _, forbidden := range []string{"pvm-build-proxy.env", "pvm-proxy.conf", "proxy.http"} {
 		if strings.Contains(s, forbidden) {
 			t.Errorf("proxy artifact %q leaked into golden provision", forbidden)
 		}

@@ -55,6 +55,12 @@ On Windows, the daemon uses loopback TCP instead of a Unix socket and requires t
 - **Clipboard**: the Xpra client sends the host clipboard even while none of its windows has focus, so pvm never lets Xpra carry host content into the VM. Host content goes in only through pvm's bridge, only when one of the VM's windows is in front, and never content marked `ExcludeClipboardContentFromMonitorProcessing` by password managers. The daemon refuses clipboard streams unless the VM's policy allows them.
 - **Drops**: with drops on, files dropped on a VM window upload into the VM and are never opened there; a file the VM sends to the host needs the user's confirmation in a host dialog. With drops off, the client refuses file transfer in both directions.
 
+The Secret Service keyring of the app display is set per VM with `pvm app config <vm> --keyring off|host`:
+
+- `off`, the default for new VMs: pvm leaves the keyring alone. The display has no login to unlock it, so apps that keep secrets there may ask for its password, and how those secrets are protected is up to the keyring the user sets up.
+- `host`: the VM's `login` keyring is encrypted with a random password that pvm keeps on the host, in `keyring.secret` in the VM's app directory under `~/.pvm`, and sends over SSH stdin to unlock the keyring before any app starts. The secrets in the VM, such as Claude Desktop's sign-in, are encrypted at rest. Anyone who can read the host's `~/.pvm` can read the password. While the keyring is unlocked, the VM user and root in the VM can read its secrets. pvm never replaces the password, and never changes a keyring that has a password pvm did not set: `pvm app` then refuses to start apps.
+- Before this setting, pvm kept an unencrypted `login` keyring with an empty password. A VM with no setting that still has it gets the `host` password the next time an app starts, which keeps its secrets.
+
 ## Shared files and cache consistency
 
 What is shared by default:
