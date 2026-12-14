@@ -19,6 +19,7 @@ concurrency:
 env:
   GO_VERSION: '1.27.5'
   GARBLE_VERSION: 'v0.18.0'
+  NODE_VERSION: '24.22.3'
   GOVULNCHECK_VERSION: 'v1.9.0'
   UBUNTU_MIRROR: 'https://mirrors.edge.kernel.org/ubuntu/'
   COPYFILE_DISABLE: '1'
@@ -95,7 +96,7 @@ jobs:
           GOOS=windows GOARCH=amd64 go build ./...
           sh -n scripts/install.sh
           sh -n scripts/install-exit.sh
-          for f in script/build.sh script/pack_assets.sh script/package-exit-deb.sh script/ci/*.sh script/windows/*.sh; do bash -n "$f"; done
+          for f in script/build.sh script/build-desktop.sh script/pack_assets.sh script/package-exit-deb.sh script/ci/*.sh script/windows/*.sh; do bash -n "$f"; done
           python3 -B -m unittest discover -s script/ci -p 'test_*.py'
       - name: Test and vet native VPS agent
         if: ${{ !matrix.host }}
@@ -112,6 +113,11 @@ jobs:
         if: matrix.host
         run: |
           if ! command -v garble >/dev/null; then go install mvdan.cc/garble@"$GARBLE_VERSION"; fi
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.out == 'pvm_linux_amd64'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
       - name: Build once and check embedded documentation
         run: |
           export PVM_VERSION="$(cat VERSION)"
@@ -121,6 +127,7 @@ jobs:
               CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags embedassets -buildvcs=false -trimpath \
                 -ldflags "-s -w -buildid= -X github.com/huangzheng2016/pvm/internal/buildinfo.Version=${PVM_VERSION}" \
                 -o pvm.exe ./cmd/pvm
+              bash script/build-desktop.sh
             fi
           else
             CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-s -w -buildid= -X github.com/huangzheng2016/pvm/internal/buildinfo.Version=${PVM_VERSION}" -o pvm ./cmd/pvm
@@ -181,6 +188,13 @@ jobs:
         with:
           name: raw-pvm_windows_amd64
           path: pvm.exe
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'push' && matrix.out == 'pvm_linux_amd64'
+        with:
+          name: raw-pvm-desktop_windows_amd64
+          path: pvm-desktop.exe
           retention-days: 14
           if-no-files-found: error
 
@@ -356,6 +370,12 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ needs.prepare.outputs.run_id || github.run_id }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.out == 'pvm_linux_amd64'
+        with:
+          name: raw-pvm-desktop_windows_amd64
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.prepare.outputs.run_id || github.run_id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: runner.os == 'Linux'
         with:
           name: raw-pvm-exit_linux_${{ endsWith(matrix.out, 'arm64') && 'arm64' || 'amd64' }}
@@ -372,6 +392,10 @@ jobs:
             go version -m pvm.exe > "$RUNNER_TEMP/build-info-win.txt"
             grep -F 'go1.27.5' "$RUNNER_TEMP/build-info-win.txt"
             grep -F 'github.com/huangzheng2016/pvm/cmd/pvm' "$RUNNER_TEMP/build-info-win.txt"
+            go version -m pvm-desktop.exe > "$RUNNER_TEMP/build-info-desktop.txt"
+            grep -F 'go1.27.5' "$RUNNER_TEMP/build-info-desktop.txt"
+            grep -F 'github.com/huangzheng2016/pvm/cmd/pvm-desktop' "$RUNNER_TEMP/build-info-desktop.txt"
+            grep -F -e '-tags=desktop,production,wv2runtime.browser' "$RUNNER_TEMP/build-info-desktop.txt"
           fi
           if [ '${{ runner.os }}' = 'Linux' ]; then
             chmod +x pvm-exit
@@ -424,7 +448,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends p7zip-full unzip nsis wixl
             ./script/windows/fetch-xpra-client.sh "$RUNNER_TEMP/win-xpra"
-            ./script/windows/pack-setup.sh pvm.exe "$RUNNER_TEMP/win-xpra" pvm_windows_amd64_setup
+            ./script/windows/pack-setup.sh pvm.exe pvm-desktop.exe "$RUNNER_TEMP/win-xpra" pvm_windows_amd64_setup
             tar -czf pvm_windows_amd64.tar.gz pvm.exe
           fi
           tar -czf '${{ matrix.out }}.tar.gz' pvm

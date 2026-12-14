@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  pvm-setup.wxs: per-user MSI for PVM and the Xpra client,
+  pvm-setup.wxs: per-user MSI for pvm, PVM Desktop and the Xpra client,
   built with wixl (msitools) by script/windows/pack-setup.sh. QEMU is set up
   afterwards with `pvm qemu`. Xpra file components come from wixl-heat
   (XpraFiles).
@@ -10,17 +10,20 @@
   custom actions must take their path from a property (SetPowerShell).
   Deferred actions use explicit sequence numbers so they land inside the
   install script. A literal "$" must be written "$$" for the preprocessor.
+  There is no WixUI, so the MSI has no finish page to open PVM Desktop from.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*" Name="pvm" Language="1033" Version="$(var.MsiVersion)" Manufacturer="pvm"
            UpgradeCode="6B0E7B6C-3C1F-4E36-9B4E-2E5A9E0D6F31">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
-             Description="pvm $(var.Version)" Comments="pvm $(var.Version) with the Xpra client"/>
+             Description="pvm $(var.Version)" Comments="pvm $(var.Version) with PVM Desktop and the Xpra client"/>
     <!-- Remove the old version after installing the new one: removed first,
          same-version DLLs are costed as already present (Action Null) and
          then deleted with the old product. Needs stable component GUIDs,
          which pack-setup.sh assigns to the Xpra files. wixl ignores
-         Schedule, so InstallExecuteSequence pins the actions below. -->
+         Schedule, so InstallExecuteSequence pins the actions below.
+         v1.4.0 placed QEMU in [PVMHOME]\runtime\qemu\msi-payload; its
+         removal here takes only what pvm has not yet moved into builds. -->
     <MajorUpgrade DowngradeErrorMessage="A newer version of pvm is already installed."/>
     <Media Id="1" Cabinet="pvm.cab" EmbedCab="yes"/>
     <Property Id="ARPNOMODIFY" Value="1"/>
@@ -63,6 +66,14 @@
     <CustomAction Id="RemoveUserPath" Property="POWERSHELL" Execute="deferred" Impersonate="yes" Return="check"
                   ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]user-path.ps1&quot; -Action remove -Dir &quot;[INSTALLDIR].&quot;"/>
 
+    <!-- PVM Desktop writes this value to open at login; the MSI never does,
+         so only an action can take it away. The command avoids braces and
+         brackets, which MSI would format. A missing Run key is not an error:
+         a failed Get-Item alone would fail the uninstall; a failed removal
+         still stops before exit 0. -->
+    <CustomAction Id="RemoveDesktopRun" Property="POWERSHELL" Execute="deferred" Impersonate="yes" Return="check"
+                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Get-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction Ignore | Where-Object Property -contains 'pvm-desktop' | Remove-ItemProperty -Name 'pvm-desktop' -ErrorAction Stop; exit 0&quot;"/>
+
     <InstallUISequence>
       <Custom Action="SetPvmHomeEnv" Sequence="985">NOT PVMHOME AND %PVM_HOME</Custom>
       <Custom Action="SetPvmHomeProfile" Sequence="986">NOT PVMHOME</Custom>
@@ -78,6 +89,7 @@
       <!-- During an upgrade the old version is removed after the new one has
            added the PATH entry; it must not take that entry away. -->
       <Custom Action="RemoveUserPath" Sequence="3490">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RemoveDesktopRun" Sequence="3491">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="AddUserPath" Sequence="4010">NOT REMOVE~="ALL"</Custom>
       <InstallExecute Sequence="6500"/>
       <RemoveExistingProducts Sequence="6550"/>
@@ -90,12 +102,16 @@
           <Directory Id="XPRADIR" Name="xpra"/>
         </Directory>
       </Directory>
+      <Directory Id="ProgramMenuFolder"/>
     </Directory>
 
     <DirectoryRef Id="INSTALLDIR">
       <Component Id="PvmExe" Guid="3E8F0C6A-9D51-4B7A-8E2B-7C4D1F5A6B90">
         <File Id="PvmExe" Name="pvm.exe" Source="$(var.PvmExe)" KeyPath="yes"/>
         <RemoveFolder Id="RemoveInstallDir" On="uninstall"/>
+      </Component>
+      <Component Id="DesktopExe" Guid="238C77A1-A05D-4D54-B763-744573BFB1F2">
+        <File Id="DesktopExe" Name="pvm-desktop.exe" Source="$(var.DesktopExe)" KeyPath="yes"/>
       </Component>
       <Component Id="UserPath" Guid="A1C4E2B7-5F38-4D9C-B6A0-3E7F2D8C9B14">
         <File Id="UserPathPs1" Name="user-path.ps1" Source="$(var.UserPathPs1)" KeyPath="yes"/>
@@ -104,9 +120,18 @@
         <RegistryValue Root="HKCU" Key="Software\pvm\msi" Name="PvmHome" Type="string" Value="[PVMHOME]" KeyPath="yes"/>
       </Component>
     </DirectoryRef>
+    <DirectoryRef Id="ProgramMenuFolder">
+      <!-- A per-user shortcut cannot be its component's key path. -->
+      <Component Id="DesktopShortcut" Guid="CD195DDC-4D24-4873-9F05-72247DDDEDEC">
+        <Shortcut Id="DesktopShortcut" Name="PVM Desktop" Target="[INSTALLDIR]pvm-desktop.exe" WorkingDirectory="INSTALLDIR"/>
+        <RegistryValue Root="HKCU" Key="Software\pvm\msi" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes"/>
+      </Component>
+    </DirectoryRef>
 
     <Feature Id="Main" Level="1" Title="pvm">
       <ComponentRef Id="PvmExe"/>
+      <ComponentRef Id="DesktopExe"/>
+      <ComponentRef Id="DesktopShortcut"/>
       <ComponentRef Id="UserPath"/>
       <ComponentRef Id="InstallState"/>
       <ComponentGroupRef Id="XpraFiles"/>

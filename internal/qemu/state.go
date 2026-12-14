@@ -22,7 +22,7 @@ type Caps struct {
 }
 
 // Build is one registered QEMU in qemu.json. Paths are absolute, so the
-// daemon and the CLI run the same binary whatever their PATH.
+// daemon, the CLI and PVM Desktop run the same binary whatever their PATH.
 type Build struct {
 	BuildIdentity
 	Dir           string    `json:"dir,omitempty"` // project builds: builds/<tag>/<arch>
