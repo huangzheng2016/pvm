@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  pvm-setup.wxs: per-user MSI for pvm and its bundled QEMU runtime, built with
-  wixl (msitools) by script/windows/pack-setup.sh. Runtime file components
-  come from wixl-heat (RuntimeFiles).
+  pvm-setup.wxs: per-user MSI for PVM and the Xpra client,
+  built with wixl (msitools) by script/windows/pack-setup.sh. QEMU is set up
+  afterwards with `pvm qemu`. Xpra file components come from wixl-heat
+  (XpraFiles).
 
   wixl limits shape this file: there is no Environment element, so
   user-path.ps1 (shared with the NSIS installer) edits the user PATH, and EXE
@@ -14,27 +15,32 @@
   <Product Id="*" Name="pvm" Language="1033" Version="$(var.MsiVersion)" Manufacturer="pvm"
            UpgradeCode="6B0E7B6C-3C1F-4E36-9B4E-2E5A9E0D6F31">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
-             Description="pvm $(var.Version)" Comments="pvm $(var.Version) with bundled QEMU runtime"/>
+             Description="pvm $(var.Version)" Comments="pvm $(var.Version) with the Xpra client"/>
     <!-- Remove the old version after installing the new one: removed first,
          same-version DLLs are costed as already present (Action Null) and
          then deleted with the old product. Needs stable component GUIDs,
-         which pack-setup.sh assigns to the runtime files. wixl ignores
+         which pack-setup.sh assigns to the Xpra files. wixl ignores
          Schedule, so InstallExecuteSequence pins the actions below. -->
     <MajorUpgrade DowngradeErrorMessage="A newer version of pvm is already installed."/>
     <Media Id="1" Cabinet="pvm.cab" EmbedCab="yes"/>
     <Property Id="ARPNOMODIFY" Value="1"/>
     <Property Id="ARPNOREPAIR" Value="1"/>
 
-    <!-- PVMHOME decides where the runtime goes. Maintenance and upgrades reuse
-         the recorded value, so uninstall never resolves a different directory
-         than the one installed into; a new install takes PVMHOME=... from the
-         command line, else a persistent PVM_HOME, else ~/.pvm. -->
+    <!-- PVMHOME is the data folder that pvm-running.ps1 checks for running
+         VMs. Maintenance and upgrades reuse the recorded value; a new install
+         takes PVMHOME=... from the command line, else a persistent PVM_HOME,
+         else ~/.pvm. -->
     <Property Id="PVMHOME">
       <RegistrySearch Id="RecordedPvmHome" Root="HKCU" Key="Software\pvm\msi" Name="PvmHome" Type="raw"/>
     </Property>
+    <!-- The NSIS setup installs into the same folder; mixing the two leaves
+         two entries in Apps, and removing either one breaks the other. -->
+    <Property Id="NSISINSTALL">
+      <RegistrySearch Id="NsisInstall" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\pvm" Name="UninstallString" Type="raw"/>
+    </Property>
+    <Condition Message="pvm was installed with the .exe setup. Uninstall it in Settings &gt; Apps first (your VMs are kept), then run this installer again, or update with the .exe setup.">Installed OR NOT NSISINSTALL</Condition>
     <CustomAction Id="SetPvmHomeEnv" Property="PVMHOME" Value="[%PVM_HOME]"/>
     <CustomAction Id="SetPvmHomeProfile" Property="PVMHOME" Value="[%USERPROFILE]\.pvm"/>
-    <CustomAction Id="SetRuntimeDir" Property="RUNTIMEDIR" Value="[PVMHOME]\runtime\qemu\x86_64\"/>
     <CustomAction Id="SetPowerShell" Property="POWERSHELL" Value="[System64Folder]WindowsPowerShell\v1.0\powershell.exe"/>
 
     <!-- Replacing files under a running daemon or VM would defer them to the
@@ -46,11 +52,11 @@
          Apps uninstalls, /qb), which skips that sequence, in the execute
          sequence. Silent runs (/qn) only check and refuse. -->
     <CustomAction Id="StopRunningUI" Property="POWERSHELL" Execute="immediate" Return="check"
-                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; ([\[]scriptblock[\]]::Create([\[]Text.Encoding[\]]::UTF8.GetString([\[]Convert[\]]::FromBase64String('$(var.RunningPs1B64)')))) -InstallDir '[INSTALLDIR].' -RuntimeDir '[RUNTIMEDIR].' -Mode prompt; exit $$LASTEXITCODE&quot;"/>
+                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; ([\[]scriptblock[\]]::Create([\[]Text.Encoding[\]]::UTF8.GetString([\[]Convert[\]]::FromBase64String('$(var.RunningPs1B64)')))) -InstallDir '[INSTALLDIR].' -PvmHome '[PVMHOME]' -Mode prompt; exit $$LASTEXITCODE&quot;"/>
     <CustomAction Id="StopRunningBasicUI" Property="POWERSHELL" Execute="immediate" Return="check"
-                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; ([\[]scriptblock[\]]::Create([\[]Text.Encoding[\]]::UTF8.GetString([\[]Convert[\]]::FromBase64String('$(var.RunningPs1B64)')))) -InstallDir '[INSTALLDIR].' -RuntimeDir '[RUNTIMEDIR].' -Mode prompt; exit $$LASTEXITCODE&quot;"/>
+                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; ([\[]scriptblock[\]]::Create([\[]Text.Encoding[\]]::UTF8.GetString([\[]Convert[\]]::FromBase64String('$(var.RunningPs1B64)')))) -InstallDir '[INSTALLDIR].' -PvmHome '[PVMHOME]' -Mode prompt; exit $$LASTEXITCODE&quot;"/>
     <CustomAction Id="CheckNotRunning" Property="POWERSHELL" Execute="immediate" Return="check"
-                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; ([\[]scriptblock[\]]::Create([\[]Text.Encoding[\]]::UTF8.GetString([\[]Convert[\]]::FromBase64String('$(var.RunningPs1B64)')))) -InstallDir '[INSTALLDIR].' -RuntimeDir '[RUNTIMEDIR].' -Mode check; exit $$LASTEXITCODE&quot;"/>
+                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; ([\[]scriptblock[\]]::Create([\[]Text.Encoding[\]]::UTF8.GetString([\[]Convert[\]]::FromBase64String('$(var.RunningPs1B64)')))) -InstallDir '[INSTALLDIR].' -PvmHome '[PVMHOME]' -Mode check; exit $$LASTEXITCODE&quot;"/>
     <!-- "[INSTALLDIR]." avoids a trailing '\"' that would escape the quote. -->
     <CustomAction Id="AddUserPath" Property="POWERSHELL" Execute="deferred" Impersonate="yes" Return="check"
                   ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;[INSTALLDIR]user-path.ps1&quot; -Action add -Dir &quot;[INSTALLDIR].&quot;"/>
@@ -60,14 +66,12 @@
     <InstallUISequence>
       <Custom Action="SetPvmHomeEnv" Sequence="985">NOT PVMHOME AND %PVM_HOME</Custom>
       <Custom Action="SetPvmHomeProfile" Sequence="986">NOT PVMHOME</Custom>
-      <Custom Action="SetRuntimeDir" Sequence="990"/>
       <Custom Action="SetPowerShell" Sequence="992"/>
       <Custom Action="StopRunningUI" Sequence="1010"/>
     </InstallUISequence>
     <InstallExecuteSequence>
       <Custom Action="SetPvmHomeEnv" Sequence="985">NOT PVMHOME AND %PVM_HOME</Custom>
       <Custom Action="SetPvmHomeProfile" Sequence="986">NOT PVMHOME</Custom>
-      <Custom Action="SetRuntimeDir" Sequence="990"/>
       <Custom Action="SetPowerShell" Sequence="992"/>
       <Custom Action="StopRunningBasicUI" Sequence="1009">UILevel = 3</Custom>
       <Custom Action="CheckNotRunning" Sequence="1010"/>
@@ -86,8 +90,6 @@
           <Directory Id="XPRADIR" Name="xpra"/>
         </Directory>
       </Directory>
-      <!-- Placeholder; SetRuntimeDir redirects it to [PVMHOME]\runtime\qemu\x86_64. -->
-      <Directory Id="RUNTIMEDIR" Name="pvm-runtime"/>
     </Directory>
 
     <DirectoryRef Id="INSTALLDIR">
@@ -107,7 +109,6 @@
       <ComponentRef Id="PvmExe"/>
       <ComponentRef Id="UserPath"/>
       <ComponentRef Id="InstallState"/>
-      <ComponentGroupRef Id="RuntimeFiles"/>
       <ComponentGroupRef Id="XpraFiles"/>
     </Feature>
   </Product>

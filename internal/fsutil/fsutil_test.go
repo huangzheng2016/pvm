@@ -3,6 +3,7 @@ package fsutil
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -20,7 +21,8 @@ func TestAtomicWrite(t *testing.T) {
 		t.Errorf("content: %s", data)
 	}
 	fi, _ := os.Stat(p)
-	if fi.Mode().Perm() != 0o600 {
+	// Windows has no Unix permission bits; Go reports 0666 for a writable file.
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Errorf("perm: %o", fi.Mode().Perm())
 	}
 	if err := AtomicWrite(p, []byte(`{"a":2}`), 0o600); err != nil {

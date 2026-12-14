@@ -127,6 +127,7 @@ func TestCompleteIdentityResetRejectsDeletedOrReplacedVM(t *testing.T) {
 }
 
 func TestCloneAuthorizedKeysReplaceOnlyManagedKey(t *testing.T) {
+	needsShell(t)
 	dir := t.TempDir()
 	auth := filepath.Join(dir, "authorized_keys")
 	if err := os.WriteFile(auth, []byte("ssh-ed25519 OLD pvm\nssh-ed25519 USER keep\n"), 0600); err != nil {

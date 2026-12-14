@@ -56,6 +56,8 @@ func TestStartRotatesOversizedLogs(t *testing.T) {
 			VarsPath: filepath.Join(dir, "vars.fd"),
 			QMPSock:  filepath.Join(dir, "q.sock"), SerialSock: filepath.Join(dir, "s.sock"),
 			ConsoleLog: console, Accel: AccelTCG, Network: Network{Mode: NetSlirp},
+			// no share: Windows QEMU has no virtio-9p
+			NoShare: true,
 		},
 		StatePath: filepath.Join(dir, "run.json"),
 		Toolchain: &Toolchain{System: fake, FirmwareDir: dir},

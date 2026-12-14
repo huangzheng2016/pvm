@@ -5,21 +5,27 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/huangzheng2016/pvm/internal/native"
 )
 
 func TestPVMHomeOverride(t *testing.T) {
-	t.Setenv("PVM_HOME", "/tmp/pvm-test-xyz")
+	home := filepath.Join(t.TempDir(), "pvm-test-xyz")
+	t.Setenv("PVM_HOME", home)
 	p, err := Default()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Home != "/tmp/pvm-test-xyz" {
+	if p.Home != home {
 		t.Fatalf("home %s", p.Home)
 	}
-	if got := p.AgentSock("dev1"); got != "/tmp/pvm-test-xyz/vms/dev1/agent.sock" {
+	if runtime.GOOS == "windows" {
+		if got := p.AgentSock("dev1"); !strings.HasPrefix(got, "tcp:127.0.0.1:") {
+			t.Fatalf("agent sock %s", got)
+		}
+	} else if got := p.AgentSock("dev1"); got != filepath.Join(home, "vms", "dev1", "agent.sock") {
 		t.Fatalf("agent sock %s", got)
 	}
 	if got := p.AgentBin(); got != filepath.Join(p.Runtime, native.GuestBinary("agent")) {
@@ -28,6 +34,9 @@ func TestPVMHomeOverride(t *testing.T) {
 }
 
 func TestCheckPermissionsDoesNotModifyExistingRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits; pvm does not check them on Windows")
+	}
 	p := New(filepath.Join(t.TempDir(), "state"))
 	if err := p.Ensure(); err != nil {
 		t.Fatal(err)
@@ -51,6 +60,9 @@ func TestCheckPermissionsDoesNotModifyExistingRoot(t *testing.T) {
 }
 
 func TestEnsurePreservesExistingSharePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits; pvm does not check them on Windows")
+	}
 	p := New(filepath.Join(t.TempDir(), "state"))
 	if err := os.MkdirAll(p.Share, 0700); err != nil {
 		t.Fatal(err)

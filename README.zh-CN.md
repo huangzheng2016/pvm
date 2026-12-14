@@ -2,20 +2,18 @@
 
 [English](README.md) | 简体中文
 
-单个二进制管理的个人 QEMU 开发虚拟机：一条命令创建隔离的 Linux 开发机，并让它的全部流量经由你自己的 VPS 出口。
+单个二进制的个人 QEMU 开发虚拟机：一条命令创建隔离的 Linux 开发机，并让它的全部流量经由你自己的 VPS 出网。
 
 ## 亮点
 
-- **一条命令，一台开箱即用的开发机。** 预装 Docker、常用工具、Firefox 和桌面。镜像只需烘焙一次，之后新建虚拟机约 30 秒就绪。见[快速开始](#快速开始)。
-- **流量全走你自己的出口，出口断了就断网。** 经 WireGuard 走你的 VPS，或用无需部署的 Cloudflare WARP。隧道一断，虚拟机直接断网，绝不漏出宿主机 IP。见[失败即断网的出口路由](#失败即断网的出口路由)。
-- **按域名或网段分流。** 让部分域名直连或走另一个出口，规则即时生效，无需重启。支持用 `pvm exit import` 导入 Clash/Mihomo/Surge 订阅或分享链接（含多跳中转链），Mihomo 作为独立进程隔离运行在 gateway 虚拟机内。
-- **主动隔离与出口检测。** `pvm check dev1` 在客机与网关两条路径采样真实公网出口 IP，并用网关 nftables 计数器交叉验证负向探针。可选准入门禁（`pvm route require-check`）要求 90 秒租约续期才放行外网；出口漂移策略（`pvm exit set --ip-mode`）在出口 IP 或地区漂移时立即断网。
-- **为 Agent 与脚本而生。** 只读命令支持 `--json`，`pvm capabilities` 离线输出接口契约，`pvm job` 跟踪异步就绪任务并提供结构化错误码，`pvm dashboard` 提供本地只读状态面板。
-- **虚拟机里的程序变成宿主机原生窗口。** `pvm app dev1 -- gedit` 或一个网页在你的桌面上开成独立窗口，Cookie、指纹和出口都留在虚拟机里，还能直接用宿主机输入法打字。见[虚拟机应用作为宿主机窗口](#虚拟机应用作为宿主机窗口)。
-- **浏览器标签页里的完整桌面。** `pvm desktop` 打开虚拟机自己的桌面，和 SSH 登录的是同一台机器。见[浏览器桌面](#浏览器桌面)。
-- **项目文件夹直接在虚拟机里用。** 挂载一个目录、保持两份同步副本，或上传一次再把结果下载回来。见[工作区](#工作区)。
-- **秒级快照和克隆**、回环端口映射，以及只读的 `pvm audit` 路由和 DNS 体检。
-- **Windows 免管理员安装。** 一个安装包装好 pvm、QEMU 和 Xpra 客户端。见[Windows 安装包](#windows-安装包)。
+- **一条命令得到开发机。** 预装 Docker、常用工具、Firefox 和桌面。首次烘焙镜像之后，新虚拟机约 30 秒就绪。
+- **流量只从你的出口走。** 虚拟机可以经 WireGuard 走你的 VPS、Cloudflare WARP，或导入的 Clash/Mihomo/Surge 节点。隧道断开时虚拟机直接断网，不会改走宿主机的网络。
+- **分流。** 指定的域名或网段可以直连或走另一个出口，规则即时生效。
+- **可以自己检查。** `pvm check dev1` 实测虚拟机这条路径的真实出口 IP；`pvm route require-check` 让虚拟机在检查通过前保持断网。
+- **虚拟机里的程序作为宿主机窗口。** `pvm app dev1 -- gedit` 把一个程序作为独立窗口显示在桌面上；它的 cookie、指纹和流量都留在虚拟机里。
+- **把项目目录带进虚拟机。** 挂载目录、两边各保留一份同步，或上传一次再下载结果。
+- **适合脚本和 agent。** `--json` 输出、`pvm capabilities`、`pvm job`，以及只读的 `pvm dashboard`。
+- **Windows 无需管理员权限。** 一个安装包装好 pvm 和 Xpra 客户端；之后由 `pvm qemu install` 设置 QEMU。
 
 ## 路线图
 
@@ -36,52 +34,58 @@
 
 ## 安装
 
-pvm 支持 arm64 的 macOS、amd64 的 Linux，以及 amd64 的 Windows。
+pvm 支持 arm64 的 macOS、amd64 的 Linux 和 amd64 的 Windows。
 
 ### Windows
 
-1. 从 [Releases](../../releases) 下载 `pvm_windows_amd64_setup.exe` 或 `pvm_windows_amd64_setup.msi`。可先校验：`gh attestation verify pvm_windows_amd64_setup.exe --repo huangzheng2016/pvm`。
-2. 运行它，不需要管理员权限。
-3. 打开新的终端让 `PATH` 变更生效，运行 `pvm doctor` 检查加速和后端。
+1. 从 [Releases](../../releases) 下载 `pvm_windows_amd64_setup.exe` 或 `pvm_windows_amd64_setup.msi`。如需先校验：`gh attestation verify pvm_windows_amd64_setup.exe --repo huangzheng2016/pvm`。
+2. 运行安装包，不需要管理员权限。
+3. 打开新的终端运行 `pvm qemu install`。
 
-两种安装包都会把 `pvm.exe` 装到 `%LOCALAPPDATA%\pvm` 并加入用户 `PATH`，把 Xpra 客户端装到 `%LOCALAPPDATA%\pvm\xpra`，把 QEMU 运行时装到 `%USERPROFILE%\.pvm\runtime\qemu\x86_64`（设置了 `PVM_HOME` 时装在它下面）。每台机器只用一种安装包；两种都可以用 `pvm upgrade` 更新。
+两种安装包都会把 `pvm.exe` 放到 `%LOCALAPPDATA%\pvm`，把该目录加入用户 `PATH`，并安装 Xpra 客户端。安装包不带 QEMU，两种来源见 [QEMU](#qemu)。pvm 数据目录是 `%USERPROFILE%\.pvm`，或 `PVM_HOME`。
 
-- 正在运行的 pvm 或虚拟机占用的文件无法替换。交互运行时会提示停止 daemon（同时停止正在运行的虚拟机）；静默运行（`/S`、`msiexec /qn`）则直接拒绝，请先执行 `pvm daemon stop`。
-- MSI 静默安装：`msiexec /i pvm_windows_amd64_setup.msi /qn`。传入 `PVMHOME=D:\pvm-home` 可指定数据位置，升级和卸载会沿用它。
-- 从"设置 > 应用"卸载会删除 pvm、运行时、Xpra 客户端和 `PATH` 条目。`~/.pvm` 下的虚拟机磁盘、密钥和配置会保留。
+- 一台机器只用一种安装包：两者都会拒绝覆盖另一种。要换用另一种，先在“设置 > 应用”里卸载。
+- 卸载会保留 `~/.pvm` 下的虚拟机、密钥、配置和 QEMU 构建。构建在 `~/.pvm\runtime\qemu\builds`，不再需要时自行删除。
+- pvm v1.4.0 起不再使用 v1.3.x 及其安装包自带的 QEMU。升级后请用 `pvm qemu install` 设置 QEMU，并用 `pvm qemu gc` 删除旧目录。
 
 <details>
-<summary>Windows 安装包的已知限制</summary>
+<summary>关于 Windows 安装包的更多说明</summary>
 
-- 安装、以及从"设置 > 应用"卸载，都是在 pvm 停止的状态下测试的。提示停止正在运行的 daemon 的流程还没有端到端测试过。如果提示没有出现，或者安装程序仍提示 pvm 正在运行，请取消，执行 `pvm daemon stop`，再重新运行安装程序。
-- 安装程序停止 daemon 时会等待正在运行的虚拟机关闭，最长约三分钟，期间不显示进度。
-- 没有 daemon 而遗留运行的虚拟机，安装程序无法停止。它会列出这些虚拟机并拒绝继续；请先关闭它们，再重新运行安装程序。
-- 杀毒软件会短暂锁定刚解压的文件。安装程序对每次文件移动最多重试 10 秒；锁定持续更久时会报错停止并保留旧版本。请重新运行安装程序。
-- 执行 `pvm upgrade` 后，"设置 > 应用"中显示的仍是安装包当初写入的版本号。
+- 正在使用的文件无法替换。交互式安装会提示停止 daemon（运行中的虚拟机也会停止）；静默安装（`/S`、`msiexec /qn`）会直接拒绝，请先运行 `pvm daemon stop`。
+- 静默安装 MSI：`msiexec /i pvm_windows_amd64_setup.msi /qn`。传入 `PVMHOME=D:\pvm-home` 可指定数据目录，升级和卸载会沿用它。
+- 卸载会移除 pvm、Xpra 客户端和 `PATH` 条目。
+
+已知限制：
+
+- 提示停止运行中 daemon 的流程还没有完整测试过。如果没有出现提示，取消安装，运行 `pvm daemon stop` 后重试。
+- 安装程序停止 daemon 时最多等待约三分钟让虚拟机关机，期间不显示进度。
+- 没有 daemon 却仍在运行的虚拟机，安装程序无法停止。它会列出这些虚拟机并拒绝继续，请先关掉它们。
+- 杀毒软件可能短暂锁定新解压的文件。安装程序会重试 10 秒，仍失败就停止并保留旧版本。
+- `pvm upgrade` 之后，“设置 > 应用”里显示的仍是安装包的版本。
 
 </details>
 
-Windows 有两种后端，通过 `PVM_BACKEND` 或 `~/.pvm/config.yaml` 中的 `backend` 选择：
+Windows 有两种后端，用 `PVM_BACKEND` 或 `~/.pvm/config.yaml` 中的 `backend` 选择：
 
-- `native`：Windows 版 daemon 直接运行 Windows QEMU，启用 Windows Hypervisor Platform 时使用 WHPX。Windows QEMU 没有 virtio-9p，因此 `/share` 关闭；宿主机目录请用[工作区](#工作区)。
-- `wsl`：命令转发给 WSL2 中的 `pvm`，支持完整的 `/share`、额外挂载，以及（可用时的）KVM。
-- `auto`（默认）：优先使用正在运行的原生 daemon 或原生 QEMU，否则在 WSL2 装有 pvm 时使用 WSL2。
+- `native`：Windows 版 QEMU 加 WHPX。Windows 版 QEMU 都没有 virtio-9p，所以 `/share` 不可用；宿主机目录请用[工作区](#工作区)。
+- `wsl`：命令交给 WSL2 里的 `pvm`，支持 `/share`、额外挂载和 KVM。
+- `auto`（默认）：有原生 daemon 在运行或已配置原生 QEMU 时用 native，否则 WSL2 里装了 pvm 就用 wsl，再否则用 native。
 
-加速、DNS 和 WSL2 嵌套虚拟化的设置见 [SKILL.md](SKILL.md)。
+加速、DNS 和 WSL2 的设置见 [SKILL.md](SKILL.md)。
 
 ### macOS 和 Linux
 
-先安装 GitHub CLI（`gh`）和 Python 3，然后执行：
+先安装 GitHub CLI（`gh`），然后：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/huangzheng2016/pvm/master/scripts/install.sh | sh
 ```
 
-脚本把 `pvm` 装到 `~/.local/bin`（可用 `INSTALL_DIR` 修改），并安装自带的 QEMU 运行时（设置 `PVM_SKIP_QEMU=1` 则改用系统 QEMU）。替换任何文件之前，它会校验发布包的 checksum 和 GitHub 构建证明（attestation），并保留旧的二进制和运行时。该脚本在 Windows 的 Git Bash 中也能用，但 Windows 上推荐使用安装包。
+脚本把 `pvm` 安装到 `~/.local/bin`（可用 `INSTALL_DIR` 修改）。替换任何文件之前，它会校验校验和以及 GitHub 构建证明，并保留上一个版本。查询构建证明不需要登录；共享出口用完了 GitHub 每小时的匿名额度时，可以把 `GH_TOKEN` 设为一个 GitHub token。之后按 `PVM_QEMU` 设置 QEMU：`project`（默认）运行 `pvm qemu install -y`；`official` 运行 `pvm qemu use official -y`，使用你从 Homebrew 或发行版装好的 QEMU；`none` 只打印这两条命令。QEMU 设置失败时 pvm 仍保持安装，脚本以非零退出码结束。脚本只安装 v1.4.0 及以后的版本；`TAG` 更早时，它会给出那个版本自己的脚本地址。
 
 ### 快速开始
 
-daemon 会按需自动启动。首次 `create` 会下载并烘焙镜像，只需一次，约十分钟。
+daemon 按需启动。第一次 `create` 会下载并烘焙镜像，只需一次，大约十分钟。
 
 ```bash
 pvm create --image ubuntu:26.04 --name dev1 --user dev
@@ -92,7 +96,7 @@ pvm exit add-warp my-warp
 pvm route dev1 --via my-warp
 ```
 
-支持 9p 的宿主机上，每台虚拟机都有一个私有的宿主机目录挂在 `/share`（`~/.pvm/vms/<name>/share`）；`pvm mount` 可以添加更多挂载，挂载配置见 [SKILL.md](SKILL.md)。
+`pvm list` 把每台虚拟机显示为 `stopped`、`starting`（附当前阶段）、`ready` 或 `failed`。`pvm image default ubuntu:26.04` 之后，创建时可以省略 `--image`。
 
 ## 功能
 
@@ -125,6 +129,15 @@ pvm route ls
 
 只有显式的 direct 和 internal 规则可以绕过所选出口。自己部署出口见[在 VPS 上部署出口](#在-vps-上部署出口)。
 
+### 检查与自动化
+
+- `pvm check dev1` 在虚拟机和网关两条路径上采样公网出口 IP，并用网关的计数器核对被拦截的探测。
+- `pvm route require-check dev1` 让虚拟机在检查通过前保持断网，之后靠 daemon 续期的 90 秒租约维持联网；daemon 不在了，虚拟机就断网。`pvm exit set my-exit --ip-mode static` 会在出口的 IP 或地区变化时切断它。
+- `pvm route pause` 和 `resume` 切断和恢复虚拟机的外部流量。
+- 只读命令支持 `--json`；`pvm capabilities` 离线给出接口约定；`pvm job` 跟踪耗时操作。
+- `pvm dashboard` 在本机回环地址上提供只读状态页；`pvm diag` 导出脱敏的诊断压缩包。
+- `pvm audit dev1 --privacy`、`pvm doctor` 和 `pvm route explain dev1 example.com` 只检查本地配置，不做网络探测。
+
 ### 虚拟机应用作为宿主机窗口
 
 `pvm app` 通过 [Xpra](https://xpra.org) 把虚拟机里的单个程序或网页显示为宿主机窗口。宿主机需要 Xpra 6.5 客户端，Windows 安装包已自带；虚拟机里第一次运行 app 时，会从 xpra.org 的仓库安装 Xpra 服务端。
@@ -146,41 +159,62 @@ pvm app stop dev1 --all
 
 ### 工作区
 
-工作区把一个宿主机目录绑定到一台虚拟机的 `/workspace/<id>`。创建时选择模式：
+工作区把一个宿主机目录绑定到一台虚拟机的 `/workspace/<id>`：
 
-- `mount`：只有一份共享副本。Linux、macOS 和 WSL2 使用 9p；原生 Windows 后端使用反向 sshfs，走已有的 SSH 连接。宿主机上的修改不会在虚拟机中触发 inotify 事件，监听文件的工具需要改用轮询（例如 `CHOKIDAR_USEPOLLING=1`）。
-- `sync`：两端各有一份完整副本。用 `push` 和 `pull` 搬运改动，发现冲突时会停止，直到你传入 `--prefer host`、`--prefer vm` 或 `--keep-both`。
-- `copy`：上传一次，在虚拟机中工作，结束后用 `clone` 下载结果。
+- `mount`：共享一份（9p，原生 Windows 上为反向 sshfs）。文件监听需要轮询，比如 `CHOKIDAR_USEPOLLING=1`。
+- `sync`：两边各一份；`push` 和 `pull` 搬运改动，遇到冲突会停下。
+- `copy`：上传一次，之后用 `clone` 下载结果。
 
 ```bash
 cd ~/src/web
 pvm workspace create web dev1 --mode sync
-pvm workspace ssh web 'npm install && npm test'
+pvm ssh 'npm install && npm test'
 pvm workspace pull web
-pvm workspace clone web ~/src/web-result
-pvm workspace rm web
 ```
 
-上传会跳过 `.gitignore` 匹配的路径和 `node_modules`；`.pvmignore` 文件可以追加规则或重新包含路径。pvm 拒绝上传或挂载（包括 `pvm mount`，除非显式传入 `--allow-sensitive`）主目录、文件系统根目录、它自己的数据目录，以及包含 `.ssh`、`.aws`、`.gitconfig`、`.npmrc`、`.env` 等凭据的目录树；`pvm workspace rm` 从不删除宿主机文件。走 direct 路由的虚拟机默认也无法访问宿主机局域网和链路本地地址，除非配置了显式的 `internal` 规则或 `direct --cidr` 规则。排查问题时可以运行 `pvm diag [output.zip]` 导出脱敏诊断包。
+上传会跳过 `.gitignore` 匹配的路径和 `node_modules`，`.pvmignore` 可追加规则。pvm 拒绝共享主目录、文件系统根目录、它自己的数据目录，以及含 `.ssh`、`.aws`、`.env` 等凭据的目录（`pvm mount --allow-sensitive` 可覆盖）。`pvm workspace rm` 从不删除宿主机文件。详见 [docs/design/workspace.md](https://github.com/BitterOrange/pvm/blob/4e14241/docs/design/workspace.md)。
 
-### Windows 安装包
-
-每个发布都附带 `pvm_windows_amd64_setup.exe` 和 `pvm_windows_amd64_setup.msi`：按用户安装、不需要管理员权限，一步装好 pvm、自带的 QEMU 运行时和 `pvm app` 所需的 Xpra 客户端。替换文件前会检测正在运行的 pvm，卸载时保留你的虚拟机。见[在 Windows 上安装](#windows)。
+**可以省略虚拟机名。** `pvm ssh`、`pvm exec`、`pvm app` 和 `pvm map` 使用 `pvm default dev1` 设置的虚拟机，没有设置就用唯一的那台。在终端里，虚拟机没启动时 pvm 会先问你。
 
 ### 架构
 
-宿主机上的 `pvm` 二进制同时提供 CLI 和 daemon，也可以在 VPS 上作为出口 agent 运行。另有一个从 `cmd/agent` 构建的独立 guest 二进制，只包含 guest agent、当前虚拟机的端口映射和 guest skill。daemon 负责虚拟机和集群的生命周期；受管的 gateway 虚拟机提供 DNS、路由、WireGuard 设备和 fail-closed 断网保护（kill switch）。WARP 的注册和凭据都在宿主机上管理，不需要 `warp-cli`、`wgcf` 或额外的配置文件。
+宿主机上的 `pvm` 二进制既是命令行也是 daemon，还可以在 VPS 上作为出口 agent 运行。虚拟机里运行单独的小型 guest agent。由 pvm 管理的网关虚拟机负责 DNS、路由、WireGuard 隧道和 kill switch。
 
 ```text
-控制面: pvm CLI -> pvm daemon -> gateway 虚拟机和开发虚拟机
-数据面: 开发虚拟机 -> gateway 虚拟机 -> WireGuard 隧道 -> VPS 上的出口 agent 或 Cloudflare WARP -> 互联网
+控制：pvm CLI -> pvm daemon -> 网关虚拟机和开发虚拟机
+数据：开发虚拟机 -> 网关虚拟机 -> WireGuard 隧道 -> VPS 出口、Cloudflare WARP 或 Mihomo 节点 -> 互联网
 ```
+
+## QEMU
+
+pvm 只按绝对路径运行你用 `pvm qemu` 选定的构建，从不在 `PATH` 里查找，也不会自行换用其他构建。来源有两种：
+
+- **项目构建**：由 [pvm-qemu](https://github.com/huangzheng2016/pvm-qemu) 从 QEMU 签名源码构建，每个发布都附完整源码。只有 SHA-256 与 pvm 发布中固定的摘要一致，pvm 才会安装。它不是 QEMU 官方发布。
+- **官方构建**：本平台自己的 QEMU：macOS 的 Homebrew、Linux 发行版的软件包（8.2 或更新），或 Windows 上的 MSYS2 UCRT64。
+
+```bash
+pvm qemu                    # 已有构建、默认构建和推荐版本
+pvm qemu install -y         # 安装推荐的项目构建
+pvm qemu use official       # 使用 Homebrew、发行版或 MSYS2 的 QEMU
+pvm qemu check --default    # 退出码 0 正常，3 未配置，1 不合格
+pvm qemu gc -y              # 清理旧版本留下的目录
+pvm qemu use official --vm dev1   # 固定一台已停止的虚拟机；用 default 恢复跟随默认构建
+pvm qemu use --vm dev1 --virgl    # Windows：给一台虚拟机加 virgl GPU，运行中的从下次启动起生效；--no-virgl 去掉
+```
+
+每个构建在首次使用前和二进制变化后，都必须通过版本、加速器、设备、试启动和固件检查；文件被改动的项目构建会被拒绝。RAM 快照只能恢复到写入它的同一构建。没有 QEMU 时 daemon 照常运行，装好新构建后无需重启即可使用。
+
+每台虚拟机默认使用默认构建，也可以用 `pvm create --qemu <tag>|official` 或 `pvm qemu use ... --vm` 固定到某个构建。固定的构建缺失或检查不通过时，这台虚拟机会报错无法启动；pvm 绝不换用其他构建运行它，`pvm qemu rm` 也会拒绝删除被固定的构建。
+
+在 Windows（WHPX）上，运行在本 pvm 验证过的构建上（见 `pvm qemu ls` 的 PERFVM 列，即 pvm-qemu 构建）的虚拟机都是 **PerfVM**：它使用宿主机的 CPU 特性，包括 AVX。pvm 会设置客户机内核参数，重启一次检查参数，再以 PerfVM 重启虚拟机。在其他构建（例如官方构建）上，虚拟机使用不带 AVX 的兼容 CPU。没有单台虚拟机的开关：由虚拟机的构建决定，所以用 `pvm qemu use <tag>|official --vm dev1` 切换。如果 PerfVM 在你的主机上出问题，在 `~/.pvm/config.yaml` 里设置 `perfvm: off`，所有虚拟机下次启动时都改用兼容 CPU。RAM 快照只能恢复到拍摄时的 CPU 配置：虚拟机有快照时 pvm 拒绝把它换到另一个构建；设置 `perfvm: off` 后，快照会恢复失败，需要先删除（`pvm snapshot rm dev1`）。
+
+在 Windows 上，虚拟机可以带 virgl GPU（默认不带）：`pvm create --virgl`，或执行 `pvm qemu use --vm dev1 --virgl`（运行中的虚拟机从下次启动起生效）。客户机的 OpenGL 随后通过 QEMU 里的 virglrenderer 和 ANGLE（Direct3D 11）在宿主机 GPU 上运行，前提是构建带有它（见 `pvm qemu ls` 的 VIRGL 列；Windows 上为 `11.1.3-pvm2` 及之后的构建）。带 virgl GPU 的虚拟机没有 RAM 快照，因为 QEMU 无法保存它的 GPU 状态。限制：客户机看到的是 OpenGL 2.1。
 
 ## 支持的镜像和宿主机
 
-- 镜像：`ubuntu:26.04`、`ubuntu:24.04`、`debian:13` 和 `debian:12`。
-- 宿主机：arm64 的 macOS（`darwin/arm64`）、amd64 的 Linux（`linux/amd64`），以及 amd64 的 Windows（`windows/amd64`，通过 WSL2 桥接或原生 QEMU/WHPX；可用 `PVM_BACKEND=auto|wsl|native` 或 `config.yaml` 中的 `backend` 选择）。
-- 虚拟机始终使用宿主机的原生架构，不支持跨架构模拟。Linux arm64 的发布二进制用于 VPS 出口 agent，不用于运行 pvm 宿主机。
+- 镜像：`ubuntu:26.04`、`ubuntu:24.04`、`debian:13`、`debian:12`。
+- 宿主机：arm64 的 macOS、amd64 的 Linux、amd64 的 Windows（原生 WHPX 或 WSL2）。
+- 虚拟机使用宿主机的架构，不支持跨架构模拟。Linux arm64 版本只用于 VPS 出口。
 
 ## 在 VPS 上部署出口
 
@@ -207,19 +241,21 @@ pvm exit client-config my-exit --output phone.conf
 
 该命令会生成新的客户端密钥、在出口 agent 上登记，以 `0600` 权限写出配置文件，并显示供手机 App 扫描的二维码。每台设备执行一次。标准客户端只支持 UDP，得到的是全隧道 IPv4 VPN，不包含 pvm gateway 的 DNS 或分流规则。IPv6 不走隧道。
 
+## 升级
+
+`pvm upgrade` 校验新版本，检查它能否使用你当前的 QEMU，保存恢复点，替换二进制，重启 daemon，并启动之前在运行的虚拟机。它从不改动 QEMU。`pvm upgrade --rollback` 可回退；加 `--no-backup` 则不保留旧二进制，也就无法回退。
+
+自动检查更新默认关闭；在 `~/.pvm/config.yaml` 里设置 `update_check: true` 开启。
+
 ## 文档
 
-- [SKILL.md](SKILL.md)：面向 agent 和人的完整使用手册；`pvm skill` 会输出内嵌的副本。
-- [SECURITY.md](SECURITY.md)：宿主机/虚拟机信任边界、凭据、镜像来源和网络验证；`pvm security` 会输出内嵌的副本。
-- [AGENTS.md](AGENTS.md)：仓库结构、构建与测试流程以及开发规则。
-- `pvm upgrade` 会校验发布包、保存恢复点、升级已安装的二进制和自带的 QEMU 运行时、重启正在运行的 daemon，并尝试恢复之前所有正在运行的用户虚拟机。用 `--no-restart` 只替换二进制和运行时，用 `pvm upgrade --rollback` 恢复保存的二进制、QEMU 运行时和虚拟机恢复计划。加 `--no-backup` 则在切换成功后不保留旧二进制和 QEMU 运行时备份（本次升级无法使用 `pvm upgrade --rollback` 回滚）。在 Windows 上，包含 QEMU 时 `--no-restart` 要求没有正在运行的虚拟机；省略该参数，pvm 会在替换运行时前停止 daemon，并在之后恢复虚拟机计划。设置 `PVM_SKIP_QEMU=1` 则只升级 pvm。
-- `pvm audit dev1 --privacy`、`pvm doctor` 和 `pvm route explain dev1 example.com` 只检查本地配置，不启动 daemon，也不发起网络探测；输出中的可识别信息会被脱敏。
-- 自动更新检查默认关闭。在 `~/.pvm/config.yaml` 中设置 `update_check: true` 或设置 `PVM_UPDATE_CHECK=1` 可开启；`PVM_NO_UPDATE_CHECK=1` 可关闭。
-- 如需使用独立信任的镜像签名密钥，执行 `pvm image fetch ubuntu:26.04 --keyring /trusted/ubuntu-cloudimage.gpg`。这需要 `gpgv`；pvm 不会自动下载或信任任何密钥。
+- [SKILL.md](SKILL.md)：面向人和 agent 的完整手册；`pvm skill` 打印同一内容。
+- [SECURITY.md](SECURITY.md)：信任边界、凭据、镜像、QEMU 和网络检查；`pvm security` 打印同样的内容。
+- [AGENTS.md](AGENTS.md)：仓库地图、构建测试流程和开发规则。
 
 ## 开发
 
-完整构建使用 Go 1.27.4 和 garble v0.18.0，CI 中固定了这两个版本。构建使用专用的 `cmd/agent` 入口和可复现的混淆设置。
+构建使用 Go 1.27.5 和 garble v0.18.0，两者版本都在 CI 中固定。
 
 ```bash
 go install mvdan.cc/garble@v0.18.0
@@ -227,16 +263,10 @@ go install mvdan.cc/garble@v0.18.0
 go test ./...
 ```
 
-在 Windows 上，先安装 Git for Windows、Go 1.27.4 和 garble v0.18.0，然后在 PowerShell 中运行包装脚本。它通过 Git Bash 运行 `script/build.sh` 并生成 `pvm.exe`。Windows 上不打包自带的 QEMU（该运行时由 `script/qemu/pack-windows-runtime.sh` 单独构建），因此包装脚本默认设置 `PVM_PACK_QEMU=0`，继续使用 `~/.pvm/runtime` 下已安装的运行时。
+- Windows 上先安装 Git for Windows、Go 和 garble，然后在 PowerShell 里运行 `.\script\build.ps1`，它会生成 `pvm.exe`。
+- 不要在 Windows 上运行全量 `go test ./...`：测试套件按 Unix 编写，许多测试会因无关原因失败。请只运行相关的定向测试（如 `go test ./internal/qemu -run Accel`），全量测试放在 Linux、macOS 或 WSL2 上。
+- 任何构建都不包含 QEMU。CI 会对照 pvm-qemu 的发布和构建证明核对固定的构建。
 
-```powershell
-go install mvdan.cc/garble@v0.18.0
-.\script\build.ps1
-.\pvm.exe version
-```
+## 许可证
 
-不要在 Windows 宿主机上运行完整的 `go test ./...`。测试套件按 Unix 编写（文件权限位、`/tmp` 等路径、符号链接，以及 `ip`、`gh`、`bash` 等工具），在 Windows 上会有大量与改动无关的失败，而且 `internal/cli` 的测试会不断重新拉起自身，留下大量 `cli.test.exe` 进程。在 Windows 上只运行与改动相关的定向测试，例如 `go test ./internal/qemu -run Accel`；完整测试以 Linux 或 macOS（CI 或 WSL2）为准。
-
-CI 对每个提交在各原生平台上各测试、构建一次，缓存 Go 和构建工具，QEMU 打包和签名只在发布时进行。发布可以复用同一提交在 master 上成功运行时已验证的产物。Linux namespace 测试必须实际运行，不能跳过。
-
-安全边界：用户虚拟机共享同一个二层网络；全局共享目录和额外的宿主机挂载是显式的信任边界。它们不是相互隔离的不可信租户。显式的 direct/internal 规则可以绕过默认出口。保证、限制和部署检查见 [SECURITY.md](SECURITY.md)。
+pvm 以 [MIT 许可证](LICENSE)发布。第三方许可证见 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)。

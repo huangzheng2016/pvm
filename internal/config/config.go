@@ -15,7 +15,14 @@ type Config struct {
 	Defaults    Defaults `yaml:"defaults"`
 	UpdateCheck bool     `yaml:"update_check"`
 	Backend     string   `yaml:"backend,omitempty"` // auto | native | wsl (Windows host mode)
+	// PerfVM is the global switch for the PerfVM CPU profile under WHPX:
+	// auto (the default) gives it to every VM on a build validated for
+	// it, off reverts every VM to the safe profile at its next start.
+	PerfVM string `yaml:"perfvm,omitempty"`
 }
+
+// PerfVMAllowed reports whether perfvm lets VMs use the PerfVM profile.
+func (c *Config) PerfVMAllowed() bool { return c.PerfVM != "off" }
 
 type Defaults struct {
 	CPUs   int `yaml:"cpus"`
@@ -28,14 +35,18 @@ func Default() *Config {
 }
 
 func Load(path string) (*Config, error) {
-	cfg := Default()
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return cfg, nil
+		return Default(), nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	return parse(data)
+}
+
+func parse(data []byte) (*Config, error) {
+	cfg := Default()
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(cfg); err != nil && err != io.EOF {
@@ -58,6 +69,11 @@ func Load(path string) (*Config, error) {
 	case "", "auto", "native", "wsl":
 	default:
 		return nil, fmt.Errorf("invalid backend %q (want auto, native, or wsl)", cfg.Backend)
+	}
+	switch cfg.PerfVM {
+	case "", "auto", "off":
+	default:
+		return nil, fmt.Errorf("invalid perfvm %q (want auto or off)", cfg.PerfVM)
 	}
 	return cfg, nil
 }

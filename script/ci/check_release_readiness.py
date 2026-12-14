@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Validate release pins, version metadata and signing readiness without printing secrets."""
-import json
+"""Validate version metadata and signing readiness without printing secrets."""
 import os
 import re
 import sys
@@ -23,20 +22,6 @@ def check_version_text(version, ref_name):
     return errors
 
 
-def check_windows_qemu_pin_data(pin):
-    errors = []
-    if not isinstance(pin, dict):
-        return ["windows QEMU pin must be a JSON object"]
-    url, sha, ver = pin.get("url", ""), pin.get("sha512", ""), pin.get("version", "")
-    if not isinstance(ver, str) or not ver.isdigit():
-        errors.append("windows QEMU pin version must be a date string")
-    if not isinstance(url, str) or not url.startswith("https://") or not url.endswith(f"qemu-w64-setup-{ver}.exe"):
-        errors.append("windows QEMU pin url must be HTTPS and match its version")
-    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{128}", sha):
-        errors.append("windows QEMU pin sha512 must be 128 lowercase hex characters")
-    return errors
-
-
 def signing_warnings(env):
     missing = [name for name in MACOS_SIGNING_VARS if not env.get(name, "").strip()]
     if not missing:
@@ -53,11 +38,6 @@ def main(argv):
         errors += check_version_text(version, os.environ.get("GITHUB_REF_NAME", ""))
     except OSError as e:
         errors.append(f"VERSION unreadable: {e}")
-    try:
-        pin = json.loads((root / "script" / "qemu" / "windows-qemu.json").read_text(encoding="utf-8"))
-        errors += check_windows_qemu_pin_data(pin)
-    except (OSError, ValueError) as e:
-        errors.append(f"windows QEMU pin unreadable: {e}")
 
     warnings = signing_warnings(os.environ)
     for w in warnings:

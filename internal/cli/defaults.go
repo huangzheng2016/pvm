@@ -9,10 +9,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/huangzheng2016/pvm/internal/daemon"
 	"github.com/huangzheng2016/pvm/internal/fsutil"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/paths"
 	"github.com/huangzheng2016/pvm/internal/vm"
+	"github.com/huangzheng2016/pvm/internal/workspace"
 )
 
 type defaultsState struct {
@@ -204,4 +206,22 @@ func ClearDefaultVMIfRemoved(p *paths.Paths, name string) {
 		st.DefaultVM = ""
 		_ = saveDefaults(p, st)
 	}
+}
+
+// resolveVM fills in the VM name a command was given without, from
+// `pvm default` or the only user VM.
+func resolveVM(_ *daemon.Client, p *paths.Paths, explicit string) (string, *workspace.Workspace, string, error) {
+	name, err := resolveVMName(p, explicit, false)
+	return name, nil, "", err
+}
+
+// guestDir is the directory in the VM that matches rel inside ws.
+func guestDir(ws *workspace.Workspace, rel string) (string, bool) {
+	if ws == nil || ws.GuestPath == "" {
+		return "", false
+	}
+	if rel == "" {
+		return ws.GuestPath, true
+	}
+	return ws.GuestPath + "/" + rel, true
 }

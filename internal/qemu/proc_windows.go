@@ -26,6 +26,14 @@ func IdentityOf(pid int) (*ProcIdentity, error) {
 		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
 			return nil, errNoProc
 		}
+		// Any process of this user may be queried, and qemu runs as the
+		// daemon's user, so a process pvm may not query is not one it
+		// started: after a reboot Windows hands a recorded PID to a
+		// protected service such as Defender. Taking that for an alive
+		// qemu kept the VM "running" and never started again.
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil, errNoProc
+		}
 		return nil, err
 	}
 	defer windows.CloseHandle(h)

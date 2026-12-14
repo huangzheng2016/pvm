@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "repo": "BitterOrange/pvm-qemu",
+  "workflow": "BitterOrange/pvm-qemu/.github/workflows/release.yml",
+  "recommended": {
+    "darwin-arm64": "11.1.3-pvm1",
+    "linux-amd64": "11.1.3-pvm1",
+    "windows-amd64": "11.1.3-pvm3"
+  },
+  "builds": {
+    "11.1.3-pvm1": {
+      "hosts": {
+        "darwin-arm64": {
+          "asset": "pvm-qemu-11.1.3-pvm1-darwin-arm64.tar.gz",
+          "sha256": "d12d2ad04e87ba63216e2dc8f0dbd896b197b0ec0feb4a85e905d542e37e729d",
+          "size": 11658319,
+          "tree_sha256": "8a88d5d8c082231d3e784ce92842e428aa125b8dda34a833c06f2686425e16ba",
+          "system_sha256": "2169c057bbe71a45491276b839e0a057d1ea4e6e486e0750a3c0026032e2f04c"
+        },
+        "linux-amd64": {
+          "asset": "pvm-qemu-11.1.3-pvm1-linux-amd64.tar.gz",
+          "sha256": "61bb935b6485834201a63f204c994560f8ef8bad0f2a45659d3a446c5630b024",
+          "size": 16553518,
+          "tree_sha256": "339f55a1ed42fc9eb15ee3fe1f35a5105c0e685bba1369d3d2d202bd42da80e8",
+          "system_sha256": "87e41fb7a8c523d92d6d508e5b984199004330e1b50634a4cf7cd64d83e5974b"
+        },
+        "windows-amd64": {
+          "asset": "pvm-qemu-11.1.3-pvm1-windows-amd64.tar.gz",
+          "sha256": "c4b1890aa5ab4b590cf8a67bfe1e6753c8a57c179b02b9d78b35ac37e1dc9527",
+          "size": 14565393,
+          "tree_sha256": "306038ced258b0a2a93452cbff43eec5bd570702fae0f566a4b90751fc8dfa80",
+          "system_sha256": "166793d73c1bd5acb9c1253c7d6e7ea5b81b22f807d02991f888c0ca84e8a58d"
+        }
+      },
+      "declares": {
+        "whpx_avx_ok": true
+      }
+    },
+    "11.1.3-pvm2": {
+      "hosts": {
+        "darwin-arm64": {
+          "asset": "pvm-qemu-11.1.3-pvm2-darwin-arm64.tar.gz",
+          "sha256": "b46945b3162bc8b4816f506c82e8093ca1f9ea6b7bbb87920d5ae87e81e662a9",
+          "size": 11723701,
+          "tree_sha256": "b74cd749a31a695260a94878204810b55b2d2b9db96a7b431e78297aac56bc2d",
+          "system_sha256": "b5487121fcd90805244e75c77e0ba68d3e498d1d62fac5322619437081c19017"
+        },
+        "linux-amd64": {
+          "asset": "pvm-qemu-11.1.3-pvm2-linux-amd64.tar.gz",
+          "sha256": "9a3b95a1cfea32d036234caf7cfddd4afeb309e8233067eb24b898e66df1f077",
+          "size": 16553672,
+          "tree_sha256": "c757d9645272a1cefafb95e4830ddd46a9f5fb28ed78404c19efe7f33bfe16c9",
+          "system_sha256": "87e41fb7a8c523d92d6d508e5b984199004330e1b50634a4cf7cd64d83e5974b"
+        },
+        "windows-amd64": {
+          "asset": "pvm-qemu-11.1.3-pvm2-windows-amd64.tar.gz",
+          "sha256": "105b3bb615815ae3d319141d9bdb585667486c43cc25bbe5b4f249c74f7be8e5",
+          "size": 21888493,
+          "tree_sha256": "52ee76cac9472d70cab95b7b3eff5b7a4585dd5d0e8f13efa3dd59fb94392362",
+          "system_sha256": "55e067d27854297baf4ee3829838dc708f61d6af69f736448eced06482b64556"
+        }
+      },
+      "declares": {
+        "virgl": true,
+        "whpx_avx_ok": true
+      }
+    },
+    "11.1.3-pvm3": {
+      "hosts": {
+        "darwin-arm64": {
+          "asset": "pvm-qemu-11.1.3-pvm3-darwin-arm64.tar.gz",
+          "sha256": "702dc9d78dd968091651cb3ddd28998f47f771037b0a24eb67b104a91d4f0d6a",
+          "size": 11722865,
+          "tree_sha256": "fb0f5e03bf36724d443924bd5d4bfcd2b89203f9f88c6cedcdce450318dba73e",
+          "system_sha256": "600626388828965e964eb793ab2a4163b0ae18dee880e6e44c7fc20267b49c63"
+        },
+        "linux-amd64": {
+          "asset": "pvm-qemu-11.1.3-pvm3-linux-amd64.tar.gz",
+          "sha256": "94bb51b5e4f85412987c095a3757de3c8278ce17b2c72a7529fbc53c4d64c553",
+          "size": 16553074,
+          "tree_sha256": "6ea6cf17419cf5bd1490f483547192070f4d0ca61c21edd1d2595bb8b20260ef",
+          "system_sha256": "accd0ab80ef2cd11a625c25e4f9da644b99cc259ced9f83f87e10eaf7f70391d"
+        },
+        "windows-amd64": {
+          "asset": "pvm-qemu-11.1.3-pvm3-windows-amd64.tar.gz",
+          "sha256": "75f3990a1713f0003eb38b00a155e2a38b013864a6ab024df7710b5e6312d1e6",
+          "size": 21887327,
+          "tree_sha256": "924bd980e34333df71b8c8aefaf75ca9adfaad5d8c22d213171482d6750434f6",
+          "system_sha256": "266919a887fae6c99e7efb75e75822082e83571e9bf68985eed3c8d4e32d9b55"
+        }
+      },
+      "declares": {
+        "ram_discard": true,
+        "virgl": true,
+        "whpx_avx_ok": true
+      }
+    }
+  },
+  "revoked": {}
+}

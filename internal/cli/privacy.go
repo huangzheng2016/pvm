@@ -206,6 +206,7 @@ func CmdDoctor(args []string) int {
 		checks = append(checks, auditCheck{item.name, status, detail})
 	}
 	checks = append(checks, windowsDoctorChecks(p)...)
+	checks = append(checks, qemuDoctorChecks(p)...)
 	checks = append(checks, auditCheck{"runtime", "skipped", "local disk snapshot; active relays and applied gateway rules are not inspected"})
 	return printAudit(os.Stdout, checks)
 }
@@ -243,7 +244,7 @@ func doctorFixSafe(p *paths.Paths) (int, error) {
 			}
 		}
 	}
-	tc, tcErr := qemu.Find(p.Runtime)
+	tc, tcErr := qemu.Resolve(p)
 	if entries, err := os.ReadDir(p.VMs); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() {

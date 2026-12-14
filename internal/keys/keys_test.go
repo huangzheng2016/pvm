@@ -3,6 +3,7 @@ package keys
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -83,6 +84,9 @@ func TestEnsurePreservesOrphanPublicKey(t *testing.T) {
 }
 
 func TestEnsureRejectsExposedPrivateKeyWithoutChangingIt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits; pvm does not check them on Windows")
+	}
 	keyPath := filepath.Join(t.TempDir(), "id_ed25519")
 	if _, err := Ensure(keyPath); err != nil {
 		t.Fatal(err)

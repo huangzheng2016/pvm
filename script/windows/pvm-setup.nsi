@@ -1,8 +1,8 @@
-; pvm-setup.nsi: per-user Windows installer for pvm, its bundled QEMU
-; runtime and the Xpra client for `pvm app`. Built by
+; pvm-setup.nsi: per-user Windows installer for PVM and the Xpra client for
+; `pvm app`. QEMU is set up afterwards with `pvm qemu`. Built by
 ; script/windows/pack-setup.sh; do not run makensis directly.
 ;
-; Required defines: VERSION, PVM_EXE, RUNTIME_DIR, XPRA_DIR, OUTFILE.
+; Required defines: VERSION, PVM_EXE, XPRA_DIR, OUTFILE.
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -22,15 +22,27 @@ ShowInstDetails show
 ShowUninstDetails show
 
 !define MUI_ABORTWARNING
-!define MUI_FINISHPAGE_TEXT "pvm ${VERSION} is installed.$\r$\n$\r$\nOpen a new terminal and run:$\r$\n  pvm create --image ubuntu:26.04 --name dev1 --user dev"
+!define MUI_FINISHPAGE_TEXT "pvm ${VERSION} is installed.$\r$\n$\r$\nPVM needs QEMU to run VMs. Open a new terminal and run:$\r$\n  pvm qemu install$\r$\n  pvm create --image ubuntu:26.04 --name dev1 --user dev"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "PVM and the Xpra client will be removed. Your VMs and the QEMU builds pvm installed stay under ~/.pvm; the builds are in ~/.pvm\runtime\qemu\builds, which you can delete afterwards if you no longer need them."
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-Var RuntimeRoot
+Var PvmHome
+
+; The MSI installs into the same folder; mixing the two leaves two entries
+; in Apps, and removing either one breaks the other.
+Function .onInit
+  ReadRegStr $0 HKCU "Software\pvm\msi" "PvmHome"
+  ${If} $0 != ""
+    MessageBox MB_ICONSTOP "pvm was installed with the .msi installer. Uninstall it in Settings > Apps first (your VMs are kept), then run this setup again, or update with the .msi." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+FunctionEnd
 
 ; Files under a running daemon or VM cannot be replaced. pvm-running.ps1
 ; finds them by path; interactively it offers to stop the daemon (which stops
@@ -44,10 +56,10 @@ Function ${un}EnsureStopped
     StrCpy $3 "check"
   ${EndIf}
   DetailPrint "Checking for a running pvm..."
-  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\pvm-running.ps1" -InstallDir "$INSTDIR" -RuntimeDir "$RuntimeRoot\x86_64" -Mode $3'
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\pvm-running.ps1" -InstallDir "$INSTDIR" -PvmHome "$PvmHome" -Mode $3'
   Pop $1
   ${If} $1 != 0
-    Abort "pvm or its VMs are still running; run 'pvm daemon stop' and start setup again"
+    Abort "PVM or its VMs are still running; run 'pvm daemon stop' and start setup again"
   ${EndIf}
 FunctionEnd
 !macroend
@@ -89,15 +101,14 @@ FunctionEnd
 !macroend
 
 Section "pvm"
-  ReadEnvStr $RuntimeRoot PVM_HOME
-  ${If} $RuntimeRoot == ""
-    StrCpy $RuntimeRoot "$PROFILE\.pvm"
+  ReadEnvStr $PvmHome PVM_HOME
+  ${If} $PvmHome == ""
+    StrCpy $PvmHome "$PROFILE\.pvm"
   ${EndIf}
-  StrCpy $RuntimeRoot "$RuntimeRoot\runtime\qemu"
 
   Call EnsureStopped
 
-  ; Stage both components and verify them before replacing anything.
+  ; Stage every component and verify it before replacing anything.
   DetailPrint "Staging pvm ${VERSION}..."
   SetOutPath "$INSTDIR"
   File "/oname=pvm.new.exe" "${PVM_EXE}"
@@ -112,26 +123,12 @@ Section "pvm"
     Abort "staged pvm.exe does not report version ${VERSION}"
   ${EndIf}
 
-  DetailPrint "Staging QEMU runtime..."
-  RMDir /r "$RuntimeRoot\.x86_64.new"
-  SetOutPath "$RuntimeRoot\.x86_64.new"
-  File /r "${RUNTIME_DIR}\*.*"
-  ; Leave the staged directory: Windows cannot rename a process's cwd.
-  SetOutPath "$INSTDIR"
-  nsExec::ExecToStack /OEM '"$RuntimeRoot\.x86_64.new\bin\qemu-system-x86_64.exe" --version'
-  Pop $1
-  Pop $2
-  ${If} $1 != 0
-    RMDir /r "$RuntimeRoot\.x86_64.new"
-    Delete "$INSTDIR\pvm.new.exe"
-    Abort "staged qemu-system-x86_64.exe failed to run (exit $1)"
-  ${EndIf}
-
   ; pvm looks for the Xpra client in xpra\ next to pvm.exe.
   DetailPrint "Staging Xpra client..."
   RMDir /r "$INSTDIR\.xpra.new"
   SetOutPath "$INSTDIR\.xpra.new"
   File /r "${XPRA_DIR}\*.*"
+  ; Leave the staged directory: Windows cannot rename a process's cwd.
   SetOutPath "$INSTDIR"
   nsExec::ExecToStack /OEM '"$INSTDIR\.xpra.new\Xpra_cmd.exe" --version'
   Pop $1
@@ -139,37 +136,15 @@ Section "pvm"
   ${If} $1 != 0
   ${OrIfNot} ${FileExists} "$INSTDIR\.xpra.new\Xpra.exe"
     RMDir /r "$INSTDIR\.xpra.new"
-    RMDir /r "$RuntimeRoot\.x86_64.new"
     Delete "$INSTDIR\pvm.new.exe"
     Abort "staged Xpra_cmd.exe failed to run (exit $1)"
   ${EndIf}
 
-  ; Swap the runtime, keeping the previous one until the binary is in place.
-  RMDir /r "$RuntimeRoot\.x86_64.old"
-  ${If} ${FileExists} "$RuntimeRoot\x86_64\*.*"
-    !insertmacro RenameRetry "$RuntimeRoot\x86_64" "$RuntimeRoot\.x86_64.old"
-    ${If} ${Errors}
-      RMDir /r "$RuntimeRoot\.x86_64.new"
-      Delete "$INSTDIR\pvm.new.exe"
-      Abort "cannot replace $RuntimeRoot\x86_64 (a QEMU process may still be using it)"
-    ${EndIf}
-  ${EndIf}
-  !insertmacro RenameRetry "$RuntimeRoot\.x86_64.new" "$RuntimeRoot\x86_64"
-  ${If} ${Errors}
-    Rename "$RuntimeRoot\.x86_64.old" "$RuntimeRoot\x86_64"
-    RMDir /r "$RuntimeRoot\.x86_64.new"
-    RMDir /r "$INSTDIR\.xpra.new"
-    Delete "$INSTDIR\pvm.new.exe"
-    Abort "cannot move the new runtime into $RuntimeRoot\x86_64; the previous runtime was restored"
-  ${EndIf}
-
-  ; Swap the Xpra client the same way.
+  ; Swap the Xpra client, keeping the previous one until pvm.exe is in place.
   RMDir /r "$INSTDIR\.xpra.old"
   ${If} ${FileExists} "$INSTDIR\xpra\*.*"
     !insertmacro RenameRetry "$INSTDIR\xpra" "$INSTDIR\.xpra.old"
     ${If} ${Errors}
-      RMDir /r "$RuntimeRoot\x86_64"
-      Rename "$RuntimeRoot\.x86_64.old" "$RuntimeRoot\x86_64"
       RMDir /r "$INSTDIR\.xpra.new"
       Delete "$INSTDIR\pvm.new.exe"
       Abort "cannot replace $INSTDIR\xpra (is an Xpra window still open?)"
@@ -179,8 +154,6 @@ Section "pvm"
   ${If} ${Errors}
     Rename "$INSTDIR\.xpra.old" "$INSTDIR\xpra"
     RMDir /r "$INSTDIR\.xpra.new"
-    RMDir /r "$RuntimeRoot\x86_64"
-    Rename "$RuntimeRoot\.x86_64.old" "$RuntimeRoot\x86_64"
     Delete "$INSTDIR\pvm.new.exe"
     Abort "cannot move the new Xpra client into $INSTDIR\xpra; the previous version was restored"
   ${EndIf}
@@ -189,8 +162,6 @@ Section "pvm"
   ${If} ${FileExists} "$INSTDIR\pvm.exe"
     !insertmacro RenameRetry "$INSTDIR\pvm.exe" "$INSTDIR\pvm.old.exe"
     ${If} ${Errors}
-      RMDir /r "$RuntimeRoot\x86_64"
-      Rename "$RuntimeRoot\.x86_64.old" "$RuntimeRoot\x86_64"
       RMDir /r "$INSTDIR\xpra"
       Rename "$INSTDIR\.xpra.old" "$INSTDIR\xpra"
       Delete "$INSTDIR\pvm.new.exe"
@@ -200,17 +171,14 @@ Section "pvm"
   !insertmacro RenameRetry "$INSTDIR\pvm.new.exe" "$INSTDIR\pvm.exe"
   ${If} ${Errors}
     Rename "$INSTDIR\pvm.old.exe" "$INSTDIR\pvm.exe"
-    RMDir /r "$RuntimeRoot\x86_64"
-    Rename "$RuntimeRoot\.x86_64.old" "$RuntimeRoot\x86_64"
     RMDir /r "$INSTDIR\xpra"
     Rename "$INSTDIR\.xpra.old" "$INSTDIR\xpra"
     Delete "$INSTDIR\pvm.new.exe"
     Abort "cannot move the new pvm.exe into place; the previous version was restored"
   ${EndIf}
   Delete "$INSTDIR\pvm.old.exe"
-  RMDir /r "$RuntimeRoot\.x86_64.old"
   RMDir /r "$INSTDIR\.xpra.old"
-  DetailPrint "Installed $INSTDIR\pvm.exe, $INSTDIR\xpra and $RuntimeRoot\x86_64"
+  DetailPrint "Installed $INSTDIR\pvm.exe and $INSTDIR\xpra"
 
   DetailPrint "Adding $INSTDIR to the user PATH..."
   !insertmacro UserPath add "$INSTDIR"
@@ -219,7 +187,9 @@ Section "pvm"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "pvm"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINST_KEY}" "RuntimeRoot" "$RuntimeRoot"
+  ; v1.4.0 recorded where it placed QEMU; this installer places none.
+  DeleteRegValue HKCU "${UNINST_KEY}" "RuntimeRoot"
+  WriteRegStr HKCU "${UNINST_KEY}" "PvmHome" "$PvmHome"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\pvm.exe"
   WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
@@ -227,16 +197,14 @@ Section "pvm"
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
-; Removes only what the installer placed: VM disks, keys and config under
-; ~/.pvm are user data and stay.
+; Removes only what the installer placed. VM disks, keys, config and the QEMU builds under ~/.pvm
+; stay: kept VMs and their snapshots are bound to those builds.
 Section "Uninstall"
-  ReadRegStr $RuntimeRoot HKCU "${UNINST_KEY}" "RuntimeRoot"
-  Call un.EnsureStopped
-
-  ${If} $RuntimeRoot != ""
-    RMDir /r "$RuntimeRoot\x86_64"
-    RMDir "$RuntimeRoot"
+  ReadRegStr $PvmHome HKCU "${UNINST_KEY}" "PvmHome"
+  ${If} $PvmHome == ""
+    Abort "the pvm data folder is not recorded; run the pvm installer again, then uninstall"
   ${EndIf}
+  Call un.EnsureStopped
 
   !insertmacro UserPath remove "$INSTDIR"
 
@@ -245,5 +213,5 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINST_KEY}"
-  DetailPrint "VM data under ~/.pvm was kept; delete it manually if no longer needed."
+  DetailPrint "VM data and QEMU builds under $PvmHome were kept; the builds are in $PvmHome\runtime\qemu\builds. Delete them manually if no longer needed."
 SectionEnd

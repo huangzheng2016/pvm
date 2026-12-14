@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ func testCfg(accel Accel) *VMConfig {
 func joined(args []string) string { return strings.Join(args, " ") }
 
 func TestBuildArgsDynamicMountSlots(t *testing.T) {
+	no9p(t)
 	cfg := testCfg(AccelHVF)
 	cfg.ExtraMounts = []Mount{{Tag: "pvm2", HostPath: "/d/mounts/slot3"}}
 	args, err := BuildArgs(&Toolchain{FirmwareDir: "/fw"}, cfg)
@@ -157,13 +159,26 @@ func TestBuildArgsGPU(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(joined(args), "virtio-balloon-pci,free-page-reporting=on") {
-		t.Error("balloon on must add virtio-balloon with free-page-reporting")
+	want := "virtio-balloon-pci,free-page-reporting=on,deflate-on-oom=on"
+	if runtime.GOOS == "windows" {
+		want = "virtio-balloon-pci,free-page-reporting=off,deflate-on-oom=on"
+	}
+	if !strings.Contains(joined(args), want) {
+		t.Errorf("balloon on must add %s", want)
+	}
+	if got := balloonDevice(&Toolchain{}, "windows"); !strings.Contains(got, "free-page-reporting=off") {
+		t.Errorf("windows without ram_discard: %s", got)
+	}
+	if got := balloonDevice(&Toolchain{Declares: map[string]bool{DeclareRAMDiscard: true}}, "windows"); !strings.Contains(got, "free-page-reporting=on") {
+		t.Errorf("windows with ram_discard: %s", got)
+	}
+	if got := balloonDevice(&Toolchain{}, "linux"); !strings.Contains(got, "free-page-reporting=on") {
+		t.Errorf("linux: %s", got)
 	}
 }
 
 func TestAccelArgsAndFallback(t *testing.T) {
-	if got := AccelTCG.Args(); !strings.Contains(joined(got), "thread=multi") {
+	if got := (CPUProfile{Accel: AccelTCG}).Args("", false); !strings.Contains(joined(got), "thread=multi") {
 		t.Errorf("tcg args: %v", got)
 	}
 	if fb, ok := AccelHVF.Fallback(); !ok || fb != AccelTCG {
@@ -177,6 +192,9 @@ func TestAccelArgsAndFallback(t *testing.T) {
 	}
 	if !socketBindFailed(errors.New("qemu exited early: exit status 1\n-chardev socket,id=ser0,host=127.0.0.1,port=54659: Failed to bind socket: Input/output error")) {
 		t.Fatal("a socket bind failure would fall back to another accelerator")
+	}
+	if !socketBindFailed(errors.New("qemu exited early: exit status 1\n-netdev user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:10022-:22: Could not set up host forwarding rule 'tcp:127.0.0.1:10022-:22'")) {
+		t.Fatal("a busy host forward port would fall back to another accelerator")
 	}
 	if socketBindFailed(errors.New("WHPX: No accelerator found")) {
 		t.Fatal("an accelerator failure counted as a socket bind failure")
@@ -277,14 +295,15 @@ func TestBuildArgsCommaPathsWithQEMU(t *testing.T) {
 	if err != nil {
 		t.Skip("qemu-img unavailable")
 	}
-	tc, err := lookup(system, img)
-	if err != nil {
-		t.Fatal(err)
+	fw := filepath.Join(filepath.Dir(system), "..", "share", "qemu")
+	if _, err := os.Stat(fw); err != nil {
+		fw = ""
 	}
+	tc := &Toolchain{System: system, Img: img, FirmwareDir: fw}
 	if native.Arch == "arm64" && tc.FirmwareDir == "" {
 		t.Skip("UEFI firmware unavailable")
 	}
-	dir, err := os.MkdirTemp("/tmp", "pvm,qemu")
+	dir, err := os.MkdirTemp(shortTemp(), "pvm,qemu")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +435,7 @@ func TestBuildArgsRejectsLongUnixSockets(t *testing.T) {
 
 func TestBuildArgsTCPEndpointsAndWHPX(t *testing.T) {
 	cfg := testCfg(AccelWHPX)
-	cfg.GuestKernelArgs = AccelWHPX.GuestKernelArgs()
+	cfg.GuestKernelArgs = (CPUProfile{Accel: AccelWHPX}).KernelArgs()
 	cfg.QMPSock = "tcp:127.0.0.1:45001"
 	cfg.SerialSock = "tcp:127.0.0.1:45002"
 	cfg.AgentSock = "tcp:127.0.0.1:45003"
@@ -449,5 +468,56 @@ func TestBuildArgsWHPXWithoutNoxsaveKeepsQemu64(t *testing.T) {
 	j := joined(args)
 	if !strings.Contains(j, "-cpu qemu64") || strings.Contains(j, "-cpu host") {
 		t.Fatalf("guest without noxsave must keep qemu64: %s", j)
+	}
+}
+
+// no9p skips a test on Windows: Windows QEMU has no virtio-9p.
+func no9p(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows QEMU has no virtio-9p")
+	}
+}
+
+func TestBuildArgsVirgl(t *testing.T) {
+	cfg := testCfg(AccelHVF)
+	cfg.GPU = true
+	args, err := BuildArgs(&Toolchain{FirmwareDir: "/fw"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := joined(args); !strings.Contains(s, "-display none") || strings.Contains(s, "egl-headless") || strings.Contains(s, VirglDevice) {
+		t.Errorf("without virgl: %s", s)
+	}
+	cfg.Virgl = true
+	args, err = BuildArgs(&Toolchain{FirmwareDir: "/fw", Caps: Caps{Virgl: true}, Declares: map[string]bool{DeclareVirgl: true}}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := joined(args)
+	if !strings.Contains(s, "-display egl-headless") || !strings.Contains(s, "-device "+VirglDevice) {
+		t.Errorf("virgl must use egl-headless and %s: %s", VirglDevice, s)
+	}
+	if strings.Contains(s, "-display none") || strings.Contains(s, "virtio-gpu-pci") {
+		t.Errorf("virgl replaces the plain display and GPU: %s", s)
+	}
+}
+
+func TestHasVirgl(t *testing.T) {
+	for _, tc := range []struct {
+		declared, probed, want bool
+	}{{true, true, true}, {true, false, false}, {false, true, false}, {false, false, false}} {
+		tcn := &Toolchain{Caps: Caps{Virgl: tc.probed}, Declares: map[string]bool{DeclareVirgl: tc.declared}}
+		if got := tcn.HasVirgl(); got != tc.want {
+			t.Errorf("declared %v probed %v: HasVirgl %v, want %v", tc.declared, tc.probed, got, tc.want)
+		}
+	}
+}
+
+func TestBuildArgsRefusesVirglWithoutIt(t *testing.T) {
+	cfg := testCfg(AccelHVF)
+	cfg.Virgl = true
+	if _, err := BuildArgs(&Toolchain{FirmwareDir: "/fw"}, cfg); err == nil || !strings.Contains(err.Error(), "--no-virgl") {
+		t.Fatalf("virgl on a build without it must be refused: %v", err)
 	}
 }

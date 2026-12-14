@@ -13,6 +13,7 @@ import (
 )
 
 func TestResizeUsesActualDiskAndRecoversMetadataFailure(t *testing.T) {
+	needsShell(t)
 	s, spec, _ := newMountTestServer(t)
 	spec.DiskGB = 10
 	if err := spec.Save(s.P); err != nil {

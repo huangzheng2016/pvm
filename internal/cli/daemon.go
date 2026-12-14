@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -96,26 +97,26 @@ func CmdDaemon(args []string) int {
 		fmt.Println("daemon stopped")
 		return 0
 	case "restart":
-		os.Remove(p.DaemonStopMark())
-		c := daemon.NewClient(p)
-		if c.Healthy() {
-			if err := c.Post("/v1/shutdown?restore=1", nil, nil); err != nil {
-				return fatalf("shutdown: %v", err)
+		restore, code := restartDaemon(p)
+		if code != 0 || len(restore) == 0 {
+			if code == 0 {
+				fmt.Println("daemon restarted")
 			}
-			for i := 0; i < 900 && c.Healthy(); i++ {
-				if i > 0 && i%50 == 0 {
-					fmt.Printf("  waiting for old daemon to stop (%ds)\n", i/5)
-				}
-				time.Sleep(200 * time.Millisecond)
-			}
-			if c.Healthy() {
-				return fatalf("old daemon is still running after 180s; refusing to start a second one")
+			return code
+		}
+		// The new daemon brings these back on its own; waiting on each
+		// keeps restart from returning before they are ready.
+		fmt.Printf("daemon restarted; waiting for %s to come back\n", strings.Join(restore, ", "))
+		var failed []string
+		for _, name := range restore {
+			if CmdStart([]string{name}) != 0 {
+				failed = append(failed, name)
 			}
 		}
-		if _, err := daemon.Ensure(p); err != nil {
-			return fatalf("%v", err)
+		if len(failed) != 0 {
+			return fatalf("daemon restarted, but %s did not come back; run `pvm start %s`", strings.Join(failed, ", "), failed[0])
 		}
-		fmt.Println("daemon restarted")
+		fmt.Println("daemon restarted; running vms are back")
 		return 0
 	case "status":
 		c := daemon.NewClient(p)
@@ -134,8 +135,10 @@ func CmdDaemon(args []string) int {
 			st["running"] = true
 			return failErr(writeJSONOut(map[string]any{"status": "completed", "data": st}))
 		}
-		fmt.Printf("daemon: running\n  pid:     %v\n  version: %v\n  ready:   %v\n  uptime:  %v\n  accel:   %v\n  qemu:    %v (bundled=%v)\n  vms:     %v (%v running)\n",
-			st["pid"], st["version"], st["ready"], st["uptime"], st["accel"], st["qemu"], st["bundled"], st["vms"], st["running"])
+		fmt.Printf("daemon: running\n  pid:     %v\n  version: %v\n  ready:   %v\n  uptime:  %v\n",
+			st["pid"], st["version"], st["ready"], st["uptime"])
+		printDaemonQEMU(st)
+		fmt.Printf("  vms:     %v (%v running)\n", st["vms"], st["running"])
 		if n, _ := st["tcg_fallback"].(float64); n > 0 {
 			hint := "on macOS a reboot usually restores it"
 			if runtime.GOOS == "windows" {
@@ -178,19 +181,108 @@ func daemonRun(p *paths.Paths) int {
 		return fatalf("assets: %v", err)
 	}
 
-	tc, err := qemu.Find(p.Runtime)
-	if err != nil {
-		return fatalf("%v", err)
-	}
-	accel := qemu.Detect(tc, runtime.GOOS)
 	clusters, err := cluster.LoadStore(p.Clusters)
 	if err != nil {
 		return fatalf("clusters: %v", err)
 	}
-	srv := daemon.NewServer(p, cfg, tc, accel, clusters)
-	fmt.Fprintf(os.Stderr, "pvm daemon: qemu=%s accel=%s sock=%s\n", tc.System, accel, p.DaemonSock())
+	// The daemon runs without a usable QEMU: it resolves the selected
+	// build at each VM start and reports what blocks it.
+	srv := daemon.NewServer(p, cfg, nil, "", clusters)
+	fmt.Fprintf(os.Stderr, "pvm daemon: sock=%s\n", p.DaemonSock())
 	if err := daemon.Run(p, srv); err != nil {
 		return fatalf("daemon: %v", err)
 	}
 	return 0
+}
+
+// printDaemonQEMU prints the daemon's QEMU build, or what blocks VMs.
+func printDaemonQEMU(st map[string]any) {
+	b, hasBuild := st["qemu_build"].(map[string]any)
+	problems, _ := st["qemu_problems"].([]any)
+	switch {
+	case hasBuild:
+		fmt.Printf("  accel:   %v", st["accel"])
+		if forced, _ := st["accel_forced"].(bool); forced {
+			fmt.Print(" (forced by PVM_QEMU_ACCEL)")
+		}
+		fmt.Printf("\n  qemu:    %v %v\n", b["label"], b["path"])
+	case len(problems) > 0:
+		fmt.Printf("  qemu:    none usable: %v\n", problems[0])
+	default:
+		fmt.Printf("  qemu:    %v\n  note:    the running daemon is pvm %v, older than this pvm; restart it: pvm daemon restart\n", st["qemu"], st["version"])
+	}
+	if builds, ok := st["qemu_builds"].([]any); ok {
+		for _, b := range builds {
+			m, ok := b.(map[string]any)
+			if !ok {
+				continue
+			}
+			vms := []string{}
+			if list, ok := m["vms"].([]any); ok {
+				for _, v := range list {
+					vms = append(vms, fmt.Sprint(v))
+				}
+			}
+			if problem, ok := m["problem"]; ok {
+				fmt.Printf("  pinned:  %v (%s): not usable: %v\n", m["id"], strings.Join(vms, ", "), problem)
+			} else {
+				fmt.Printf("  pinned:  %v (%s): %v\n", m["id"], strings.Join(vms, ", "), m["label"])
+			}
+		}
+	}
+	if changed, ok := st["qemu_changed"].([]any); ok {
+		for _, c := range changed {
+			if m, ok := c.(map[string]any); ok {
+				fmt.Printf("  note:    %v still runs on %v until it restarts\n", m["vm"], m["build"])
+			}
+		}
+	}
+	if blocked, ok := st["blocked_clusters"].([]any); ok {
+		for _, b := range blocked {
+			if m, ok := b.(map[string]any); ok {
+				fmt.Printf("  note:    cluster %v is blocked: %v\n", m["cluster"], m["reason"])
+			}
+		}
+	}
+}
+
+// restartDaemon stops the daemon so that the next one restores its running
+// VMs, starts the next one, and returns the user VMs it will restore.
+func restartDaemon(p *paths.Paths) ([]string, int) {
+	os.Remove(p.DaemonStopMark())
+	c := daemon.NewClient(p)
+	var restore []string
+	if c.Healthy() {
+		var err error
+		if restore, err = runningUserVMs(c); err != nil {
+			return nil, fatalf("list vms: %v", err)
+		}
+		if err := c.Post("/v1/shutdown?restore=1", nil, nil); err != nil {
+			return nil, fatalf("shutdown: %v", err)
+		}
+		for i := 0; i < 900 && c.Healthy(); i++ {
+			if i > 0 && i%50 == 0 {
+				fmt.Printf("  waiting for old daemon to stop (%ds)\n", i/5)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		if c.Healthy() {
+			return nil, fatalf("old daemon is still running after 180s; refusing to start a second one")
+		}
+	}
+	if _, err := daemon.Ensure(p); err != nil {
+		return nil, fatalf("%v", err)
+	}
+	return restore, 0
+}
+
+// restartDaemonOnly restarts the daemon without waiting for its VMs, for
+// callers that start each VM themselves.
+func restartDaemonOnly() int {
+	p, err := mustPaths()
+	if err != nil {
+		return fatalf("%v", err)
+	}
+	_, code := restartDaemon(p)
+	return code
 }

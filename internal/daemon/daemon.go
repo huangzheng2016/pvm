@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,10 +37,16 @@ import (
 )
 
 type Server struct {
-	P     *paths.Paths
-	Cfg   *config.Config
+	P   *paths.Paths
+	Cfg *config.Config
+	// TC and Accel fix the toolchain (tests). In the daemon they are nil,
+	// and each use resolves the selected QEMU build through qsel.
 	TC    *qemu.Toolchain
 	Accel qemu.Accel
+	qsel  qemuSelect
+
+	blockedMu sync.Mutex
+	blocked   map[int]string // cluster id -> why it waits for a usable QEMU
 
 	Clusters *cluster.Store
 	relays   *relaySet
@@ -116,10 +124,22 @@ type vmInfo struct {
 	GatewayUser       string       `json:"gw_user,omitempty"`
 	GatewaySSHKeyName string       `json:"gw_ssh_key_name,omitempty"`
 	Ready             bool         `json:"ready,omitempty"`
+	Stage             *lastStage   `json:"stage,omitempty"`
 	ProvisionState    string       `json:"provision_state,omitempty"`
 	LastError         string       `json:"last_error,omitempty"`
 	JobID             string       `json:"job_id,omitempty"`
 	Stages            []StageEvent `json:"stages,omitempty"`
+	// RunningQEMU is the build a running VM's qemu was started with; it
+	// keeps it until the VM restarts, whatever the default is now.
+	RunningQEMU *qemu.BuildIdentity `json:"running_qemu,omitempty"`
+}
+
+type lastStage struct {
+	Stage  string `json:"stage"`
+	Detail string `json:"detail,omitempty"`
+	// Since is when the VM entered this stage, so a list can show how
+	// long a slow step such as cloud-init has been running.
+	Since time.Time `json:"since,omitempty"`
 }
 
 func NewServer(p *paths.Paths, cfg *config.Config, tc *qemu.Toolchain, accel qemu.Accel, clusters *cluster.Store) *Server {
@@ -211,13 +231,19 @@ func (s *Server) instance(spec *vm.Spec) *qemu.Instance {
 	if spec.Role != "gateway" && spec.ClusterID > 0 {
 		linkSock = s.Clusters.LinkSock(spec.ClusterID, spec.Name)
 	}
-	cfg := spec.QEMUConfig(s.P, s.Accel, linkSock)
+	tc, accel, err := s.qemuFor(spec)
+	cfg := spec.QEMUConfig(s.P, accel, linkSock)
+	if err == nil {
+		cfg.CPU, err = s.cpuProfile(spec, tc, accel)
+	}
 	vmDir := s.P.VMDir(spec.Name)
 	cfg.DiskPath = qemu.ActiveDisk(vmDir, cfg.DiskPath)
+	// Inspecting and stopping a VM needs no QEMU; starting one returns err.
 	return &qemu.Instance{
-		Cfg:       cfg,
-		StatePath: filepath.Join(vmDir, "run.json"),
-		Toolchain: s.TC,
+		Cfg:          cfg,
+		StatePath:    filepath.Join(vmDir, "run.json"),
+		Toolchain:    tc,
+		ToolchainErr: err,
 	}
 }
 
@@ -312,6 +338,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /v1/vms/{name}/stop", s.handleStop)
 	mux.HandleFunc("POST /v1/vms/{name}/clone", s.handleClone)
 	mux.HandleFunc("POST /v1/vms/{name}/resize", s.handleResize)
+	mux.HandleFunc("POST /v1/vms/{name}/qemu", s.handleVMQEMU)
 	mux.HandleFunc("POST /v1/vms/{name}/compact", s.handleCompact)
 	mux.HandleFunc("POST /v1/vms/{name}/snapshot", s.handleSnapshotCreate)
 	mux.HandleFunc("GET /v1/vms/{name}/snapshot", s.handleSnapshotGet)
@@ -374,31 +401,97 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
+	tc, accel, qerr := s.qemu()
 	running, tcgFallback := 0, 0
+	changed := []map[string]any{}
+	// The builds VMs are pinned to; the default's VMs are listed under "".
+	pinned := map[string][]string{}
 	for _, sp := range specs {
+		if sp.QEMUBuild != "" {
+			pinned[sp.QEMUBuild] = append(pinned[sp.QEMUBuild], sp.Name)
+		}
+		vtc, vaccel, _ := s.qemuFor(sp)
 		if st, err := s.instance(sp).Running(); err != nil {
 			writeErr(w, 500, fmt.Errorf("inspect VM %s: %w", sp.Name, err))
 			return
 		} else if st != nil {
 			running++
-			if st.Accel != "" && st.Accel != s.Accel {
+			if vaccel != "" && st.Accel != "" && st.Accel != vaccel {
 				tcgFallback++
+			}
+			if vtc != nil && st.QEMUBuild != nil && !st.QEMUBuild.Same(vtc.Build) {
+				changed = append(changed, map[string]any{"vm": sp.Name, "build": st.QEMUBuild.String()})
 			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{
+	builds := []map[string]any{}
+	for _, id := range slices.Sorted(maps.Keys(pinned)) {
+		entry := map[string]any{"id": id, "vms": pinned[id]}
+		if btc, baccel, err := s.qemuBuild(id); err != nil {
+			entry["problem"] = err.Error()
+		} else {
+			entry["label"], entry["accel"] = buildString(btc), baccel
+		}
+		builds = append(builds, entry)
+	}
+	// The QEMU fields are named differently from v1.3.x's "qemu" and
+	// "bundled", so a CLI and daemon of different versions fail visibly.
+	status := map[string]any{
+		"blocked_clusters": s.blockedClusters(),
+		"qemu_changed":     changed,
+		"qemu_builds":      builds,
+		"qemu_problems":    []string{},
+		"accel_forced":     os.Getenv("PVM_QEMU_ACCEL") != "",
+	}
+	if qerr != nil {
+		status["qemu_problems"] = []string{qerr.Error()}
+	} else if b := tc.Build; b != nil {
+		status["qemu_build"] = map[string]any{"default": b.ID, "source": b.Source, "channel": b.Channel, "version": b.Version, "label": b.Label(), "path": tc.System, "accel": accel}
+	}
+	for k, v := range map[string]any{
 		"version":      buildinfo.Version,
 		"ready":        s.ready.Load(),
 		"pid":          os.Getpid(),
 		"uptime":       time.Since(s.started).Round(time.Second).String(),
 		"vms":          len(specs),
 		"running":      running,
-		"accel":        s.Accel,
+		"accel":        accel,
 		"tcg_fallback": tcgFallback,
-		"qemu":         s.TC.System,
-		"bundled":      s.TC.Bundled,
 		"clusters":     s.clusterStatuses(),
-	})
+	} {
+		status[k] = v
+	}
+	writeJSON(w, 200, status)
+}
+
+func (s *Server) setBlocked(id int, why string) {
+	s.blockedMu.Lock()
+	defer s.blockedMu.Unlock()
+	if why == "" {
+		delete(s.blocked, id)
+		return
+	}
+	if s.blocked == nil {
+		s.blocked = map[int]string{}
+	}
+	s.blocked[id] = why
+}
+
+func (s *Server) hasBlockedClusters() bool {
+	s.blockedMu.Lock()
+	defer s.blockedMu.Unlock()
+	return len(s.blocked) > 0
+}
+
+// blockedClusters lists the clusters waiting for a usable QEMU.
+func (s *Server) blockedClusters() []map[string]any {
+	s.blockedMu.Lock()
+	defer s.blockedMu.Unlock()
+	out := []map[string]any{}
+	for id, why := range s.blocked {
+		out = append(out, map[string]any{"cluster": id, "reason": why})
+	}
+	return out
 }
 
 func (s *Server) buildVMInfo(sp *vm.Spec) (vmInfo, error) {
@@ -418,6 +511,16 @@ func (s *Server) buildVMInfo(sp *vm.Spec) (vmInfo, error) {
 		info.Running = true
 		info.PID = st.PID
 		info.Uptime = time.Since(st.Started).Round(time.Second).String()
+		info.RunningQEMU = st.QEMUBuild
+	}
+	events := s.stages(sp.Name)
+	info.Ready = info.Running && !sp.IdentityReset && stagesReady(events)
+	if n := len(events); n > 0 {
+		since := events[n-1].At
+		for i := n - 2; i >= 0 && events[i].Stage == events[n-1].Stage; i-- {
+			since = events[i].At
+		}
+		info.Stage = &lastStage{Stage: events[n-1].Stage, Detail: events[n-1].Detail, Since: since}
 	}
 	return info, nil
 }
@@ -456,7 +559,6 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info.Stages = s.stages(spec.Name)
-	info.Ready = info.Running && !info.Spec.IdentityReset && s.vmReady(spec.Name)
 	st := s.getVMStatus(spec.Name)
 	info.ProvisionState = st.ProvisionState
 	info.LastError = st.LastError
@@ -485,6 +587,10 @@ type createRequest struct {
 	SmbiosSpoof bool   `json:"smbios_spoof,omitempty"`
 	NoGolden    bool   `json:"no_golden,omitempty"`
 	ShareMode   string `json:"share_mode,omitempty"`
+	// QEMUBuild pins the VM to a registered build; empty follows the default.
+	QEMUBuild string `json:"qemu_build,omitempty"`
+	// Virgl gives the VM a virgl GPU; the build must declare virgl.
+	Virgl bool `json:"virgl,omitempty"`
 }
 
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -532,8 +638,8 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Errorf("cpus %d out of range [1,%d]", req.CPUs, maxCPUs))
 		return
 	}
-	if req.MemMB < 128 || req.MemMB > 1048576 {
-		writeErr(w, 400, fmt.Errorf("mem_mb %d out of range [128,1048576]", req.MemMB))
+	if err := checkMemMB(req.MemMB, hostMemMB()); err != nil {
+		writeErr(w, 400, err)
 		return
 	}
 	if req.DiskGB < 1 || req.DiskGB > 4096 {
@@ -567,9 +673,28 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	base := filepath.Join(s.P.Images, fmt.Sprintf("%s-%s.qcow2", imageFileStem(req.Image), native.Arch))
 	goldenVer := 0
-	kernelArgs := s.Accel.GuestKernelArgs()
-	// a base image has never booted with the args; neither has a golden
-	// image sealed without them
+	pin := &vm.Spec{Name: req.Name, QEMUBuild: req.QEMUBuild}
+	if req.QEMUBuild != "" && !validBuildID(req.QEMUBuild) {
+		writeErr(w, 400, fmt.Errorf("invalid QEMU build %q (want a pvm-qemu tag or official)", req.QEMUBuild))
+		return
+	}
+	tc, accel, err := s.qemuFor(pin)
+	if err != nil {
+		writeErr(w, 409, err)
+		return
+	}
+	prof, err := s.cpuProfile(pin, tc, accel)
+	if err != nil {
+		writeErr(w, 500, err)
+		return
+	}
+	if err := checkVirglRequest(req.Virgl, tc); err != nil {
+		writeErr(w, 409, err)
+		return
+	}
+	kernelArgs := prof.KernelArgs()
+	// a base image has never booted with the args; a golden image boots
+	// with those it was sealed with, which may not be these
 	argsPending := kernelArgs != ""
 	if distro, version, ok := strings.Cut(req.Image, ":"); ok && !req.NoGolden {
 		g, err := image.LatestGolden(s.P.Images, distro, version)
@@ -580,7 +705,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		if g != nil {
 			base = filepath.Join(image.GoldenDir(s.P.Images), g.File)
 			goldenVer = g.Version
-			argsPending = argsPending && !g.HasKernelArgs(kernelArgs)
+			argsPending = !g.BootsWith(kernelArgs)
 		}
 	}
 	if _, err := os.Stat(base); err != nil {
@@ -610,9 +735,10 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		TZ: req.TZ, Locale: req.Locale,
 		GitEmail: req.GitEmail, GitName: req.GitName,
 		SmbiosSpoof: req.SmbiosSpoof, ShareMode: req.ShareMode,
+		QEMUBuild: req.QEMUBuild, Virgl: req.Virgl,
 	}
 	createStart := time.Now()
-	if err := vm.Create(s.P, s.TC, spec); err != nil {
+	if err := vm.Create(s.P, tc, spec); err != nil {
 		if lerr := s.removeVMMember(cl.ID, req.Name); lerr != nil {
 			writeErr(w, 500, fmt.Errorf("create failed (%v) and membership cleanup is incomplete (%v); retry the same create to finish", err, lerr))
 			return
@@ -727,6 +853,9 @@ func (s *Server) startVM(ctx context.Context, spec *vm.Spec) (*qemu.Instance, *q
 	if err := s.prepareClusterStart(ctx, spec); err != nil {
 		return nil, nil, err
 	}
+	if err := s.applyVirglNext(spec); err != nil {
+		return nil, nil, err
+	}
 	inst := s.instance(spec)
 	man, err := inst.PrepareRestore(s.P.VMDir(spec.Name))
 	if err != nil {
@@ -817,27 +946,10 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 		s.ensureAgentAsync(spec)
 	}
 	if man != nil {
-		vmDir := s.P.VMDir(spec.Name)
-		if err := inst.WaitRestored(vmDir); err != nil {
-			inst.Stop()
-			s.invalidateAgent(spec.Name)
-			s.resetStages(spec.Name)
-			s.stage(spec.Name, "failed", "snapshot restore failed; retry pvm start after inspecting the error")
-			writeErr(w, 500, fmt.Errorf("restore failed, vm stopped: %w", err))
+		if err := s.finishRestore(spec, inst); err != nil {
+			writeErr(w, 500, err)
 			return
 		}
-		// Shares were hot-unplugged before the snapshot and re-attached
-		// after the restore; remount them (ssh needs a moment after
-		// resume).
-		go func() {
-			for i := 0; i < 15; i++ {
-				if err := s.sshGuest(spec, "sudo mount -a"); err == nil {
-					return
-				}
-				time.Sleep(2 * time.Second)
-			}
-			log.Printf("restore %s: remount of 9p shares failed", spec.Name)
-		}()
 		writeJSON(w, 200, map[string]any{"started": spec.Name, "restored": man.CreatedAt})
 		return
 	}
@@ -865,6 +977,10 @@ func (s *Server) handleSnapshotCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if spec.Virgl {
+		writeErr(w, 409, fmt.Errorf("%s: %w", name, qemu.ErrVirglSnapshot))
+		return
+	}
 	if err := qemu.CheckSnapshotCreate(s.P.VMDir(name)); err != nil {
 		writeErr(w, 409, err)
 		return
@@ -1140,11 +1256,21 @@ func (s *Server) recoverClustersOnce() bool {
 	for _, cl := range s.Clusters.List() {
 		s.updateClusterStatus(cl.ID, func(cs *ClusterStatus) { cs.GatewayRunning = false; cs.GatewayAgentReady = false })
 		if _, err := s.ensureCluster(cl.ID); err != nil {
+			// Without a usable QEMU the gateway cannot start. The cluster
+			// waits (nothing forwards its traffic, so its VMs stay cut
+			// off) without making the daemon unready: pvm ls, rm and
+			// pvm qemu still work, and the watcher retries.
+			if qemu.IsUnusable(err) {
+				s.setBlocked(cl.ID, err.Error())
+				log.Printf("recover cluster %d: blocked: %v", cl.ID, err)
+				continue
+			}
 			healthy = false
 			s.markClusterError(cl.ID, err)
 			log.Printf("recover cluster %d: %v", cl.ID, err)
 			continue
 		}
+		s.setBlocked(cl.ID, "")
 		s.updateClusterStatus(cl.ID, func(cs *ClusterStatus) { cs.GatewayRunning = true })
 		// Restore relays from the CURRENT store inside mapMu: a snapshot
 		// taken earlier could rebind a port whose map was just removed,
@@ -1209,6 +1335,32 @@ func (s *Server) recoverClustersOnce() bool {
 	return healthy
 }
 
+// finishRestore resumes a VM that startVM began restoring from its RAM
+// snapshot. Without it the guest stays paused after the incoming
+// migration. On failure the VM is stopped and marked failed.
+func (s *Server) finishRestore(spec *vm.Spec, inst *qemu.Instance) error {
+	if err := inst.WaitRestored(s.P.VMDir(spec.Name)); err != nil {
+		inst.Stop()
+		s.invalidateAgent(spec.Name)
+		s.resetStages(spec.Name)
+		s.stage(spec.Name, "failed", "snapshot restore failed; retry pvm start after inspecting the error")
+		return fmt.Errorf("restore failed, vm stopped: %w", err)
+	}
+	// Shares were hot-unplugged before the snapshot and re-attached
+	// after the restore; remount them (ssh needs a moment after
+	// resume).
+	go func() {
+		for i := 0; i < 15; i++ {
+			if err := s.sshGuest(spec, "sudo mount -a"); err == nil {
+				return
+			}
+			time.Sleep(2 * time.Second)
+		}
+		log.Printf("restore %s: remount of 9p shares failed", spec.Name)
+	}()
+	return nil
+}
+
 // restoreDesiredVM restarts a VM that was running before a daemon restart
 // (with restore=1) or a host reboot.
 func (s *Server) restoreDesiredVM(spec *vm.Spec) {
@@ -1226,10 +1378,18 @@ func (s *Server) restoreDesiredVM(spec *vm.Spec) {
 	s.resetStages(fresh.Name)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	if _, _, err := s.startVM(ctx, fresh); err != nil {
+	inst, man, err := s.startVM(ctx, fresh)
+	if err != nil {
 		log.Printf("auto-restore VM %s: %v", fresh.Name, err)
 		s.stage(fresh.Name, "failed", fmt.Sprintf("auto-restore failed: %v; run `pvm start %s`", err, fresh.Name))
 		return
+	}
+	if man != nil {
+		if err := s.finishRestore(fresh, inst); err != nil {
+			log.Printf("auto-restore VM %s: %v", fresh.Name, err)
+			s.stage(fresh.Name, "failed", fmt.Sprintf("auto-restore failed: %v; run `pvm start %s`", err, fresh.Name))
+			return
+		}
 	}
 	if fresh.IdentityReset {
 		s.maybeIdentityReset(fresh)
@@ -1313,6 +1473,7 @@ func Run(p *paths.Paths, srv *Server) error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- httpSrv.Serve(ln) }()
 	go srv.recoverClusters(serveCtx)
+	go srv.watchQEMU(serveCtx.Done())
 	go srv.runAdmissionLoop(serveCtx)
 	wsMountsDone := make(chan struct{})
 	go func() {

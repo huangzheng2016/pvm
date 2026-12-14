@@ -103,6 +103,10 @@ func (s *Server) vmReady(vmName string) bool {
 	if len(events) == 0 {
 		return s.vmStatusLocked(vmName).AgentReady
 	}
+	return stagesReady(events)
+}
+
+func stagesReady(events []StageEvent) bool {
 	for i := len(events) - 1; i >= 0; i-- {
 		switch events[i].Stage {
 		case "ready":

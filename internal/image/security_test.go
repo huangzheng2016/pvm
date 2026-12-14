@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -15,6 +16,9 @@ import (
 )
 
 func TestSSHRunnerRunScriptCombinedOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake ssh is a shell script")
+	}
 	dir := t.TempDir()
 	script := `#!/bin/sh
 cat >/dev/null
@@ -166,6 +170,9 @@ func TestPublishGoldenRollsBackCatalogFailure(t *testing.T) {
 }
 
 func TestProxyPreservesProvisionUmask(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("checks Unix umask and permission bits of a guest script")
+	}
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "run"), 0700); err != nil {
 		t.Fatal(err)

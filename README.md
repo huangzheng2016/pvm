@@ -6,16 +6,14 @@ Personal QEMU dev VMs in a single binary: create an isolated Linux development m
 
 ## Highlights
 
-- **A ready dev box in one command.** Docker, common tools, Firefox and a desktop come preinstalled. After a one-time image bake, new VMs are ready in about 30 seconds. See [Quickstart](#quickstart).
-- **All traffic through your own exit, and none without it.** Route a VM through your VPS over WireGuard, or through Cloudflare WARP with nothing to deploy. If the tunnel drops, the VM goes offline instead of leaking your host's IP. See [Fail-closed exit routing](#fail-closed-exit-routing).
-- **Split routing by domain or network.** Send some domains direct or through another exit; rules apply at once, without a restart. Import Clash/Mihomo/Surge subscriptions or share links with `pvm exit import`, including multi-hop relay chains, running as an isolated Mihomo process inside the gateway VM.
-- **Active isolation and egress checks.** `pvm check dev1` samples the real public exit IP on both the guest and gateway paths and cross-checks negative probes against gateway nftables counters. Optional per-VM admission gates (`pvm route require-check`) keep a VM offline unless a 90-second lease is renewed, and exit drift policies (`pvm exit set --ip-mode`) fail closed when an exit changes IP or region.
-- **Built for agents and scripts.** Read-only commands support `--json`, `pvm capabilities` describes the offline contract, `pvm job` tracks async provisioning with structured error codes, and `pvm dashboard` serves a read-only local status page.
-- **VM programs as native windows.** `pvm app dev1 -- gedit` or a web page opens as its own window on your desktop, while cookies, fingerprint and egress stay in the VM. Type with your own input method. See [Apps as host windows](#apps-as-host-windows).
-- **The full desktop in a browser tab.** `pvm desktop` opens the VM's own desktop, the same machine you reach over SSH. See [Browser desktop](#browser-desktop).
-- **Your project folders in the VM.** Mount a folder, keep two synced copies, or upload once and download the result. See [Workspaces](#workspaces).
-- **Snapshots in seconds and clones**, loopback port maps, and a read-only `pvm audit` of routing and DNS.
-- **Windows without administrator rights.** One installer brings pvm, QEMU and the Xpra client. See [Windows installers](#windows-installers).
+- **A dev box in one command.** Docker, common tools, Firefox and a desktop come preinstalled. After a one-time image bake, a new VM is ready in about 30 seconds.
+- **Traffic leaves only through your exit.** Route a VM through your VPS over WireGuard, Cloudflare WARP, or an imported Clash/Mihomo/Surge node. If the tunnel drops, the VM goes offline instead of using your host's connection.
+- **Split routing.** Send chosen domains or networks direct or through another exit; rules apply at once.
+- **Checks you can run.** `pvm check dev1` measures the real exit IP on the VM's path, and `pvm route require-check` keeps a VM offline until a check passes.
+- **VM programs as host windows.** `pvm app dev1 -- gedit` opens one program as its own window on your desktop; its cookies, fingerprint and traffic stay in the VM.
+- **Your project folders in the VM.** Mount a folder, keep two synced copies, or upload once and download the result.
+- **Made for scripts and agents.** `--json` output, `pvm capabilities`, `pvm job` and a read-only `pvm dashboard`.
+- **Windows without administrator rights.** One installer brings PVM and the Xpra client; `pvm qemu install` then sets up QEMU.
 
 ## Roadmap
 
@@ -40,44 +38,50 @@ pvm runs on macOS on arm64, Linux on amd64, and Windows on amd64.
 
 ### Windows
 
-1. Download `pvm_windows_amd64_setup.exe` or `pvm_windows_amd64_setup.msi` from [Releases](../../releases). Optionally verify it first: `gh attestation verify pvm_windows_amd64_setup.exe --repo huangzheng2016/pvm`.
+1. Download `pvm_windows_amd64_setup.exe` or `pvm_windows_amd64_setup.msi` from [Releases](../../releases). To verify it first: `gh attestation verify pvm_windows_amd64_setup.exe --repo huangzheng2016/pvm`.
 2. Run it. No administrator rights are needed.
-3. Open a new terminal, so the `PATH` change applies, and run `pvm doctor` to check acceleration and the backend.
+3. Open a new terminal and run `pvm qemu install`.
 
-Both installers put `pvm.exe` in `%LOCALAPPDATA%\pvm`, add it to the user `PATH`, install the Xpra client to `%LOCALAPPDATA%\pvm\xpra`, and install the QEMU runtime to `%USERPROFILE%\.pvm\runtime\qemu\x86_64`, or under `PVM_HOME` when it is set. Use one installer type per machine; `pvm upgrade` updates either.
+Both installers put `pvm.exe` in `%LOCALAPPDATA%\pvm`, add that folder to the user `PATH` and install the Xpra client. They carry no QEMU: see [QEMU](#qemu) for the two sources. Your pvm data folder is `%USERPROFILE%\.pvm`, or `PVM_HOME`.
 
-- Files in use by a running pvm or VM cannot be replaced. Interactive runs offer to stop the daemon, which also stops running VMs; silent runs (`/S`, `msiexec /qn`) refuse, so run `pvm daemon stop` first.
-- Silent MSI install: `msiexec /i pvm_windows_amd64_setup.msi /qn`. Pass `PVMHOME=D:\pvm-home` to choose the data location; upgrades and uninstalls reuse it.
-- Uninstalling from Settings > Apps removes pvm, the runtime, the Xpra client and the `PATH` entry. VM disks, keys and configuration under `~/.pvm` are kept.
+- Stay with the installer type you started with; each refuses to run over the other. To switch, uninstall in Settings > Apps first.
+- Uninstalling keeps your VMs, keys, configuration and QEMU builds under `~/.pvm`. The builds are in `~/.pvm\runtime\qemu\builds`; delete them yourself if you no longer need them.
+- pvm v1.4.0 and later no longer use the QEMU that v1.3.x and its installers bundled. After an upgrade, set QEMU up with `pvm qemu install`, and remove the old folder with `pvm qemu gc`.
 
 <details>
-<summary>Known limitations of the Windows installers</summary>
+<summary>More about the Windows installers</summary>
 
-- Installing, and uninstalling from Settings > Apps, are tested while pvm is stopped. The prompt that offers to stop a running daemon has not been tested end to end. If it does not appear, or setup still reports that pvm is running, cancel, run `pvm daemon stop`, and run setup again.
-- Stopping the daemon from setup waits for running VMs to shut down, up to about three minutes, and setup shows no progress meanwhile.
-- VMs left running without a daemon cannot be stopped by setup. Setup lists them and refuses; shut them down, then run setup again.
-- Antivirus software briefly locks freshly unpacked files. Setup retries each file move for up to 10 seconds; if the lock lasts longer, setup stops and keeps the previous version. Run setup again.
-- After `pvm upgrade`, Settings > Apps still shows the version the installer put there.
+- Files in use cannot be replaced. Interactive runs offer to stop the daemon, which also stops running VMs; silent runs (`/S`, `msiexec /qn`) refuse, so run `pvm daemon stop` first.
+- Silent MSI install: `msiexec /i pvm_windows_amd64_setup.msi /qn`. Pass `PVMHOME=D:\pvm-home` to choose the data folder; upgrades and uninstalls reuse it.
+- Uninstalling removes PVM, the Xpra client and the `PATH` entry.
+
+Known limitations:
+
+- The prompt that offers to stop a running daemon has not been tested end to end. If it does not appear, cancel, run `pvm daemon stop`, and run setup again.
+- Stopping the daemon from setup waits up to about three minutes for VMs to shut down, without showing progress.
+- Setup cannot stop VMs left running without a daemon. It lists them and refuses; shut them down first.
+- Antivirus software can briefly lock new files. Setup retries for 10 seconds, then stops and keeps the previous version.
+- After `pvm upgrade`, Settings > Apps still shows the installer's version.
 
 </details>
 
-Windows has two backends, chosen with `PVM_BACKEND` or `backend` in `~/.pvm/config.yaml`:
+Windows has two backends, set with `PVM_BACKEND` or `backend` in `~/.pvm/config.yaml`:
 
-- `native`: the Windows daemon runs Windows QEMU directly, with WHPX when Windows Hypervisor Platform is enabled. Windows QEMU has no virtio-9p, so `/share` is off; use [workspaces](#workspaces) for host folders.
-- `wsl`: commands go to `pvm` inside WSL2, with full `/share`, extra mounts and KVM where available.
-- `auto` (default): a running native daemon or native QEMU first, otherwise WSL2 when pvm is installed there.
+- `native`: Windows QEMU with WHPX. No Windows QEMU has virtio-9p, so `/share` is off; use [workspaces](#workspaces) for host folders.
+- `wsl`: commands go to `pvm` inside WSL2, with `/share`, extra mounts and KVM.
+- `auto` (default): native when a native daemon runs or a native QEMU is set up, else WSL2 when pvm is installed there, else native.
 
-Acceleration, DNS and WSL2 nested virtualization settings are in [SKILL.md](SKILL.md).
+Acceleration, DNS and WSL2 settings are in [SKILL.md](SKILL.md).
 
 ### macOS and Linux
 
-Install GitHub CLI (`gh`) and Python 3, then:
+Install GitHub CLI (`gh`), then:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/huangzheng2016/pvm/master/scripts/install.sh | sh
 ```
 
-The script installs `pvm` to `~/.local/bin` (set `INSTALL_DIR` to change it) together with the bundled QEMU runtime (set `PVM_SKIP_QEMU=1` to use the system QEMU). It checks the release checksum and its GitHub build attestation before replacing anything, and keeps the previous binary and runtime. The script also works in Git Bash on Windows, but the installers are the recommended way there.
+The script installs `pvm` to `~/.local/bin` (`INSTALL_DIR` changes it). It checks the checksum and the GitHub build attestation before replacing anything, and keeps the previous version. The attestation lookups are anonymous; when a shared address has used up GitHub's hourly limit for them, set `GH_TOKEN` to a GitHub token. Then it sets up QEMU as `PVM_QEMU` says: `project` (the default) runs `pvm qemu install -y`, `official` runs `pvm qemu use official -y` with the QEMU you installed from Homebrew or your distribution, and `none` only prints those commands. If QEMU setup fails, pvm stays installed and the script exits non-zero. It installs v1.4.0 and later; for an older `TAG`, it prints the URL of that version's own script.
 
 ### Quickstart
 
@@ -92,7 +96,7 @@ pvm exit add-warp my-warp
 pvm route dev1 --via my-warp
 ```
 
-Each VM gets a private host folder at `/share` (`~/.pvm/vms/<name>/share`) where 9p is available; `pvm mount` adds more, with the mount profiles described in [SKILL.md](SKILL.md).
+`pvm list` shows each VM as `stopped`, `starting` (with its stage), `ready` or `failed`. `pvm image default ubuntu:26.04` lets later creates leave out `--image`.
 
 ## Features
 
@@ -125,6 +129,15 @@ pvm route ls
 
 Only explicit direct and internal rules bypass the selected exit. To run your own exit, see [Deploy an exit on a VPS](#deploy-an-exit-on-a-vps).
 
+### Checks and automation
+
+- `pvm check dev1` samples the public exit IP on both the VM and gateway paths and cross-checks blocked probes against the gateway's counters.
+- `pvm route require-check dev1` keeps a VM offline until a check passes, then holds it to a 90-second lease that the daemon renews; if the daemon goes away, the VM goes offline. `pvm exit set my-exit --ip-mode static` cuts an exit whose IP or region changes.
+- `pvm route pause` and `resume` cut and restore a VM's external traffic.
+- Read-only commands take `--json`; `pvm capabilities` describes the contract offline; `pvm job` follows long operations.
+- `pvm dashboard` serves a read-only status page on loopback; `pvm diag` writes a redacted diagnostic zip.
+- `pvm audit dev1 --privacy`, `pvm doctor` and `pvm route explain dev1 example.com` inspect the local setup without network probes.
+
 ### Apps as host windows
 
 `pvm app` shows single programs or web pages from a VM as host windows through [Xpra](https://xpra.org). The host needs the Xpra 6.5 client, which the Windows installers include; the first app in a VM installs the Xpra server there from xpra.org's repository.
@@ -146,41 +159,62 @@ Clipboard and drops are off until you enable them per VM. With `--clipboard to-g
 
 ### Workspaces
 
-A workspace binds one host folder to one VM at `/workspace/<id>`. Pick a mode when you create it:
+A workspace binds a host folder to one VM at `/workspace/<id>`:
 
-- `mount`: one shared copy. Linux, macOS and WSL2 use 9p; the native Windows backend uses reverse sshfs over the existing SSH connection. Host changes raise no inotify events in the VM, so file watchers need polling (for example `CHOKIDAR_USEPOLLING=1`).
-- `sync`: a full copy on each side. `push` and `pull` move changes and stop on conflicts until you pass `--prefer host`, `--prefer vm` or `--keep-both`.
-- `copy`: upload once, work in the VM, then download the result with `clone`.
+- `mount`: one shared copy (9p, or reverse sshfs on native Windows). File watchers need polling, such as `CHOKIDAR_USEPOLLING=1`.
+- `sync`: a copy on each side; `push` and `pull` move changes and stop on conflicts.
+- `copy`: upload once, then download the result with `clone`.
 
 ```bash
 cd ~/src/web
 pvm workspace create web dev1 --mode sync
-pvm workspace ssh web 'npm install && npm test'
+pvm ssh 'npm install && npm test'
 pvm workspace pull web
-pvm workspace clone web ~/src/web-result
-pvm workspace rm web
 ```
 
-Uploads skip `.gitignore` matches and `node_modules`; a `.pvmignore` file adds or re-includes paths. pvm refuses to upload or mount (including `pvm mount`, unless `--allow-sensitive` is passed) the home directory, a file system root, its own data directory, or a tree with credentials such as `.ssh`, `.aws`, `.gitconfig`, `.npmrc` or `.env`, and `pvm workspace rm` never deletes host files. Direct-routed VMs are also kept off the host LAN and link-local addresses unless an explicit `internal` rule or `direct --cidr` rule allows them. Run `pvm diag [output.zip]` to export a redacted diagnostic bundle for troubleshooting.
+Uploads skip `.gitignore` matches and `node_modules`; `.pvmignore` adds rules. pvm refuses to share your home folder, a file system root, its own data folder, or folders with credentials such as `.ssh`, `.aws` or `.env` (`pvm mount --allow-sensitive` overrides this). `pvm workspace rm` never deletes host files. See [docs/design/workspace.md](https://github.com/BitterOrange/pvm/blob/4e14241/docs/design/workspace.md).
 
-### Windows installers
-
-Releases ship `pvm_windows_amd64_setup.exe` and `pvm_windows_amd64_setup.msi`: per-user installers that need no administrator rights and bring pvm, the bundled QEMU runtime and the Xpra client for `pvm app` in one step. They detect a running pvm before replacing files and keep your VMs on uninstall. See [Installation on Windows](#windows).
+**The VM name can be left out.** `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
 
 ### Architecture
 
-The host `pvm` binary provides the CLI and daemon, and also runs as the VPS exit agent. A separate guest binary built from `cmd/agent` carries only the guest agent, current-VM port maps and the guest skill. The daemon owns VM and cluster lifecycle; the managed gateway VM provides DNS, routing, WireGuard devices and the fail-closed kill switch. WARP registration and credentials are managed on the host without `warp-cli`, `wgcf` or extra configuration files.
+The host `pvm` binary is the CLI and the daemon, and also runs as the VPS exit agent. VMs run a separate small guest agent. A managed gateway VM provides DNS, routing, the WireGuard tunnels and the kill switch.
 
 ```text
 Control: pvm CLI -> pvm daemon -> gateway VM and dev VMs
-Data:    dev VM -> gateway VM -> WireGuard tunnel -> exit-agent on VPS or Cloudflare WARP -> Internet
+Data:    dev VM -> gateway VM -> WireGuard tunnel -> exit on VPS, Cloudflare WARP or Mihomo node -> Internet
 ```
+
+## QEMU
+
+pvm runs QEMU only from the build you select with `pvm qemu`, by absolute path. It never searches `PATH` and never switches builds on its own. There are two sources:
+
+- **Project build**: built from QEMU's signed source by [pvm-qemu](https://github.com/huangzheng2016/pvm-qemu), with the complete source in each release. pvm installs it only when its SHA-256 matches a digest pinned in the pvm release. These are not official QEMU releases.
+- **Official build**: your platform's own QEMU: Homebrew on macOS, your distribution's packages on Linux (8.2 or newer), or MSYS2 UCRT64 on Windows.
+
+```bash
+pvm qemu                    # builds, the default and the recommended pin
+pvm qemu install -y         # the recommended project build
+pvm qemu use official       # Homebrew, your distribution or MSYS2
+pvm qemu check --default    # exit 0 ok, 3 not set up, 1 failing
+pvm qemu gc -y              # remove folders left by older versions
+pvm qemu use official --vm dev1   # pin one stopped VM; "default" follows the default again
+pvm qemu use --vm dev1 --virgl    # Windows: a virgl GPU for one VM, a running one from its next start; --no-virgl removes it
+```
+
+Every build must pass version, accelerator, device, test-start and firmware checks before first use and after its binary changes; a project build whose files changed is refused. RAM snapshots restore only into the build that wrote them. The daemon runs without QEMU and picks up a new build without a restart.
+
+Each VM runs on the default build unless you pin it, with `pvm create --qemu <tag>|official` or `pvm qemu use ... --vm`. A pinned build that is missing or fails its checks stops that VM with an error; pvm never runs it on another build, and `pvm qemu rm` refuses a build a VM is pinned to.
+
+On Windows (WHPX), every VM on a build this pvm validated for it (the PERFVM column of `pvm qemu ls`: the pvm-qemu builds) is a **PerfVM**: it gets the host's CPU features, AVX among them. pvm sets the guest kernel args, checks them on a restart, and restarts the VM as a PerfVM. On other builds, such as the official one, VMs run a compatible CPU without AVX. There is no per-VM switch: a VM's build decides, so `pvm qemu use <tag>|official --vm dev1` changes it. `perfvm: off` in `~/.pvm/config.yaml` is the way out if PerfVMs misbehave on your host: every VM runs the compatible CPU from its next start. A RAM snapshot restores only into the CPU it was taken with: pvm refuses to move a VM that holds one to another build, and after `perfvm: off` its restore fails until you drop it (`pvm snapshot rm dev1`).
+
+On Windows, a VM can have a virgl GPU (off by default): `pvm create --virgl`, or `pvm qemu use --vm dev1 --virgl`, which a running VM gets at its next start. The guest's OpenGL then runs on the host's GPU, through virglrenderer and ANGLE (Direct3D 11) in QEMU, on a build that has it (the VIRGL column of `pvm qemu ls`; `11.1.3-pvm2` and later on Windows). A VM with a virgl GPU has no RAM snapshots, as QEMU cannot save its GPU state. Limits: the guest sees OpenGL 2.1.
 
 ## Supported images and hosts
 
-- Images: `ubuntu:26.04`, `ubuntu:24.04`, `debian:13`, and `debian:12`.
-- Hosts: macOS on arm64 (`darwin/arm64`), Linux on amd64 (`linux/amd64`), and Windows on amd64 (`windows/amd64` via WSL2 bridge or native QEMU/WHPX; selectable with `PVM_BACKEND=auto|wsl|native` or `backend` in `config.yaml`).
-- VMs always use the host's native architecture; cross-architecture emulation is not supported. Linux arm64 release binaries are for VPS exit agents, not for running a pvm host.
+- Images: `ubuntu:26.04`, `ubuntu:24.04`, `debian:13`, `debian:12`.
+- Hosts: macOS arm64, Linux amd64, Windows amd64 (native WHPX or WSL2).
+- VMs use the host's architecture; there is no cross-architecture emulation. Linux arm64 builds are for VPS exits only.
 
 ## Deploy an exit on a VPS
 
@@ -207,19 +241,21 @@ pvm exit client-config my-exit --output phone.conf
 
 This creates a new client key, enrolls it with the exit agent, writes the config with mode `0600`, and displays a QR code for mobile apps. Run it once per device. Standard clients support UDP only and get a full-tunnel IPv4 VPN, not pvm's gateway DNS or split-routing rules. IPv6 is not tunneled.
 
+## Upgrade
+
+`pvm upgrade` verifies the release, checks that the new version accepts your QEMU, saves a recovery point, replaces the binary, restarts the daemon and starts the VMs that were running. It never changes QEMU. `pvm upgrade --rollback` goes back; `--no-backup` keeps no copy of the old binary to go back to.
+
+Update checks are off by default; set `update_check: true` in `~/.pvm/config.yaml` to turn them on.
+
 ## Documentation
 
-- [SKILL.md](SKILL.md): Complete usage manual for agents and people; `pvm skill` prints the embedded copy.
-- [SECURITY.md](SECURITY.md): Host/guest trust boundaries, credentials, image provenance, and network verification; `pvm security` prints the embedded copy.
-- [AGENTS.md](AGENTS.md): Repository map, build and test workflow, and development rules.
-- `pvm upgrade` verifies the release, saves a recovery point, upgrades the installed binary and bundled QEMU runtime, restarts a running daemon, and attempts to restore every previously running user VM. Use `--no-restart` to replace only the binary and runtime, or `pvm upgrade --rollback` to restore the saved binary, QEMU runtime, and VM recovery plan. Pass `--no-backup` to skip keeping the previous binary and QEMU runtime once the switch succeeds (`pvm upgrade --rollback` is unavailable for that upgrade). On Windows, `--no-restart` requires no running VMs when QEMU is included; omit it so pvm can stop the daemon before replacing the runtime and restore the VM plan afterwards. Set `PVM_SKIP_QEMU=1` to upgrade only pvm.
-- `pvm audit dev1 --privacy`, `pvm doctor`, and `pvm route explain dev1 example.com` inspect local configuration without starting a daemon or making network probes; their output redacts identifying values.
-- Automatic update checks are off by default. Set `update_check: true` in `~/.pvm/config.yaml` or `PVM_UPDATE_CHECK=1` to opt in; `PVM_NO_UPDATE_CHECK=1` disables them.
-- For independently trusted image signing keys, use `pvm image fetch ubuntu:26.04 --keyring /trusted/ubuntu-cloudimage.gpg`. This requires `gpgv`; pvm does not download or trust keys automatically.
+- [SKILL.md](SKILL.md): the full manual for people and agents; `pvm skill` prints it.
+- [SECURITY.md](SECURITY.md): trust boundaries, credentials, images, QEMU and network checks; `pvm security` prints it.
+- [AGENTS.md](AGENTS.md): repository map, build and test workflow, and development rules.
 
 ## Development
 
-A full build uses Go 1.27.4 and garble v0.18.0, with both versions pinned in CI. The build uses the dedicated `cmd/agent` entry point and reproducible obfuscation settings.
+Builds use Go 1.27.5 and garble v0.18.0, both pinned in CI.
 
 ```bash
 go install mvdan.cc/garble@v0.18.0
@@ -227,16 +263,10 @@ go install mvdan.cc/garble@v0.18.0
 go test ./...
 ```
 
-On Windows, install Git for Windows, Go 1.27.4 and garble v0.18.0, then run the wrapper from PowerShell. It runs `script/build.sh` through Git Bash and writes `pvm.exe`. Bundled QEMU is not packed on Windows (`script/qemu/pack-windows-runtime.sh` builds that runtime separately), so the wrapper defaults to `PVM_PACK_QEMU=0` and the runtime already installed under `~/.pvm/runtime` keeps being used.
+- On Windows, install Git for Windows, Go and garble, then run `.\script\build.ps1` from PowerShell; it writes `pvm.exe`.
+- Do not run the full `go test ./...` on Windows: the suite is written for Unix and many tests fail there for unrelated reasons. Run targeted tests, such as `go test ./internal/qemu -run Accel`, and the full suite on Linux, macOS or WSL2.
+- No build includes QEMU. CI checks the pinned pvm-qemu builds against their releases and attestations.
 
-```powershell
-go install mvdan.cc/garble@v0.18.0
-.\script\build.ps1
-.\pvm.exe version
-```
+## License
 
-Do not run the full `go test ./...` on a Windows host. The test suite is written for Unix (file permission bits, paths such as `/tmp`, symlinks, and tools like `ip`, `gh` and `bash`), so many tests fail there for reasons unrelated to your change, and the `internal/cli` tests keep respawning themselves and leave `cli.test.exe` processes behind. On Windows, run only targeted tests for what you changed, for example `go test ./internal/qemu -run Accel`, and rely on Linux or macOS (CI or WSL2) for the full suite.
-
-CI tests and builds each native platform once per commit, caches Go and build tools, and reserves QEMU packaging and signing for releases. Releases can reuse verified artifacts from a successful master run of the exact same commit. Linux namespace tests must run rather than skip.
-
-Security boundaries: user VMs share a layer-2 network; global shares and extra host mounts are explicit trust boundaries. They are not isolated hostile tenants. Explicit direct/internal rules can bypass a default exit. See [SECURITY.md](SECURITY.md) for guarantees, limitations, and deployment checks.
+pvm is released under the [MIT License](LICENSE). Third-party licenses are listed in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).

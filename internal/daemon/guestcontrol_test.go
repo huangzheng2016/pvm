@@ -246,7 +246,7 @@ func startFakeGuest(t *testing.T, sock string, request *agent.Frame) *fakeGuestA
 	t.Helper()
 	os.MkdirAll(filepath.Dir(sock), 0o700)
 	os.Remove(sock)
-	ln, err := net.Listen("unix", sock)
+	ln, err := listenEndpoint(sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1269,6 +1269,7 @@ func TestCloneInheritMapsHostPortValidation(t *testing.T) {
 // preserved, the same create succeeds on retry, and its
 // membership/maps/relay stay untouched.
 func TestFailedCreateCleanupTimeoutSameNameCreateSucceeds(t *testing.T) {
+	needsShell(t)
 	s, _, _ := newMapTestServer(t)
 
 	// A fake qemu-img: the create variant fails, the working variant

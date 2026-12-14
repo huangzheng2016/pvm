@@ -1,77 +1,182 @@
-// Package qemu requires a complete native toolchain: missing qemu-img is
-// fatal because silently booting without a disk is unsafe.
+// Package qemu runs pvm's VMs on a QEMU build registered in qemu.json:
+// either a pvm-qemu project build or the platform's official QEMU. It never
+// looks for QEMU on PATH.
 package qemu
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 
-	"github.com/huangzheng2016/pvm/internal/fsutil"
+	"github.com/huangzheng2016/pvm/internal/buildinfo"
 	"github.com/huangzheng2016/pvm/internal/native"
+	"github.com/huangzheng2016/pvm/internal/paths"
 )
 
+// Toolchain is a resolved, checked build: what Instance and the disk
+// helpers run.
 type Toolchain struct {
 	System      string // qemu-system-<arch>
 	Img         string // qemu-img
-	FirmwareDir string // dir containing edk2-*.fd
-	Bundled     bool
-	Version     [3]int // e.g. {10,0,3}
-	has9p       *bool
+	FirmwareDir string // dir containing the firmware
+	Version     [3]int
+	Caps        Caps
+	Build       *BuildIdentity
+	// Declares are the capabilities this pvm declares for the build, from
+	// pvmqemu.json only.
+	Declares map[string]bool
 }
 
-// probeVersion runs `qemu-system --version` and parses "QEMU emulator
-// version X.Y.Z". A binary that cannot even start (e.g. missing dylibs on
-// a brew-less machine) yields {0,0,0} and is treated as unusable.
-func probeVersion(system string) [3]int {
-	cmd := exec.Command(system, "--version")
-	fsutil.ConfigureHiddenCmd(cmd)
-	out, err := cmd.Output()
-	if err != nil {
-		return [3]int{}
-	}
-	var v [3]int
-	if _, err := fmt.Sscanf(string(out), "QEMU emulator version %d.%d.%d", &v[0], &v[1], &v[2]); err != nil {
-		return [3]int{}
-	}
-	return v
-}
-
-// SupportsVirtio9p reports whether the QEMU binary supports virtio-9p-pci.
-// Windows QEMU distributions frequently omit 9p support.
+// SupportsVirtio9p reports whether the build has virtio-9p. A toolchain
+// without a registered build (tests, fakes) is taken to have it except on
+// Windows, where no QEMU does.
 func (t *Toolchain) SupportsVirtio9p() bool {
 	if t == nil || t.System == "" {
 		return true
 	}
-	if t.has9p != nil {
-		return *t.has9p
+	if t.Build == nil {
+		return runtime.GOOS != "windows"
 	}
-	if runtime.GOOS != "windows" {
-		return true
-	}
-	cmd := exec.Command(t.System, "-device", "help")
-	fsutil.ConfigureHiddenCmd(cmd)
-	out, err := cmd.CombinedOutput()
-	ok := err == nil && strings.Contains(string(out), "virtio-9p-pci")
-	t.has9p = &ok
-	return ok
+	return t.Caps.Virtio9p
 }
 
-// BrokenLiveRestore refuses QEMU 11.0.0 and unknown versions on darwin/arm64
-// HVF: 11.0.0 asserts on incoming migration (fixed in 11.1.0), and restoring
-// on an unknown runtime is riskier than rejecting it. Bundled runtimes are
-// known-good and exempt.
-func (t *Toolchain) BrokenLiveRestore(accel Accel) bool {
-	if t.Bundled || native.Arch != "arm64" || accel != AccelHVF {
-		return false
-	}
-	return t.Version == [3]int{11, 0, 0} || t.Version == [3]int{0, 0, 0}
+// HasVirgl reports whether a VM may get a virgl GPU on this build: this
+// pvm declares virgl for it, and it was probed to have the device.
+func (t *Toolchain) HasVirgl() bool {
+	return t.Declares[DeclareVirgl] && t.Caps.Virgl
 }
 
 func QemuArch() string { return native.QemuArch() }
+
+// UnusableError means no usable QEMU is selected. The daemon keeps running
+// and reports clusters it cannot recover for this reason as blocked; every
+// message names the next command.
+type UnusableError struct {
+	Msg string
+}
+
+func (e *UnusableError) Error() string { return e.Msg }
+
+// IsUnusable reports whether err is about the selected QEMU.
+func IsUnusable(err error) bool {
+	var u *UnusableError
+	return errors.As(err, &u)
+}
+
+var (
+	// ErrNotSetUp: no build is selected yet.
+	ErrNotSetUp = &UnusableError{Msg: notSetUpMessage()}
+)
+
+func notSetUpMessage() string {
+	var second string
+	switch runtime.GOOS {
+	case "darwin":
+		second = "QEMU from Homebrew; brew install qemu first"
+	case "linux":
+		second = "your distribution's QEMU, 8.2 or newer; sudo apt install qemu-system-x86 qemu-utils first"
+	case "windows":
+		second = "QEMU from MSYS2 UCRT64, which https://www.qemu.org/download/#windows links to; run pacman -S mingw-w64-ucrt-x86_64-qemu in a UCRT64 shell first"
+	}
+	return "no QEMU yet; pvm needs one to run VMs. Choose one, once: pvm qemu install (a QEMU built by the pvm-qemu project) or pvm qemu use official (" + second + ")"
+}
+
+// Resolve returns the default build, checked. It reads qemu.json without
+// the lock and never searches PATH, migrates or switches builds.
+func Resolve(p *paths.Paths) (*Toolchain, error) {
+	st, err := LoadState(p)
+	if err != nil {
+		return nil, &UnusableError{Msg: err.Error()}
+	}
+	if st.Default == "" {
+		return nil, ErrNotSetUp
+	}
+	return ResolveBuild(p, st, st.Default)
+}
+
+// ResolveBuild checks one registered build and returns its toolchain.
+// A project build is verified file by file once per process and by stat
+// at every call; one whose files changed is refused. An official build
+// whose binary changed is checked again before use.
+func ResolveBuild(p *paths.Paths, st *State, id string) (*Toolchain, error) {
+	b := st.Find(id)
+	if b == nil {
+		return nil, &UnusableError{Msg: fmt.Sprintf("QEMU build %s is not registered; run pvm qemu ls", id)}
+	}
+	if b.Source == SourceProject {
+		pins, err := LoadPins()
+		if err != nil {
+			return nil, &UnusableError{Msg: err.Error()}
+		}
+		if reason := pins.RevokedReason(b.ID); reason != "" {
+			return nil, &UnusableError{Msg: fmt.Sprintf("%s was withdrawn by this pvm release (%s); install the recommended build: pvm qemu install --use", b.ID, reason)}
+		}
+		if err := checkTree(b.Dir); err != nil {
+			return nil, &UnusableError{Msg: fmt.Sprintf("%s failed its check: %v; reinstall: pvm qemu rm %s -y && pvm qemu install %s --use", b.ID, err, b.ID, b.ID)}
+		}
+	} else {
+		if _, err := os.Stat(b.System); err != nil {
+			return nil, &UnusableError{Msg: fmt.Sprintf("the default QEMU (%s, %s) is no longer there; reinstall it or pick another: pvm qemu ls", ChannelLabel(b.Channel), b.System)}
+		}
+		changed, sha, err := officialChanged(b.SystemExec, b.SystemSHA256)
+		if err != nil {
+			return nil, &UnusableError{Msg: fmt.Sprintf("%s: %v", ChannelLabel(b.Channel), err)}
+		}
+		if changed {
+			nb := *b
+			old := nb.Version
+			nb.SystemSHA256 = sha
+			if err := Check(&nb); err != nil {
+				return nil, &UnusableError{Msg: fmt.Sprintf("%s changed on disk (%s -> %s) and %v", ChannelLabel(b.Channel), old, nb.Version, err)}
+			}
+			nb.CheckedBy = buildinfo.Version
+			log.Printf("qemu: %s changed on disk (%s -> %s) and passed its checks again", ChannelLabel(b.Channel), old, nb.Version)
+			// Best effort: a failed save only means the next process checks again.
+			_ = UpdateState(p, func(s *State) error {
+				if cur := s.Find(nb.ID); cur != nil && cur.System == nb.System {
+					s.Put(nb)
+				}
+				return nil
+			})
+			b = &nb
+		}
+	}
+	if b.CheckedBy != buildinfo.Version {
+		// A newer pvm may require more than the one that registered it.
+		nb := *b
+		if err := Check(&nb); err != nil {
+			return nil, &UnusableError{Msg: err.Error()}
+		}
+		nb.CheckedBy = buildinfo.Version
+		_ = UpdateState(p, func(s *State) error {
+			if cur := s.Find(nb.ID); cur != nil && cur.SystemSHA256 == nb.SystemSHA256 {
+				s.Put(nb)
+			}
+			return nil
+		})
+		b = &nb
+	}
+	v, _ := parseVersion("QEMU emulator version " + b.Version)
+	id2 := b.BuildIdentity
+	pins, err := LoadPins()
+	if err != nil {
+		return nil, &UnusableError{Msg: err.Error()}
+	}
+	return &Toolchain{System: b.System, Img: b.Img, FirmwareDir: b.FirmwareDir, Version: v, Caps: b.Caps, Build: &id2, Declares: pins.DeclaresFor(id2)}, nil
+}
+
+// Ready reports whether a default build is set. It does not check the
+// build.
+func Ready(p *paths.Paths) bool {
+	st, err := LoadState(p)
+	if err != nil {
+		return false
+	}
+	return st.Default != ""
+}
 
 func exeSuffix(name string) string {
 	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
@@ -80,67 +185,43 @@ func exeSuffix(name string) string {
 	return name
 }
 
-func Find(runtimeDir string) (*Toolchain, error) {
-	arch := QemuArch()
-	binName := exeSuffix("qemu-system-" + arch)
-	imgName := exeSuffix("qemu-img")
-
-	bundledBin := filepath.Join(runtimeDir, "qemu", arch, "bin")
-	if t, err := lookup(filepath.Join(bundledBin, binName), filepath.Join(bundledBin, imgName)); err == nil && t.Version != [3]int{0, 0, 0} {
-		t.Bundled = true
-		return t, nil
+// Verify checks a registered build without writing anything: what
+// pvm qemu check --read-only runs, and what pvm upgrade asks the new
+// pvm before it replaces the old one.
+func Verify(p *paths.Paths, id string) error {
+	st, err := LoadState(p)
+	if err != nil {
+		return &UnusableError{Msg: err.Error()}
 	}
-
-	var prefixes []string
-	if p, err := exec.LookPath(binName); err == nil {
-		prefixes = append(prefixes, filepath.Dir(p))
+	if id == "" {
+		id = st.Default
 	}
-	switch runtime.GOOS {
-	case "windows":
-		for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)"} {
-			if base := os.Getenv(env); base != "" {
-				prefixes = append(prefixes, filepath.Join(base, "qemu"), filepath.Join(base, "QEMU"))
-			}
+	if id == "" {
+		return ErrNotSetUp
+	}
+	b := st.Find(id)
+	if b == nil {
+		return &UnusableError{Msg: fmt.Sprintf("QEMU build %s is not registered; run pvm qemu ls", id)}
+	}
+	nb := *b
+	if b.Source == SourceProject {
+		pins, err := LoadPins()
+		if err != nil {
+			return err
 		}
-		if local := os.Getenv("LocalAppData"); local != "" {
-			prefixes = append(prefixes, filepath.Join(local, "Programs", "qemu"))
+		if reason := pins.RevokedReason(b.ID); reason != "" {
+			return &UnusableError{Msg: fmt.Sprintf("%s was withdrawn by this pvm release (%s); install the recommended build: pvm qemu install --use", b.ID, reason)}
 		}
-	default:
-		prefixes = append(prefixes, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
-	}
-
-	for _, dir := range prefixes {
-		if t, err := lookup(filepath.Join(dir, binName), filepath.Join(dir, imgName)); err == nil {
-			return t, nil
+		if _, err := VerifyTree(b.Dir); err != nil {
+			return &UnusableError{Msg: fmt.Sprintf("%s failed its check: %v; reinstall: pvm qemu rm %s -y && pvm qemu install %s --use", b.ID, err, b.ID, b.ID)}
 		}
+	} else if sha, err := fileSHA256(b.SystemExec); err != nil {
+		return &UnusableError{Msg: fmt.Sprintf("%s: %v", ChannelLabel(b.Channel), err)}
+	} else {
+		nb.SystemSHA256 = sha
 	}
-	return nil, fmt.Errorf("qemu-system-%s (and qemu-img) not found; install qemu (e.g. brew install qemu)", arch)
-}
-
-func lookup(system, img string) (*Toolchain, error) {
-	if !executable(system) || !executable(img) {
-		return nil, fmt.Errorf("not found")
+	if err := Check(&nb); err != nil {
+		return &UnusableError{Msg: err.Error()}
 	}
-	// Homebrew layout: bin/../share/qemu holds edk2 firmware; Windows NSIS uses share/.
-	fw := filepath.Join(filepath.Dir(system), "..", "share", "qemu")
-	if fi, err := os.Stat(fw); err != nil || !fi.IsDir() {
-		alt := filepath.Join(filepath.Dir(system), "share")
-		if fi2, err2 := os.Stat(alt); err2 == nil && fi2.IsDir() {
-			fw = alt
-		} else {
-			fw = ""
-		}
-	}
-	return &Toolchain{System: system, Img: img, FirmwareDir: fw, Version: probeVersion(system)}, nil
-}
-
-func executable(path string) bool {
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		return true
-	}
-	return fi.Mode()&0o111 != 0
+	return nil
 }

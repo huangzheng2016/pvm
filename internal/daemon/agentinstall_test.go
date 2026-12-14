@@ -12,6 +12,7 @@ import (
 
 func stubCloudInitSSH(t *testing.T, body string) {
 	t.Helper()
+	needsShell(t)
 	dir := t.TempDir()
 	counter := filepath.Join(dir, "count")
 	script := "#!/bin/sh\n" +

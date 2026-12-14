@@ -302,6 +302,28 @@ func (q *QMP) Status() (string, error) {
 	return s.Status, nil
 }
 
+// VCPUThreads returns the host thread ids of the vCPUs, in vCPU order.
+func (q *QMP) VCPUThreads() ([]int, error) {
+	raw, err := q.ExecuteDeadline("query-cpus-fast", nil, 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var cpus []struct {
+		ThreadID int `json:"thread-id"`
+	}
+	if err := json.Unmarshal(raw, &cpus); err != nil {
+		return nil, err
+	}
+	tids := make([]int, 0, len(cpus))
+	for _, c := range cpus {
+		if c.ThreadID <= 0 {
+			return nil, fmt.Errorf("query-cpus-fast: no thread id for a vCPU")
+		}
+		tids = append(tids, c.ThreadID)
+	}
+	return tids, nil
+}
+
 // NetdevAddStream hot-adds a listening stream netdev (gateway side of a
 // cluster link). A duplicate id is treated as success so link ensure is
 // idempotent.

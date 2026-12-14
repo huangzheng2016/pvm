@@ -29,6 +29,7 @@ func TestSeedImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer d.Close()
 	fs, err := d.GetFilesystem(0)
 	if err != nil {
 		t.Fatal(err)
@@ -117,11 +118,21 @@ func TestListAllRejectsCorruptSpec(t *testing.T) {
 func TestQEMUConfigKernelArgsPending(t *testing.T) {
 	p := paths.New(t.TempDir())
 	spec := &Spec{Name: "dev1", KernelArgs: "noxsave", KernelArgsPending: true}
-	if got := spec.QEMUConfig(p, qemu.AccelWHPX, "").GuestKernelArgs; got != "" {
-		t.Errorf("pending: boot kernel args %q, want none", got)
+	cpu := func() string {
+		cfg := spec.QEMUConfig(p, qemu.AccelWHPX, "")
+		args := qemu.CPUProfile{Accel: cfg.Accel}.Args(cfg.GuestKernelArgs, cfg.KernelArgsPending)
+		for i, a := range args {
+			if a == "-cpu" {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+	if got := cpu(); !strings.HasPrefix(got, "qemu64") {
+		t.Errorf("pending: -cpu %q, want qemu64", got)
 	}
 	spec.KernelArgsPending = false
-	if got := spec.QEMUConfig(p, qemu.AccelWHPX, "").GuestKernelArgs; got != "noxsave" {
-		t.Errorf("applied: boot kernel args %q, want noxsave", got)
+	if got := cpu(); got != "host,-xsave" {
+		t.Errorf("applied: -cpu %q, want host,-xsave", got)
 	}
 }

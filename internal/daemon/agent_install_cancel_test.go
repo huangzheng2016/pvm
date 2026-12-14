@@ -16,6 +16,7 @@ import (
 )
 
 func TestAgentInstallationCancellationStopsOldSideEffects(t *testing.T) {
+	needsShell(t)
 	for _, phase := range []string{"ssh", "scp"} {
 		for _, action := range []string{"reset", "stop", "delete"} {
 			t.Run(phase+"/"+action, func(t *testing.T) {
@@ -145,6 +146,7 @@ func TestAgentInstallRejectsReplacementBeforeMutation(t *testing.T) {
 }
 
 func TestStartRunningVMResumesCancelledProvisioning(t *testing.T) {
+	needsShell(t)
 	for _, ready := range []bool{false, true} {
 		t.Run(fmt.Sprint(ready), func(t *testing.T) {
 			s, spec, _ := newMountTestServer(t)
@@ -201,6 +203,7 @@ func TestStartRunningVMResumesCancelledProvisioning(t *testing.T) {
 }
 
 func TestResumeAgentInstallAfterFailedRoute(t *testing.T) {
+	needsShell(t)
 	s, spec, _ := newMountTestServer(t)
 	old := s.beginAgentInstall(spec.Name)
 	s.cancelAgentInstall(spec.Name)

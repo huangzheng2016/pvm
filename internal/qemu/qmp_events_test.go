@@ -13,29 +13,12 @@ import (
 	"time"
 )
 
-func TestBrokenLiveRestoreUnknownVersion(t *testing.T) {
-	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
-		t.Skip("HVF live-restore regression only exists on darwin/arm64")
-	}
-	tc := &Toolchain{Version: [3]int{0, 0, 0}}
-	if !tc.BrokenLiveRestore(AccelHVF) {
-		t.Fatal("unparseable version must be treated as unknown and refused (fail closed)")
-	}
-	if tc.BrokenLiveRestore(AccelTCG) {
-		t.Fatal("non-hvf must not be flagged")
-	}
-	tc.Bundled = true
-	if tc.BrokenLiveRestore(AccelHVF) {
-		t.Fatal("bundled runtime must be exempt")
-	}
-}
-
 // fakeQMP is a scripted QMP server: greeting, capabilities, then per
 // device_del it emits the scripted lines.
 func fakeQMP(t *testing.T, onDeviceDel func(w *bufio.Writer, id string)) (string, net.Listener) {
 	t.Helper()
 	// unix socket path must stay short (macOS sun_path limit).
-	dir, err := os.MkdirTemp("/tmp", "pqmp")
+	dir, err := os.MkdirTemp(shortTemp(), "pqmp")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,4 +189,13 @@ func TestQMPTimeoutClosesConnection(t *testing.T) {
 	if _, err := q.Status(); err == nil {
 		t.Fatal("timed out connection reused")
 	}
+}
+
+// shortTemp is where tests put unix sockets: /tmp keeps their paths under
+// the length limit on macOS; Windows has no /tmp.
+func shortTemp() string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	return "/tmp"
 }

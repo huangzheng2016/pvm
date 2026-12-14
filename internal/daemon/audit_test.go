@@ -266,7 +266,7 @@ func TestAuditRunningExit(t *testing.T) {
 	if c := checks["dns"]; !strings.Contains(c.Detail, "203.0.113.5") || !strings.Contains(c.Detail, "real-ip") {
 		t.Fatalf("dns detail = %q, want the real exit address", c.Detail)
 	}
-	// The TCP probe must request /ping from the exit-agent's in-tunnel HTTP
+	// The TCP probe must request /ping from the exit server's in-tunnel HTTP
 	// service on pvm.probe:exit.SpeedPort and validate the 200 status line.
 	var tcpCmd string
 	for _, cmd := range guest.cmds {
@@ -289,7 +289,7 @@ func TestAuditRunningExit(t *testing.T) {
 	if !strings.Contains(tcpCmd, `l[0].startswith(b"HTTP/")`) || !strings.Contains(tcpCmd, `l[1]==b"200"`) {
 		t.Fatalf("tcp probe must validate the HTTP 200 status line: %q", tcpCmd)
 	}
-	// The UDP probe must speak the exit-agent's magic+nonce protocol to
+	// The UDP probe must speak the exit server's magic+nonce protocol to
 	// pvm.probe on exit.UDPProbePort.
 	var udpCmd string
 	for _, cmd := range guest.cmds {

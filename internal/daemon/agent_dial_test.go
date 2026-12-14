@@ -3,7 +3,6 @@ package daemon
 import (
 	"bufio"
 	"context"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +15,7 @@ import (
 )
 
 func TestSlowAgentDoesNotBlockAnotherVM(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "pvm-dial-")
+	dir, err := os.MkdirTemp(shortTemp(), "pvm-dial-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,10 +24,13 @@ func TestSlowAgentDoesNotBlockAnotherVM(t *testing.T) {
 	if err := p.Ensure(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(p.VMDir("dev1"), 0700); err != nil {
-		t.Fatal(err)
+	// on Windows the endpoint's port is kept in the VM's directory
+	for _, vm := range []string{"dev1", "dev2"} {
+		if err := os.MkdirAll(p.VMDir(vm), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
-	ln, err := net.Listen("unix", p.AgentSock("dev1"))
+	ln, err := listenEndpoint(p.AgentSock("dev1"))
 	if err != nil {
 		t.Fatal(err)
 	}

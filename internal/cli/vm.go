@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -44,10 +45,21 @@ type vmInfoView struct {
 	GatewayUser       string `json:"gw_user"`
 	GatewaySSHKeyName string `json:"gw_ssh_key_name"`
 	Ready             bool   `json:"ready"`
-	Stages            []struct {
+	Stage             struct {
+		Stage  string    `json:"stage"`
+		Detail string    `json:"detail"`
+		Since  time.Time `json:"since"`
+	} `json:"stage"`
+	Stages []struct {
 		Stage  string `json:"stage"`
 		Detail string `json:"detail"`
 	} `json:"stages"`
+	// RunningQEMU is the build a running VM was started with.
+	RunningQEMU *struct {
+		ID      string `json:"id"`
+		Source  string `json:"source"`
+		Version string `json:"version"`
+	} `json:"running_qemu,omitempty"`
 }
 
 type imageBuildOptions struct {
@@ -160,7 +172,7 @@ func CmdImage(args []string) int {
 }
 
 func cmdImageBuild(p *paths.Paths, spec string, keep, fresh bool, cpus, mem, disk int) int {
-	tc, err := qemu.Find(p.Runtime)
+	tc, err := resolveQEMU(p)
 	if err != nil {
 		return fatalf("%v", err)
 	}
@@ -175,8 +187,7 @@ func cmdImageBuild(p *paths.Paths, spec string, keep, fresh bool, cpus, mem, dis
 	if err != nil {
 		return fatalf("image build: %v", err)
 	}
-	fmt.Printf("built golden %s v%d (%s)\n  docker: %s\n",
-		spec, entry.Version, entry.File, strings.Join(entry.DockerImages, ", "))
+	fmt.Printf("built golden %s v%d (%s)\n", spec, entry.Version, entry.File)
 	return 0
 }
 
@@ -207,7 +218,7 @@ func resolveImageSpec(image, distro, version string) (string, error) {
 }
 
 func CmdCreate(args []string) int {
-	fs := newFlagSet("create", "--image ubuntu:26.04 | --distro ubuntu --version 26.04 --name dev1 [--user U] [--cpus 2] [--mem 4096] [--disk 20] [--no-start]")
+	fs := newFlagSet("create", "--image ubuntu:26.04 | --distro ubuntu --version 26.04 --name dev1 [--user U] [--cpus 2] [--mem 4096] [--disk 20] [--qemu <tag>|official] [--virgl] [--no-start]")
 	imageSpec := fs.String("image", "", "image spec, e.g. ubuntu:26.04 or debian:13")
 	distro := fs.String("distro", "", "distro alias for --image (e.g. debian)")
 	version := fs.String("version", "", "version alias for --image (e.g. 13)")
@@ -225,6 +236,8 @@ func CmdCreate(args []string) int {
 	gitName := fs.String("git-name", "", "git user.name in the guest")
 	share := fs.String("share", "private", "share mode: private | global | none")
 	smbiosSpoof := fs.Bool("smbios-spoof", false, "present commodity PC hardware in DMI instead of QEMU defaults")
+	qemuBuild := fs.String("qemu", "", "pin the VM to a QEMU build: a pvm-qemu tag or official (default: follow the default build)")
+	virgl := fs.Bool("virgl", false, "give the VM a virgl GPU, which renders OpenGL on the host's GPU (a QEMU build with virgl; no RAM snapshots)")
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return 2
@@ -267,12 +280,15 @@ func CmdCreate(args []string) int {
 		}
 	}
 	supports9p := true
-	if runtime.GOOS == "windows" {
-		tc, err := qemu.Find(p.Runtime)
+	if runtime.GOOS == "windows" || *qemuBuild != "" || *virgl {
+		tc, err := resolveQEMUBuild(p, *qemuBuild)
 		if err != nil {
 			return fatalf("%v", err)
 		}
 		supports9p = tc.SupportsVirtio9p()
+		if *virgl && !tc.HasVirgl() {
+			return fatalf("--virgl: %s has no virgl GPU validated by this pvm; see pvm qemu ls", tc.Build.Label())
+		}
 	}
 	shareMode, warning, err := nativeShareMode(*share, shareFlagExplicit(args), supports9p, runtime.GOOS)
 	if err != nil {
@@ -306,7 +322,7 @@ func CmdCreate(args []string) int {
 			return fatalf("golden bake failed; retry, or use --base to create from the plain base image")
 		}
 	}
-	c, err := daemon.Ensure(p)
+	c, err := ensureDaemon(p)
 	if err != nil {
 		return fatalf("%v", err)
 	}
@@ -333,6 +349,12 @@ func CmdCreate(args []string) int {
 	}
 	if *smbiosSpoof {
 		body["smbios_spoof"] = true
+	}
+	if *qemuBuild != "" {
+		body["qemu_build"] = *qemuBuild
+	}
+	if *virgl {
+		body["virgl"] = true
 	}
 	var out vmInfoView
 	if err := describeImage(spec, p, *bare); err != nil {
@@ -419,7 +441,7 @@ func CmdList(args []string) int {
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	c, err := daemon.Ensure(p)
+	c, err := ensureDaemon(p)
 	if err != nil {
 		return fatalf("%v", err)
 	}
@@ -435,10 +457,18 @@ func CmdList(args []string) int {
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tIMAGE\tROLE\tSTATUS\tIP\tCPU\tMEM\tUSER\tUPTIME")
+	var failed, slow []string
+	now := time.Now()
 	for _, in := range infos {
-		status := "stopped"
-		if in.Running {
-			status = "running"
+		status, hint := vmState(in)
+		if hint != "" {
+			failed = append(failed, fmt.Sprintf("%s failed: %s", in.Spec.Name, hint))
+		}
+		if d, ok := stageAge(in, now); ok {
+			status = strings.TrimSuffix(status, ")") + ", " + shortAge(d) + ")"
+			if d >= slowStage && in.Stage.Detail != "" {
+				slow = append(slow, fmt.Sprintf("%s in %s for %s: %s; follow it: pvm logs %s --follow", in.Spec.Name, in.Stage.Stage, shortAge(d), in.Stage.Detail, in.Spec.Name))
+			}
 		}
 		ip := in.Spec.IP
 		if ip == "" {
@@ -449,11 +479,61 @@ func CmdList(args []string) int {
 		if in.Spec.MemMB >= 1024 && in.Spec.MemMB%1024 == 0 {
 			mem = fmt.Sprintf("%dG", in.Spec.MemMB/1024)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+		line := fmt.Sprintf("%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s",
 			in.Spec.Name, in.Spec.Image, role, status, ip, in.Spec.CPUs, mem, in.Spec.User, in.Uptime)
+		fmt.Fprintln(tw, line)
 	}
 	tw.Flush()
+	for _, line := range append(failed, slow...) {
+		fmt.Fprintln(os.Stderr, "pvm:", line)
+	}
 	return 0
+}
+
+// slowStage is how long a start stage runs before list says what it is
+// doing, such as cloud-init installing packages over a slow mirror.
+const slowStage = 2 * time.Minute
+
+// stageAge is how long a starting VM has been in its current stage; a
+// daemon that does not report it, or a VM not starting, gives false.
+func stageAge(in vmInfoView, now time.Time) (time.Duration, bool) {
+	if !in.Running || in.Ready || in.Spec.Role == "gateway" || in.Stage.Since.IsZero() {
+		return 0, false
+	}
+	switch in.Stage.Stage {
+	case "", "ready", "failed":
+		return 0, false
+	}
+	return max(now.Sub(in.Stage.Since), 0), true
+}
+
+func shortAge(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+}
+
+// vmState maps a list entry to its STATUS cell and, for a failed VM, the
+// daemon's hint. Gateways have no readiness stages, so they stay "running".
+// A running VM without stages is one a restarted daemon has not probed yet.
+func vmState(in vmInfoView) (state, hint string) {
+	switch {
+	case !in.Running:
+		return "stopped", ""
+	case in.Spec.Role == "gateway":
+		return "running", ""
+	case in.Ready:
+		return "ready", ""
+	case in.Stage.Stage == "failed":
+		return "failed", in.Stage.Detail
+	case in.Stage.Stage == "" || in.Stage.Stage == "ready":
+		return "starting", ""
+	}
+	return "starting (" + in.Stage.Stage + ")", ""
 }
 
 func cmdVMSimple(args []string, action string) int {
@@ -464,7 +544,7 @@ func cmdVMSimple(args []string, action string) int {
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	c, err := daemon.Ensure(p)
+	c, err := ensureDaemon(p)
 	if err != nil {
 		return fatalf("%v", err)
 	}
@@ -482,7 +562,7 @@ func cmdVMSimple(args []string, action string) int {
 }
 
 func CmdStart(args []string) int {
-	fs := newFlagSet("start", "<name> [--no-wait]")
+	fs := newFlagSet("start", "[<vm>] [--no-wait]")
 	noWait := fs.Bool("no-wait", false, "return after QEMU starts instead of waiting for provisioning")
 	name := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -492,7 +572,7 @@ func CmdStart(args []string) int {
 		return 2
 	}
 	if name == "" {
-		if fs.NArg() != 1 {
+		if fs.NArg() > 1 {
 			fs.Usage()
 			return 2
 		}
@@ -505,8 +585,11 @@ func CmdStart(args []string) int {
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	c, err := daemon.Ensure(p)
+	c, err := ensureDaemon(p)
 	if err != nil {
+		return fatalf("%v", err)
+	}
+	if name, _, _, err = resolveVM(c, p, name); err != nil {
 		return fatalf("%v", err)
 	}
 	warnTCG(c)
@@ -522,32 +605,72 @@ func CmdStart(args []string) int {
 
 func CmdStop(args []string) int { return cmdVMSimple(args, "stop") }
 
-func CmdResize(args []string) int {
-	fs := newFlagSet("resize", "<name> <size-gb>")
-	if err := fs.Parse(partitionFlags(args)); err != nil {
-		return 2
+// parseResizeArgs returns the VM and the body of its resize request, or the
+// exit code after it has said what is wrong.
+func parseResizeArgs(args []string) (name string, body map[string]int, code int) {
+	fs := newFlagSet("resize", "<name> [<disk-gb>] [--cpus N] [--mem MB]")
+	cpus := fs.Int("cpus", 0, "vcpus")
+	mem := fs.Int("mem", 0, "memory MB")
+	if err := fs.Parse(flagsFirst(fs, args)); err != nil {
+		return "", nil, 2
 	}
-	if fs.NArg() < 2 {
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if fs.NArg() < 1 || fs.NArg() > 2 || (fs.NArg() == 1 && len(given) == 0) {
 		fs.Usage()
-		return 2
+		return "", nil, 2
 	}
-	gb, err := strconv.Atoi(fs.Arg(1))
-	if err != nil || gb < 1 {
-		return fatalf("size must be a whole number of GB, e.g. `pvm resize %s 40`", fs.Arg(0))
+	name = fs.Arg(0)
+	// the daemon reads 0 as "leave it", so a given 0 is refused here
+	body = map[string]int{}
+	if given["cpus"] {
+		if *cpus < 1 {
+			return "", nil, fatalf("--cpus must be a positive whole number")
+		}
+		body["cpus"] = *cpus
+	}
+	if given["mem"] {
+		if *mem < 1 {
+			return "", nil, fatalf("--mem must be a positive whole number of MB")
+		}
+		body["mem_mb"] = *mem
+	}
+	if fs.NArg() == 2 {
+		gb, err := strconv.Atoi(fs.Arg(1))
+		if err != nil || gb < 1 {
+			return "", nil, fatalf("size must be a whole number of GB, e.g. `pvm resize %s 40`", name)
+		}
+		body["size_gb"] = gb
+	}
+	return name, body, 0
+}
+
+func CmdResize(args []string) int {
+	name, body, code := parseResizeArgs(args)
+	if code != 0 {
+		return code
 	}
 	p, err := mustPaths()
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	c, err := daemon.Ensure(p)
+	c, err := ensureDaemon(p)
 	if err != nil {
 		return fatalf("%v", err)
 	}
 	var resp map[string]any
-	if err := c.Post(fmt.Sprintf("/v1/vms/%s/resize", fs.Arg(0)), map[string]int{"size_gb": gb}, &resp); err != nil {
+	if err := c.Post(fmt.Sprintf("/v1/vms/%s/resize", name), body, &resp); err != nil {
 		return fatalf("%v", err)
 	}
-	fmt.Printf("%s: disk resized to %dG\n", fs.Arg(0), gb)
+	if n, ok := body["cpus"]; ok {
+		fmt.Printf("%s: cpus set to %d\n", name, n)
+	}
+	if n, ok := body["mem_mb"]; ok {
+		fmt.Printf("%s: memory set to %d MB\n", name, n)
+	}
+	if n, ok := body["size_gb"]; ok {
+		fmt.Printf("%s: disk resized to %dG\n", name, n)
+	}
 	if note, _ := resp["note"].(string); note != "" {
 		fmt.Println(note)
 	}
@@ -574,7 +697,7 @@ func CmdRm(args []string) int {
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	c, err := daemon.Ensure(p)
+	c, err := ensureDaemon(p)
 	if err != nil {
 		return fatalf("%v", err)
 	}
@@ -593,6 +716,7 @@ func CmdRm(args []string) int {
 		return fatalf("%v", err)
 	}
 	fmt.Printf("removed %s\n", name)
+	ClearDefaultVMIfRemoved(p, name)
 	return 0
 }
 

@@ -43,10 +43,10 @@ func ResolveWindowsBackend(p *paths.Paths) (string, error) {
 		if p != nil && daemon.NewClient(p).Healthy() {
 			return "native", nil
 		}
-		if p != nil {
-			if _, err := qemu.Find(p.Runtime); err == nil {
-				return "native", nil
-			}
+		// A native QEMU build set up makes native the choice; a QEMU merely
+		// installed somewhere does not.
+		if p != nil && qemu.Ready(p) {
+			return "native", nil
 		}
 		if wslHasPVM() {
 			return "wsl", nil
@@ -154,11 +154,11 @@ func RewriteArgsForWSL(args []string) []string {
 		}
 		return out
 	}
-	if len(out) == 4 && out[0] == "mount" && out[1] == "rm" {
-		out[3] = restoreGitBashPosixPath(out[3], os.Getenv("EXEPATH"))
+	if (len(out) == 3 || len(out) == 4) && out[0] == "mount" && out[1] == "rm" {
+		out[len(out)-1] = restoreGitBashPosixPath(out[len(out)-1], os.Getenv("EXEPATH"))
 		return out
 	}
-	if len(out) < 3 || out[0] != "mount" || out[1] == "ls" || out[1] == "rm" {
+	if len(out) < 2 || out[0] != "mount" || out[1] == "ls" || out[1] == "rm" {
 		return out
 	}
 	last := out[len(out)-1]
@@ -257,7 +257,7 @@ func windowsDoctorChecks(p *paths.Paths) []auditCheck {
 		checks = append(checks, auditCheck{"windows_ssh", "ok", "OpenSSH client available"})
 	}
 
-	tc, tcErr := qemu.Find(p.Runtime)
+	tc, tcErr := qemu.Resolve(p)
 	wslOK := wslHasPVM()
 	switch {
 	case tcErr == nil:
@@ -270,7 +270,7 @@ func windowsDoctorChecks(p *paths.Paths) []auditCheck {
 	case wslOK:
 		checks = append(checks, auditCheck{"windows_accel", "ok", "WSL2 pvm backend available"})
 	default:
-		checks = append(checks, auditCheck{"windows_accel", "warn", "neither native QEMU nor WSL2 pvm found; install QEMU or WSL2"})
+		checks = append(checks, auditCheck{"windows_accel", "warn", "neither a native QEMU build nor WSL2 pvm found: " + tcErr.Error()})
 	}
 	return checks
 }

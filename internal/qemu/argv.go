@@ -73,13 +73,19 @@ type VMConfig struct {
 	// HotplugPorts pre-creates pcie-root-ports rp10..rp(9+N) so NICs can
 	// be hot-added later (pcie.0 itself does not support hotplug).
 	// Gateway VMs get one port per possible cluster VM IP octet.
-	HotplugPorts    int
-	ShareDir        string // selected host directory mounted at /share
-	NoShare         bool
-	MountDir        string // daemon-controlled symlinks/junctions for dynamic mount backends
-	ExtraMounts     []Mount
-	Accel           Accel
-	GuestKernelArgs string
+	HotplugPorts int
+	ShareDir     string // selected host directory mounted at /share
+	NoShare      bool
+	MountDir     string // daemon-controlled symlinks/junctions for dynamic mount backends
+	ExtraMounts  []Mount
+	Accel        Accel
+	// CPU picks the CPU arguments; its Accel is replaced by Accel, which a
+	// failed start turns into TCG.
+	CPU CPUProfile
+	// GuestKernelArgs are the kernel args the next boot is known to have,
+	// unless KernelArgsPending says the disk may boot without them.
+	GuestKernelArgs   string
+	KernelArgsPending bool
 	// Incoming, when set, appends `-incoming <value>` (RAM snapshot
 	// restore, e.g. "exec:/path/pvm __snapshot-pipe-in <file>").
 	Incoming string
@@ -95,7 +101,10 @@ type VMConfig struct {
 	UUID          string
 	SMBIOSSerials [3]string
 	GPU           bool // virtio-gpu display device
-	Balloon       bool // virtio-balloon with free-page-reporting
+	// Virgl turns the GPU into virtio-vga-gl, which renders the guest's
+	// OpenGL on the host's GPU through virglrenderer and egl-headless.
+	Virgl   bool
+	Balloon bool // virtio-balloon with free-page-reporting and deflate-on-oom
 }
 
 func validateUnixSocketPath(name, path string) error {
@@ -112,6 +121,9 @@ func validateUnixSocketPath(name, path string) error {
 // StreamPortDevice is the -device value of the pvm.stream port; run state
 // args containing it show the running VM has the port.
 const StreamPortDevice = "virtserialport,chardev=pvmstream,name=pvm.stream"
+
+// VirglDevice is the -device value of a virgl GPU.
+const VirglDevice = "virtio-vga-gl"
 
 func keyval(s string) string { return strings.ReplaceAll(s, ",", ",,") }
 
@@ -163,6 +175,15 @@ func BuildArgs(t *Toolchain, c *VMConfig) ([]string, error) {
 	if max := MaxCPUs(runtime.GOOS); c.CPUs > max {
 		return nil, fmt.Errorf("cpus %d exceeds the %s limit of %d", c.CPUs, runtime.GOOS, max)
 	}
+	// every start comes here; the build may have changed since virgl was
+	// turned on, and the VM never starts without the GPU it asked for
+	if c.Virgl && (t == nil || !t.HasVirgl()) {
+		label := "this QEMU"
+		if t != nil && t.Build != nil {
+			label = t.Build.Label()
+		}
+		return nil, fmt.Errorf("%s has a virgl GPU, but %s has none validated by this pvm; pin it to a build that has one (pvm qemu ls), or turn virgl off: pvm qemu use --vm %s --no-virgl", c.Name, label, c.Name)
+	}
 	args := []string{}
 
 	if native.Arch == "arm64" {
@@ -183,7 +204,9 @@ func BuildArgs(t *Toolchain, c *VMConfig) ([]string, error) {
 	if t != nil && t.FirmwareDir != "" {
 		args = append(args, "-L", t.FirmwareDir)
 	}
-	args = append(args, c.Accel.ArgsForGuest(c.GuestKernelArgs)...)
+	cpu := c.CPU
+	cpu.Accel = c.Accel
+	args = append(args, cpu.Args(c.GuestKernelArgs, c.KernelArgsPending)...)
 	if c.UUID != "" {
 		args = append(args, "-uuid", c.UUID)
 	}
@@ -213,10 +236,14 @@ func BuildArgs(t *Toolchain, c *VMConfig) ([]string, error) {
 			"-smbios", chassis,
 		)
 	}
+	display := "none"
+	if c.Virgl {
+		display = "egl-headless"
+	}
 	args = append(args,
 		"-m", strconv.Itoa(c.MemMB),
 		"-smp", strconv.Itoa(c.CPUs),
-		"-display", "none",
+		"-display", display,
 		"-chardev", chardevSocketArg("ser0", c.SerialSock, c.ConsoleLog),
 		"-serial", "chardev:ser0",
 	)
@@ -234,11 +261,17 @@ func BuildArgs(t *Toolchain, c *VMConfig) ([]string, error) {
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-qmp", qmpEndpointArg(c.QMPSock),
 	)
-	if c.GPU {
+	switch {
+	case c.Virgl:
+		args = append(args, "-device", VirglDevice)
+	case c.GPU:
 		args = append(args, "-device", "virtio-gpu-pci")
 	}
 	if c.Balloon {
-		args = append(args, "-device", "virtio-balloon-pci,free-page-reporting=on")
+		// The daemon samples guest memory every few seconds; a sudden
+		// allocation outruns it, so the guest may take pages back from
+		// the balloon before its OOM killer runs.
+		args = append(args, "-device", balloonDevice(t, runtime.GOOS))
 	}
 	if c.Incoming != "" {
 		args = append(args, "-incoming", c.Incoming)
@@ -366,4 +399,18 @@ func netArgs(n Network) []string {
 			"-device", "virtio-net-pci,netdev=net0",
 		}
 	}
+}
+
+// balloonDevice is the balloon's -device on goos. Free page reporting
+// hands the guest's free pages back to the host. qemu on Windows cannot
+// discard them unless the build declares ram_discard, and the reports
+// then froze the whole guest for seconds while its memory churned
+// (measured under WHPX: a 10 ms sleep woke up to 6 s late during
+// stress-ng --vm, and 0.08 s without reporting), so it is off there.
+func balloonDevice(t *Toolchain, goos string) string {
+	reporting := "on"
+	if goos == "windows" && (t == nil || !t.Declares[DeclareRAMDiscard]) {
+		reporting = "off"
+	}
+	return "virtio-balloon-pci,free-page-reporting=" + reporting + ",deflate-on-oom=on"
 }

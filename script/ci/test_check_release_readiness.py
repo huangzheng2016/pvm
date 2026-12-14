@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
-import json
 import unittest
 from pathlib import Path
 
-from check_release_readiness import MACOS_SIGNING_VARS, check_version_text, check_windows_qemu_pin_data, signing_warnings
+from check_release_readiness import MACOS_SIGNING_VARS, check_version_text, signing_warnings
 
 
 class ReleaseReadinessTests(unittest.TestCase):
-    def test_repo_pin_is_valid(self):
+    def test_repo_version_is_valid(self):
         root = Path(__file__).resolve().parents[2]
-        pin = json.loads((root / "script" / "qemu" / "windows-qemu.json").read_text(encoding="utf-8"))
-        self.assertEqual(check_windows_qemu_pin_data(pin), [])
         version = (root / "VERSION").read_text(encoding="utf-8").strip()
         self.assertEqual(check_version_text(version, "v" + version), [])
 
@@ -20,13 +17,6 @@ class ReleaseReadinessTests(unittest.TestCase):
         self.assertTrue(check_version_text("1.2.3", "v1.2.4"))
         self.assertTrue(check_version_text("v1.2.3", "v1.2.4"))
         self.assertTrue(check_version_text("latest", "v1.2.3"))
-
-    def test_pin_rejects_unpinned_or_mismatched_inputs(self):
-        base = {"version": "20260811", "url": "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20260811.exe", "sha512": "a" * 128}
-        self.assertEqual(check_windows_qemu_pin_data(base), [])
-        self.assertTrue(check_windows_qemu_pin_data({**base, "url": "http://example.com/qemu-w64-setup-20260811.exe"}))
-        self.assertTrue(check_windows_qemu_pin_data({**base, "url": "https://example.com/qemu-w64-setup-20260101.exe"}))
-        self.assertTrue(check_windows_qemu_pin_data({**base, "sha512": "deadbeef"}))
 
     def test_signing_warnings_never_leak_secret_values(self):
         warns = signing_warnings({})

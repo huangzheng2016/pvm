@@ -87,3 +87,17 @@ func parseVersion(v string) (int, bool) {
 	}
 	return n, pre
 }
+
+// CachedUpgrade returns the release the last update check found when it
+// is newer than this pvm, or "". It never fetches.
+func CachedUpgrade(p *paths.Paths) string {
+	var cache upgradeCheckCache
+	data, err := os.ReadFile(filepath.Join(p.Run, "version-check.json"))
+	if err != nil || json.Unmarshal(data, &cache) != nil || buildinfo.Version == "dev" {
+		return ""
+	}
+	if cache.Latest != "" && versionNewer(cache.Latest, buildinfo.Version) {
+		return cache.Latest
+	}
+	return ""
+}

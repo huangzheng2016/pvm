@@ -3,6 +3,7 @@ package vm
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -19,8 +20,11 @@ func TestCreatePrivateSharesAndDistinctManagementKeys(t *testing.T) {
 	if err := os.WriteFile(base, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	img := filepath.Join(t.TempDir(), "qemu-img")
-	if err := os.WriteFile(img, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+	img, script := filepath.Join(t.TempDir(), "qemu-img"), "#!/bin/sh\nexit 0\n"
+	if runtime.GOOS == "windows" {
+		img, script = img+".bat", "@exit /b 0\r\n"
+	}
+	if err := os.WriteFile(img, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	var pubs []string

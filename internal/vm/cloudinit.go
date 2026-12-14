@@ -181,6 +181,14 @@ func sshdMaxStartupsFile() map[string]any {
 	}
 }
 
+// GrubKernelArgsPath is the grub drop-in that carries a guest's kernel args.
+const GrubKernelArgsPath = "/etc/default/grub.d/99-pvm-kernel-args.cfg"
+
+// GrubKernelArgsContent is the drop-in's content for args.
+func GrubKernelArgsContent(args string) string {
+	return fmt.Sprintf("GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT %s\"\n", args)
+}
+
 // grubKernelArgsFile is the grub drop-in carrying spec.KernelArgs; nil
 // when the accelerator needs none.
 func grubKernelArgsFile(spec *Spec) map[string]any {
@@ -188,9 +196,9 @@ func grubKernelArgsFile(spec *Spec) map[string]any {
 		return nil
 	}
 	return map[string]any{
-		"path":        "/etc/default/grub.d/99-pvm-kernel-args.cfg",
+		"path":        GrubKernelArgsPath,
 		"permissions": "0644",
-		"content":     fmt.Sprintf("GRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT %s\"\n", spec.KernelArgs),
+		"content":     GrubKernelArgsContent(spec.KernelArgs),
 	}
 }
 

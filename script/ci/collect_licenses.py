@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect third-party Go module and bundled runtime license texts into THIRD_PARTY_LICENSES."""
+"""Collect third-party Go module and runtime component license texts into THIRD_PARTY_LICENSES."""
 import json
 import subprocess
 import sys
@@ -9,10 +9,10 @@ LICENSE_NAMES = ("LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "COPYING.txt
 
 BUNDLED = [
     (
-        "Bundled QEMU runtime (QEMU, SeaBIOS, EDK2/OVMF, iPXE, libslirp)",
+        "QEMU project builds from pvm-qemu (QEMU, SeaBIOS, EDK2/OVMF, iPXE, libslirp and the libraries they bundle)",
         "GPL-2.0 / LGPL-2.1 / BSD",
         "https://gitlab.com/qemu-project/qemu/-/blob/master/COPYING",
-        "Bundled as independent executables and firmware in ~/.pvm/runtime/qemu.",
+        "Independent executables and firmware, never linked into pvm. pvm installs pinned pvm-qemu release archives into ~/.pvm/runtime/qemu/builds; each pvm-qemu release publishes the complete corresponding source, and v1.4.x pvm releases attach it next to the archives they carry.",
     ),
     (
         "Xpra client and server",

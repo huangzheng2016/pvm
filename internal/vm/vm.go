@@ -51,6 +51,16 @@ type Spec struct {
 	// then runs on the CPU model that is safe without them, and the
 	// daemon clears it and cold-boots once grub carries them.
 	KernelArgsPending bool `json:"kernel_args_pending,omitempty"`
+	// QEMUBuild pins the VM to a registered QEMU build (a pvm-qemu tag or
+	// "official"); empty follows the default build.
+	QEMUBuild string `json:"qemu_build,omitempty"`
+	// Virgl gives the VM a virgl GPU, which needs a build that declares
+	// virgl; see qemu.VMConfig.Virgl.
+	Virgl bool `json:"virgl,omitempty"`
+	// VirglNext asks for the virgl GPU from the VM's next cold start: set
+	// while it ran (pvm qemu use --vm --virgl, offered when an app setting
+	// needs it), as a GPU can only be added to a stopped VM.
+	VirglNext bool `json:"virgl_next,omitempty"`
 
 	// cluster membership (user VMs)
 	ClusterID int    `json:"cluster_id,omitempty"`
@@ -197,7 +207,7 @@ func (s *Spec) QEMUConfig(p *paths.Paths, accel qemu.Accel, linkSock string) qem
 	switch {
 	case s.Role == "gateway":
 		net = qemu.Network{Mode: qemu.NetSlirp, SSHHostPort: s.SSHPort}
-		hotplug = 64 // rp10..rp73, one per cluster VM slot
+		hotplug = native.PCIRootPorts() // rp10.., one per cluster VM slot
 	case linkSock != "":
 		net = qemu.Network{Mode: qemu.NetCluster, LinkSock: linkSock, MAC: s.MAC}
 	default:
@@ -205,30 +215,32 @@ func (s *Spec) QEMUConfig(p *paths.Paths, accel qemu.Accel, linkSock string) qem
 		net = qemu.Network{Mode: qemu.NetSlirp, SSHHostPort: s.SSHPort}
 	}
 	return qemu.VMConfig{
-		Name:            s.Name,
-		CPUs:            s.CPUs,
-		MemMB:           s.MemMB,
-		DiskPath:        s.Disk(p),
-		SeedPath:        s.Seed(p),
-		VarsPath:        s.Vars(p),
-		ConsoleLog:      filepath.Join(dir, "console.log"),
-		QMPSock:         p.QMPSock(s.Name),
-		SerialSock:      p.SerialSock(s.Name),
-		AgentSock:       p.AgentSock(s.Name),
-		StreamSock:      p.StreamSock(s.Name),
-		Network:         net,
-		HotplugPorts:    hotplug,
-		ShareDir:        s.SharedDir(p),
-		NoShare:         s.SharedDir(p) == "",
-		MountDir:        mountDir,
-		ExtraMounts:     mounts,
-		Accel:           accel,
-		GuestKernelArgs: s.bootKernelArgs(),
-		SmbiosSpoof:     s.SmbiosSpoof,
-		UUID:            s.UUID,
-		SMBIOSSerials:   s.smbiosSerialsArray(),
-		GPU:             s.GPU,
-		Balloon:         s.Balloon,
+		Name:              s.Name,
+		CPUs:              s.CPUs,
+		MemMB:             s.MemMB,
+		DiskPath:          s.Disk(p),
+		SeedPath:          s.Seed(p),
+		VarsPath:          s.Vars(p),
+		ConsoleLog:        filepath.Join(dir, "console.log"),
+		QMPSock:           p.QMPSock(s.Name),
+		SerialSock:        p.SerialSock(s.Name),
+		AgentSock:         p.AgentSock(s.Name),
+		StreamSock:        p.StreamSock(s.Name),
+		Network:           net,
+		HotplugPorts:      hotplug,
+		ShareDir:          s.SharedDir(p),
+		NoShare:           s.SharedDir(p) == "",
+		MountDir:          mountDir,
+		ExtraMounts:       mounts,
+		Accel:             accel,
+		GuestKernelArgs:   s.KernelArgs,
+		KernelArgsPending: s.KernelArgsPending,
+		SmbiosSpoof:       s.SmbiosSpoof,
+		UUID:              s.UUID,
+		SMBIOSSerials:     s.smbiosSerialsArray(),
+		GPU:               s.GPU,
+		Virgl:             s.Virgl,
+		Balloon:           s.Balloon,
 	}
 }
 
@@ -286,14 +298,6 @@ func randomSerial() (string, error) {
 		b[i] = serialAlphabet[int(v)%len(serialAlphabet)]
 	}
 	return string(b[:]), nil
-}
-
-// bootKernelArgs are the kernel args the next boot is known to have.
-func (s *Spec) bootKernelArgs() string {
-	if s.KernelArgsPending {
-		return ""
-	}
-	return s.KernelArgs
 }
 
 // Create builds the VM directory: overlay disk, UEFI vars, seed ISO,

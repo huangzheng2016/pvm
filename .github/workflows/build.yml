@@ -17,10 +17,9 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  GO_VERSION: '1.27.4'
+  GO_VERSION: '1.27.5'
   GARBLE_VERSION: 'v0.18.0'
   GOVULNCHECK_VERSION: 'v1.9.0'
-  CYCLONEDX_VERSION: 'v1.12.0'
   UBUNTU_MIRROR: 'https://mirrors.edge.kernel.org/ubuntu/'
   COPYFILE_DISABLE: '1'
   GARBLE_CACHE: ${{ github.workspace }}/.cache/garble
@@ -36,7 +35,7 @@ jobs:
     outputs:
       run_id: ${{ steps.reuse.outputs.run_id }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Validate release version
@@ -66,10 +65,10 @@ jobs:
             out: pvm_linux_arm64
             host: false
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
@@ -78,7 +77,7 @@ jobs:
         run: |
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache.outputs.build }}
@@ -95,7 +94,7 @@ jobs:
           GOOS=windows GOARCH=amd64 go vet ./...
           GOOS=windows GOARCH=amd64 go build ./...
           sh -n scripts/install.sh
-          bash -n script/build.sh script/pack_assets.sh script/qemu/*.sh script/windows/*.sh
+          for f in script/build.sh script/pack_assets.sh script/ci/*.sh script/windows/*.sh; do bash -n "$f"; done
           python3 -B -m unittest discover -s script/ci -p 'test_*.py'
       - name: Test and vet native VPS agent
         if: ${{ !matrix.host }}
@@ -104,7 +103,7 @@ jobs:
           go vet ./internal/exit ./internal/tunnel ./internal/warp ./internal/keys ./internal/fsutil
       - name: Cache build tools
         if: matrix.host
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/bin/garble
           key: tools-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-garble${{ env.GARBLE_VERSION }}
@@ -113,8 +112,6 @@ jobs:
         run: |
           if ! command -v garble >/dev/null; then go install mvdan.cc/garble@"$GARBLE_VERSION"; fi
       - name: Build once and check embedded documentation
-        env:
-          PVM_PACK_QEMU: '0'
         run: |
           export PVM_VERSION="$(cat VERSION)"
           if [ '${{ matrix.host }}' = 'true' ]; then
@@ -148,6 +145,22 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # Every pvm-qemu pin must match its release and pass its attestation.
+  pins:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the pinned pvm-qemu builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./script/ci/fetch-qemu-builds.sh
+
   windows:
     needs: prepare
     if: needs.prepare.outputs.run_id == ''
@@ -157,10 +170,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
@@ -169,7 +182,7 @@ jobs:
         run: |
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache.outputs.build }}
@@ -177,13 +190,14 @@ jobs:
           key: go-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
           restore-keys: |
             go-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}-
-      # The suite is written for Unix; these packages and cli tests pass on
-      # Windows. Grow the lists as tests are fixed or skipped one by one.
+      # The suite is written for Unix: tests that need Unix permission bits,
+      # sockets or shell scripts skip on Windows with the reason. Of cli, which
+      # spawns itself, only these tests run here.
       - name: Test and vet on Windows
         run: |
           go vet ./...
           go build ./...
-          go test ./cmd/agent ./cmd/assetpack ./cmd/pvm ./internal/agent ./internal/assets ./internal/cluster ./internal/config             ./internal/gw/policy ./internal/gw/rules ./internal/stream ./internal/tunnel ./internal/warp             ./internal/workspace ./internal/workspace/guest ./internal/workspace/sftpd ./internal/workspace/threeway
+          go test $(go list ./... | grep -v '/internal/cli$')
           go test ./internal/cli -run '^(TestClip|TestExtractClip|TestResolveVM|TestResolveImageSpec|TestWorkspace|TestVMWorkspaceNotes|TestRewriteWorkspaceArgsForWSL)'
 
   network:
@@ -192,10 +206,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
@@ -204,7 +218,7 @@ jobs:
         run: |
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache.outputs.build }}
@@ -225,10 +239,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
@@ -237,7 +251,7 @@ jobs:
         run: |
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache.outputs.build }}
@@ -252,8 +266,8 @@ jobs:
         run: go test ./internal/agent -run '^$' -fuzz '^FuzzReadFrameBounded$' -fuzztime=15s -parallel=2
 
   package:
-    needs: [prepare, native, windows, network, vulnerabilities]
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.prepare.result == 'success' && (needs.prepare.outputs.run_id != '' || (needs.native.result == 'success' && needs.windows.result == 'success' && needs.network.result == 'success' && needs.vulnerabilities.result == 'success'))
+    needs: [prepare, pins, native, windows, network, vulnerabilities]
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.prepare.result == 'success' && needs.pins.result == 'success' && (needs.prepare.outputs.run_id != '' || (needs.native.result == 'success' && needs.windows.result == 'success' && needs.network.result == 'success' && needs.vulnerabilities.result == 'success'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -270,10 +284,10 @@ jobs:
           - os: macos-15
             out: pvm_darwin_arm64
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
@@ -282,7 +296,7 @@ jobs:
         run: |
           echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
           echo "modules=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache.outputs.build }}
@@ -307,31 +321,13 @@ jobs:
           chmod +x pvm
           test "$(./pvm version)" = "$(cat VERSION)"
           go version -m pvm > "$RUNNER_TEMP/build-info.txt"
-          grep -F 'go1.27.4' "$RUNNER_TEMP/build-info.txt"
+          grep -F 'go1.27.5' "$RUNNER_TEMP/build-info.txt"
           grep -F 'github.com/huangzheng2016/pvm/cmd/pvm' "$RUNNER_TEMP/build-info.txt"
           if [ '${{ matrix.out }}' = 'pvm_linux_amd64' ]; then
             go version -m pvm.exe > "$RUNNER_TEMP/build-info-win.txt"
-            grep -F 'go1.27.4' "$RUNNER_TEMP/build-info-win.txt"
+            grep -F 'go1.27.5' "$RUNNER_TEMP/build-info-win.txt"
             grep -F 'github.com/huangzheng2016/pvm/cmd/pvm' "$RUNNER_TEMP/build-info-win.txt"
           fi
-      - name: Record QEMU package inputs
-        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
-        run: |
-          brew info --json=v2 qemu > qemu-formula.json
-          echo "QEMU_INPUT_HASH=$(shasum -a 256 qemu-formula.json | cut -d' ' -f1)" >> "$GITHUB_ENV"
-      - name: Cache QEMU downloads
-        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/Library/Caches/Homebrew/downloads
-          key: qemu-${{ runner.os }}-${{ runner.arch }}-${{ env.QEMU_INPUT_HASH }}
-      - name: Install release QEMU
-        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/')
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-        run: |
-          brew install qemu
-          brew info --json=v2 --installed > qemu-installed.json
       - name: Check release readiness
         if: startsWith(github.ref, 'refs/tags/')
         env:
@@ -347,7 +343,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${MACOS_CERTIFICATE_P12_BASE64:-}" ]; then
-            echo 'No distribution certificate configured; runtime uses ad-hoc signing.'
+            echo 'No distribution certificate configured; pvm uses ad-hoc signing.'
             exit 0
           fi
           CERT_PATH="$RUNNER_TEMP/pvm-codesign.p12"
@@ -366,27 +362,20 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           PVM_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ '${{ runner.os }}' = 'macOS' ]; then
-            ./script/qemu/pack-runtime.sh
             codesign -s "${PVM_CODESIGN_IDENTITY:--}" --force pvm >/dev/null 2>&1
-            tar -czf pvm-qemu-runtime-aarch64.tar.gz -C "$HOME/.pvm/runtime/qemu" aarch64
           fi
           if [ '${{ matrix.out }}' = 'pvm_linux_amd64' ]; then
             printf '%s\n' "$UBUNTU_MIRROR" | sudo tee /etc/apt/apt-mirrors.txt
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends p7zip-full unzip qemu-system-x86 qemu-system-common qemu-system-data seabios ipxe-qemu qemu-utils patchelf nsis wixl
-            QEMU_METADATA_JSON=qemu-windows.json ./script/qemu/pack-windows-runtime.sh "$RUNNER_TEMP/win-qemu/x86_64"
-            tar -czf pvm-qemu-runtime-windows-x86_64.tar.gz -C "$RUNNER_TEMP/win-qemu" x86_64
+            sudo apt-get install -y --no-install-recommends p7zip-full unzip nsis wixl
             ./script/windows/fetch-xpra-client.sh "$RUNNER_TEMP/win-xpra"
-            ./script/windows/pack-setup.sh pvm.exe "$RUNNER_TEMP/win-qemu/x86_64" "$RUNNER_TEMP/win-xpra" pvm_windows_amd64_setup
-            QEMU_METADATA_JSON=qemu-linux.json ./script/qemu/pack-linux-runtime.sh "$RUNNER_TEMP/linux-qemu/x86_64"
-            tar -czf pvm-qemu-runtime-linux-x86_64.tar.gz -C "$RUNNER_TEMP/linux-qemu" x86_64
+            ./script/windows/pack-setup.sh pvm.exe "$RUNNER_TEMP/win-xpra" pvm_windows_amd64_setup
             tar -czf pvm_windows_amd64.tar.gz pvm.exe
-            go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@"$CYCLONEDX_VERSION" bin -json -std -version "$(cat VERSION)" -output pvm_windows_amd64.cdx.json pvm.exe
           fi
           tar -czf '${{ matrix.out }}.tar.gz' pvm
-          go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@"$CYCLONEDX_VERSION" bin -json -std -version "$(cat VERSION)" -output '${{ matrix.out }}.cdx.json' pvm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: startsWith(github.ref, 'refs/tags/')
         with:
@@ -394,10 +383,9 @@ jobs:
           if-no-files-found: error
           path: |
             *.tar.gz
-            *.cdx.json
-            qemu-*.json
             *_setup.exe
             *_setup.msi
+            *.deb
       - name: Remove temporary signing credentials
         if: always() && runner.os == 'macOS'
         run: |
@@ -421,12 +409,14 @@ jobs:
           merge-multiple: true
       - name: Hash release artifacts
         working-directory: release
-        run: sha256sum *.tar.gz *.json *_setup.exe *_setup.msi > SHA256SUMS
+        run: sha256sum *.tar.gz *_setup.exe *_setup.msi *.deb > SHA256SUMS
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: release/*
-      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ github.ref_name }}
+          # an rc tag must not become Latest, which install.sh and pvm upgrade use
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: release/*
           fail_on_unmatched_files: true

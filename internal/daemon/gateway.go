@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -65,12 +64,12 @@ func (s *Server) ensureCluster(id int) (*cluster.Cluster, error) {
 }
 
 // ensureGatewayKernelArgs cold-boots the gateway when the running kernel
-// lacks spec.KernelArgs, or while they are pending and it runs on the CPU
-// model for kernels without them: cloud-init installs them into grub
-// during the first boot, which itself still runs without them, and
-// -no-reboot guests cannot restart themselves. The caller holds the
-// gateway deploy gate, so the restarted gateway's own deploy waits for
-// this one.
+// does not have the args its CPU profile needs, or while they are pending
+// and it runs on the CPU model for kernels without them: cloud-init
+// installs them into grub during the first boot, which itself still runs
+// without them, and -no-reboot guests cannot restart themselves. The
+// caller holds the gateway deploy gate, so the restarted gateway's own
+// deploy waits for this one.
 func (s *Server) ensureGatewayKernelArgs(ctx context.Context, gw *vm.Spec) (bool, error) {
 	// /etc/pvm and the grub drop-in only exist once runcmd finishes.
 	if out, err := s.sshRunCtx(ctx, gw, "sudo cloud-init status --wait"); err != nil {
@@ -83,24 +82,22 @@ func (s *Server) ensureGatewayKernelArgs(ctx context.Context, gw *vm.Spec) (bool
 	if st == nil {
 		return false, fmt.Errorf("gateway %s not running", gw.Name)
 	}
+	want, ok, err := s.wantKernelArgs(gw, st)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
 	cmdline, err := s.sshRunCtx(ctx, gw, "cat /proc/cmdline")
 	if err != nil {
 		return false, fmt.Errorf("read guest kernel cmdline: %w", err)
 	}
-	have := strings.Fields(cmdline)
-	missing := false
-	check := "sync"
-	for _, arg := range strings.Fields(gw.KernelArgs) {
-		if !slices.Contains(have, arg) {
-			missing = true
-		}
-		check += " && sudo grep -qwF -- '" + arg + "' /boot/grub/grub.cfg"
-	}
-	if !missing && !gw.KernelArgsPending {
+	if cmdlineMatches(cmdline, want) && !gw.KernelArgsPending && want == gw.KernelArgs {
 		return false, nil
 	}
-	if out, err := s.sshRunCtx(ctx, gw, check); err != nil {
-		return false, fmt.Errorf("guest grub lacks kernel args %q: %v\n%s", gw.KernelArgs, err, out)
+	if err := s.installKernelArgs(ctx, gw, want); err != nil {
+		return false, err
 	}
 	lock := qemu.LockVM(gw.Name)
 	lock.Lock()
@@ -113,10 +110,10 @@ func (s *Server) ensureGatewayKernelArgs(ctx context.Context, gw *vm.Spec) (bool
 	if cur == nil || cur.PID != st.PID {
 		return false, fmt.Errorf("gateway %s changed state during kernel-args check", gw.Name)
 	}
-	if err := s.clearKernelArgsPending(gw); err != nil {
+	if err := s.recordKernelArgs(gw, want, false); err != nil {
 		return false, err
 	}
-	log.Printf("gateway %s: cold boot to apply guest kernel args %q", gw.Name, gw.KernelArgs)
+	log.Printf("gateway %s: cold boot to apply guest kernel args %s", gw.Name, kernelArgsLabel(want))
 	if err := inst.Stop(); err != nil {
 		return false, fmt.Errorf("stop gateway for kernel args: %w", err)
 	}
@@ -263,16 +260,20 @@ func (s *Server) createGatewayVM(cl *cluster.Cluster) (*vm.Spec, error) {
 	if base == "" {
 		return nil, fmt.Errorf("gateway needs an ubuntu base image; run `pvm image fetch ubuntu:26.04`")
 	}
+	tc, accel, err := s.qemu()
+	if err != nil {
+		return nil, err
+	}
 	spec := &vm.Spec{
 		Name: cl.Gateway, Image: imgSpec, Role: "gateway",
 		User: "pvmgw", GuestUID: vm.HostUID(),
 		// Current Ubuntu initramfs decompression exceeds a 512 MiB guest.
 		CPUs: 1, MemMB: 1024, DiskGB: 10,
 		SSHPort: port, BaseDisk: base, ClusterID: cl.ID,
-		KernelArgs: s.Accel.GuestKernelArgs(),
+		KernelArgs: qemu.CPUProfile{Accel: accel}.KernelArgs(),
 	}
 	spec.KernelArgsPending = spec.KernelArgs != ""
-	if err := vm.Create(s.P, s.TC, spec); err != nil {
+	if err := vm.Create(s.P, tc, spec); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()

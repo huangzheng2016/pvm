@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -158,7 +159,7 @@ func Bake(o *BakeOptions) (result *GoldenEntry, retErr error) {
 			GuestUID:  vm.HostUID(),
 			CPUs:      cpus, MemMB: mem, DiskGB: disk,
 			SSHPort: port, BaseDisk: base,
-			KernelArgs: o.Accel.GuestKernelArgs(),
+			KernelArgs: qemu.CPUProfile{Accel: o.Accel}.KernelArgs(),
 		}
 		fmt.Fprintf(o.Out, "creating build vm %s (base %s)\n", name, ref.FileName())
 		if err := vm.Create(o.P, o.TC, spec); err != nil {
@@ -302,6 +303,9 @@ func Bake(o *BakeOptions) (result *GoldenEntry, retErr error) {
 		Packages:   append(append(append([]string{}, GoldenPackages...), DesktopPackages...), XpraPackages...),
 		KernelArgs: spec.KernelArgs,
 	}
+	if o.TC != nil && o.TC.Build != nil {
+		entry.QEMUBuild = o.TC.Build.String()
+	}
 	if err := os.MkdirAll(GoldenDir(o.P.Images), 0o755); err != nil {
 		return nil, err
 	}
@@ -323,12 +327,12 @@ func Bake(o *BakeOptions) (result *GoldenEntry, retErr error) {
 	return &entry, nil
 }
 
-// firstBootConfig boots the base image without the accelerator's guest
-// kernel args: the cloud image does not carry them until cloud-init has
+// firstBootConfig boots the base image as one without the guest kernel
+// args: the cloud image does not carry them until cloud-init has
 // installed the grub drop-in, and under WHPX a kernel without noxsave
-// must not run on the host CPU model (see qemu.Accel.ArgsForGuest).
+// must not run on the host CPU model (see qemu.CPUProfile.Args).
 func firstBootConfig(cfg qemu.VMConfig) qemu.VMConfig {
-	cfg.GuestKernelArgs = ""
+	cfg.KernelArgsPending = true
 	return cfg
 }
 
@@ -352,6 +356,11 @@ func applyKernelArgs(out io.Writer, r *sshRunner, inst *qemu.Instance, cfg qemu.
 	if err := inst.Stop(); err != nil {
 		return fmt.Errorf("stop build vm for kernel args: %w", err)
 	}
+	// The host can release the old QEMU's ssh forward port shortly after
+	// the process is gone; restarting before then fails the hostfwd bind.
+	if err := waitTCPPortFree(r.port, 15*time.Second); err != nil {
+		return fmt.Errorf("restart build vm for kernel args: %w", err)
+	}
 	inst.Cfg = cfg
 	if err := inst.Start(); err != nil {
 		return fmt.Errorf("restart build vm for kernel args: %w", err)
@@ -370,6 +379,21 @@ func applyKernelArgs(out io.Writer, r *sshRunner, inst *qemu.Instance, cfg qemu.
 		}
 	}
 	return nil
+}
+
+func waitTCPPortFree(port int, timeout time.Duration) error {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	deadline := time.Now().Add(timeout)
+	for {
+		l, err := net.Listen("tcp", addr)
+		if err == nil {
+			return l.Close()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("ssh port %d still in use after %s: %v", port, timeout, err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 // guestPanicNote returns the guest kernel's panic line from the console

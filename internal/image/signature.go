@@ -73,18 +73,22 @@ func verifyChecksumSignature(r *Ref, sums []byte) error {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	sumsPath, sigPath := filepath.Join(dir, "checksums"), filepath.Join(dir, "checksums.sig")
-	if err := os.WriteFile(sumsPath, sums, 0600); err != nil {
-		return err
+	trusted, err := os.ReadFile(keyring)
+	if err != nil {
+		return fmt.Errorf("trusted keyring: %w", err)
 	}
-	if err := os.WriteFile(sigPath, signature, 0600); err != nil {
-		return err
+	for name, data := range map[string][]byte{"checksums": sums, "checksums.sig": signature, "trusted.gpg": trusted} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			return err
+		}
 	}
 	// An empty private home prevents a personal or system-default keyring from
-	// expanding trust beyond the explicitly supplied publisher keys.
+	// expanding trust beyond the explicitly supplied publisher keys. Paths are
+	// relative to it because the gpgv of Git for Windows rejects C:\ paths.
 	verifyCtx, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
-	cmd := exec.CommandContext(verifyCtx, binary, "--homedir", dir, "--keyring", keyring, sigPath, sumsPath)
+	cmd := exec.CommandContext(verifyCtx, binary, "--homedir", ".", "--keyring", "./trusted.gpg", "checksums.sig", "checksums")
+	cmd.Dir = dir
 	if err := cmd.Run(); err != nil {
 		if verifyCtx.Err() != nil {
 			return fmt.Errorf("verify checksum signature: %w", verifyCtx.Err())
