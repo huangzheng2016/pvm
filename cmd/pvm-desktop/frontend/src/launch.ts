@@ -6,7 +6,7 @@
 // launch is over. An open window is never taken away from the user.
 
 import { backend, errorText, onTask, openURL, windowIsMinimised, type Task } from "./api";
-import { button, command, dialog, h, type Child } from "./dom";
+import { button, dialog, h, type Child } from "./dom";
 import { t } from "./i18n";
 import { icon } from "./icons";
 import { platform, xpraAvailable } from "./shell";
@@ -94,13 +94,13 @@ export function ensureXpra(): boolean {
   }
   const p = platform();
   const how = p === "darwin" ? t.launch.xpraMac : p === "linux" ? t.launch.xpraLinux : t.launch.xpraWindows;
+  const url = p === "darwin" ? "https://xpra.org/dists/macos/" : "https://xpra.org/";
   dialog({
     title: [t.launch.xpraTitle],
     content: [
       h("p", null, t.launch.xpraText),
       h("p", null, how),
-      p === "darwin" && command("brew install --cask xpra"),
-      p !== "windows" && h("div", { class: "row-gap" }, button(t.launch.xpraDownload, () => openURL("https://xpra.org/"), { size: "sm", icon: "route", key: "xpra:download" })),
+      p !== "windows" && h("div", { class: "row-gap" }, button(t.launch.xpraDownload, () => openURL(url), { size: "sm", icon: "route", key: "xpra:download" })),
     ],
     submit: t.common.dismiss,
     narrow: true,

@@ -29,13 +29,35 @@ type Paths struct {
 
 func Default() (*Paths, error) {
 	if env := os.Getenv("PVM_HOME"); env != "" {
-		return New(env), nil
+		dir, err := NormalizeHome(env)
+		if err != nil {
+			return nil, err
+		}
+		return New(dir), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
 	return New(filepath.Join(home, ".pvm")), nil
+}
+
+// NormalizeHome expands a leading "~" and resolves dir to an absolute path so
+// a relative PVM_HOME does not point to different state directories as the
+// working directory changes.
+func NormalizeHome(dir string) (string, error) {
+	if dir == "~" || strings.HasPrefix(dir, "~/") || runtime.GOOS == "windows" && strings.HasPrefix(dir, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		if dir == "~" {
+			dir = home
+		} else {
+			dir = filepath.Join(home, dir[2:])
+		}
+	}
+	return filepath.Abs(dir)
 }
 
 func New(home string) *Paths {

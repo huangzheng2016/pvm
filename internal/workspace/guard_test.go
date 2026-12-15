@@ -82,6 +82,10 @@ func TestCheckUploadSourceCredentials(t *testing.T) {
 		".gitconfig": ".gitconfig", ".npmrc": ".npmrc", ".pypirc": ".pypirc", ".azure/tok": ".azure",
 		".env": ".env", "config/.env.production": "config/.env.production",
 		"certs/server.pem": "certs/server.pem", "keys/id_ed25519": "keys/id_ed25519", "store.p12": "store.p12",
+		".claude/settings.json": ".claude", ".claude.json": ".claude.json",
+		".codex/auth.json": ".codex", ".gemini/oauth_creds.json": ".gemini",
+		"Library/Keychains/login.keychain-db": "Library/Keychains",
+		".cargo/credentials.toml":             ".cargo/credentials.toml",
 	} {
 		project := t.TempDir()
 		write(t, project, "main.go", "x")
@@ -114,5 +118,37 @@ func TestCheckUploadSourceCredentials(t *testing.T) {
 	}
 	if err := CheckUploadSource(project, []string{home}, filepath.Join(home, ".pvm"), nil); err != nil {
 		t.Fatalf("env templates and source files must be shareable: %v", err)
+	}
+}
+
+func TestGuardAgentKeychainAndCargoCredentials(t *testing.T) {
+	home := t.TempDir()
+	pvmHome := filepath.Join(home, ".pvm")
+	for _, rel := range []string{
+		".claude/credentials.json", ".claude.json", ".codex/config.toml", ".gemini/settings.json",
+		"nested/Library/Keychains/login.keychain-db", ".cargo/credentials", ".cargo/credentials.toml",
+	} {
+		project := t.TempDir()
+		write(t, project, rel, "secret")
+		err := CheckUploadSource(project, []string{home}, pvmHome, nil)
+		if err == nil || !strings.Contains(err.Error(), "credentials") {
+			t.Errorf("%s: expected credential refusal, got %v", rel, err)
+		}
+	}
+
+	// Sharing ~/Library or ~/.cargo directly must also catch the credentials inside.
+	for _, rel := range []string{"Library/Keychains/login.keychain-db", ".cargo/credentials.toml"} {
+		parent := filepath.Join(home, filepath.Dir(rel))
+		write(t, parent, filepath.Base(rel), "secret")
+		if err := CheckUploadSource(parent, []string{home}, pvmHome, nil); err == nil {
+			t.Errorf("sharing %s parent: expected refusal", rel)
+		}
+	}
+
+	// Non-credential agent/Cargo configuration in a project stays shareable.
+	project := t.TempDir()
+	write(t, project, ".cargo/config.toml", "[build]\n")
+	if err := CheckUploadSource(project, []string{home}, pvmHome, nil); err != nil {
+		t.Fatalf("project .cargo/config.toml must be shareable: %v", err)
 	}
 }

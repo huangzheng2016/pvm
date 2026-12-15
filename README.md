@@ -48,7 +48,7 @@ Both installers put `pvm.exe` and `pvm-desktop.exe` in `%LOCALAPPDATA%\pvm`, add
 - Stay with the installer type you started with; each refuses to run over the other. To switch, uninstall in Settings > Apps first.
 - `pvm upgrade` updates only `pvm.exe`. Run the new installer to update PVM Desktop.
 - Uninstalling keeps your VMs, keys, configuration and QEMU builds under `~/.pvm`. The builds are in `~/.pvm\runtime\qemu\builds`; delete them yourself if you no longer need them.
-- pvm v1.4.0 and later no longer use the QEMU that v1.3.x and its installers bundled. After an upgrade, set QEMU up in PVM Desktop or with `pvm qemu install`, and remove the old folder with `pvm qemu gc`.
+- pvm v2.0.0 and later no longer use the QEMU that v1.3.x and its installers bundled. After an upgrade, set QEMU up in PVM Desktop or with `pvm qemu install`, and remove the old folder with `pvm qemu gc`.
 
 <details>
 <summary>More about the Windows installers</summary>
@@ -84,7 +84,7 @@ Install GitHub CLI (`gh`), then:
 curl -fsSL https://raw.githubusercontent.com/huangzheng2016/pvm/master/scripts/install.sh | sh
 ```
 
-The script installs `pvm` to `~/.local/bin` (`INSTALL_DIR` changes it). It checks the checksum and the GitHub build attestation before replacing anything, and keeps the previous version. The attestation lookups are anonymous; when a shared address has used up GitHub's hourly limit for them, set `GH_TOKEN` to a GitHub token. Then it sets up QEMU as `PVM_QEMU` says: `project` (the default) runs `pvm qemu install -y`, `official` runs `pvm qemu use official -y` with the QEMU you installed from Homebrew or your distribution, and `none` only prints those commands. If QEMU setup fails, pvm stays installed and the script exits non-zero. It installs v1.4.0 and later; for an older `TAG`, it prints the URL of that version's own script.
+The script installs `pvm` to `~/.local/bin` (`INSTALL_DIR` changes it). It checks the checksum and the GitHub build attestation before replacing anything, and keeps the previous version. The attestation lookups are anonymous; when a shared address has used up GitHub's hourly limit for them, set `GH_TOKEN` to a GitHub token. Then it sets up QEMU as `PVM_QEMU` says: `project` (the default) runs `pvm qemu install -y`, `official` runs `pvm qemu use official -y` with the QEMU you installed from Homebrew or your distribution, and `none` only prints those commands. If QEMU setup fails, pvm stays installed and the script exits non-zero. It installs v2.0.0 and later; for an older `TAG`, it prints the URL of that version's own script.
 
 ### Quickstart
 
@@ -160,7 +160,7 @@ Changes made with `pvm app config` apply to open windows at once.
 
 `pvm desktop dev1` opens the VM's XFCE desktop in a browser tab through noVNC, on a loopback URL. `--public` listens on all interfaces and still requires the VNC password.
 
-`pvm desktop dev1 --modern` opens the same desktop in one window on the host, through Xpra like `pvm app`, with the VM's `pvm app config` settings for the clipboard, file drops and sound, and the host input method. Resizing the window resizes the desktop. It is opt-in for now; `--legacy` names the noVNC page, which is the default until 1.6.x makes `--modern` the default. `pvm desktop dev1 --stop` stops either.
+`pvm desktop dev1 --modern` opens the same desktop in one window on the host, through Xpra like `pvm app`, with the VM's `pvm app config` settings for the clipboard, file drops and sound, and the host input method. Resizing the window resizes the desktop. It is opt-in for now; `--legacy` names the noVNC page, which is the default while `--modern` remains opt-in. `pvm desktop dev1 --stop` stops either.
 
 Snap apps, such as Ubuntu's Firefox, cannot start in either desktop; trying shows a dialog that names the `pvm app` command to use instead.
 
@@ -261,11 +261,13 @@ sudo pvm-exit invite laptop        # prints: pvm exit add my-exit --invite pvmx1
 
 From a host that reaches the VPS over SSH, `pvm exit invite my-exit laptop` makes the invite there and prints the `pvm exit add` line for the other computer; it remembers the SSH destination of `pvm exit deploy`, or takes `--ssh root@vps.example.com` once, and `--ttl` sets how long the invite lasts (at most 24h). PVM Desktop has the same as "Create an invite" on a pvm-exit's page.
 
-An invite works once and expires after 15 minutes. It gives the host its own token, which can register peers but not manage the server; `pvm-exit token ls` and `pvm-exit token rm <id>` list and revoke them, and `pvm exit rm` revokes the host's own token once it has no peer left. A VPS deployed with `pvm exit-agent install` by pvm v1.3.x or earlier moves over with `pvm-exit init --migrate` (or `pvm exit deploy ... --migrate`), keeping its token, fingerprint and peers. pvm v1.4.0 no longer has `pvm exit-agent`, so migrate such a VPS before upgrading the pvm on it. [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh) has the details.
+An invite works once and expires after 15 minutes. It gives the host its own token, which can register peers but not manage the server; `pvm-exit token ls` and `pvm-exit token rm <id>` list and revoke them, and `pvm exit rm` revokes the host's own token once it has no peer left. A VPS deployed with `pvm exit-agent install` by pvm v1.3.x or earlier moves over with `pvm-exit init --migrate` (or `pvm exit deploy ... --migrate`), keeping its token, fingerprint and peers. pvm v2.0.0 no longer has `pvm exit-agent`, so migrate such a VPS before upgrading the pvm on it. [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh) has the details.
 
 The VPS firewall must accept TCP 18443 (control), UDP 18443 (WireGuard over UDP) and TCP 18444 (WireGuard over TCP), and must forward traffic from the `pvmexit0` and `pvmexit1` devices. ufw's default `deny (routed)` blocks that forwarding; allow it, with `eth0` replaced by the internet-facing interface:
 
 ```bash
+ufw allow in on pvmexit0
+ufw allow in on pvmexit1
 ufw route allow in on pvmexit0 out on eth0
 ufw route allow in on pvmexit1 out on eth0
 ```

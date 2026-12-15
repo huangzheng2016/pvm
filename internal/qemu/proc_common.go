@@ -1,6 +1,10 @@
 package qemu
 
-import "strings"
+import (
+	"runtime"
+	"strings"
+	"time"
+)
 
 // ProcIdentity prevents a recycled PID from being signalled by mistake.
 type ProcIdentity struct {
@@ -32,7 +36,20 @@ func sameProcess(cur, rec *ProcIdentity) bool {
 	if cur.Comm != rec.Comm {
 		return false
 	}
-	return startedWithoutState(cur.Started) == startedWithoutState(rec.Started)
+	got, want := startedWithoutState(cur.Started), startedWithoutState(rec.Started)
+	if got == want {
+		return true
+	}
+	// macOS run.json files written before v2.0.0 recorded ps lstart in the
+	// local timezone; IdentityOf now uses UTC via sysctl. Accept a legacy
+	// timestamp that names the same instant in the current local timezone.
+	if runtime.GOOS == "darwin" && strings.HasPrefix(cur.Comm, "qemu-system-") {
+		const layout = "Mon Jan _2 15:04:05 2006"
+		utcTime, err1 := time.Parse(layout, got)
+		localTime, err2 := time.ParseInLocation(layout, want, time.Local)
+		return err1 == nil && err2 == nil && utcTime.Equal(localTime)
+	}
+	return false
 }
 
 // exitedZombie reports a zombie that has fully exited. When QEMU exits with

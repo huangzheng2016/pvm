@@ -2,12 +2,12 @@ package desktop
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 
 	"github.com/huangzheng2016/pvm/internal/daemon"
 	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/shellenv"
 )
 
 // system is what the app asks of the desktop itself, apart from pvm.
@@ -65,7 +65,10 @@ func hostXpraAvailable() bool {
 	if exe, err := os.Executable(); err == nil {
 		exeDir = filepath.Dir(exe)
 	}
-	return xpraAvailable(runtime.GOOS, exeDir, os.Getenv, os.Stat, exec.LookPath)
+	// pvmRunner gives pvm the login shell's cached PATH; look for xpra in
+	// the same PATH so the preflight agrees with `pvm app`. A client of
+	// the wrong release line still passes here and `pvm app` names it.
+	return xpraAvailable(runtime.GOOS, exeDir, os.Getenv, os.Stat, shellenv.LookPath)
 }
 
 // xpraAvailable reports whether a host Xpra client is installed, without

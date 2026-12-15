@@ -525,8 +525,8 @@ export const en = {
     transport: "Transport",
     transportAuto: "Auto",
     transportTcp: "TCP (when UDP is blocked)",
-    planned: "pvm 1.5 cannot change this yet.",
-    plannedNew: "pvm 1.5 cannot do this yet.",
+    planned: "This pvm version cannot change this yet.",
+    plannedNew: "This pvm version cannot do this yet.",
     account: "Account",
     registered: "Registered",
     device: "Device",
@@ -808,7 +808,8 @@ export const en = {
     whenAsk: "Ask first",
     newer: (v: string) => v + " is available",
     toQemu: "Manage",
-    upgradeHow: "Update from a terminal; it replaces pvm and PVM Desktop and restarts the daemon:",
+    upgradeHow:
+      "pvm upgrade updates only the pvm command line tool and restarts the daemon. To update PVM Desktop, install the new DMG on macOS, install the new .deb on Linux, or run the new installer on Windows. Update the command line tool in a terminal:",
     checkUpgrade: "Check for updates",
     title: "Settings",
     readError: "Cannot read the settings: ",
@@ -846,7 +847,7 @@ export const en = {
     versions: (app: string, daemon: string, command: Node): Part[] => [
       "PVM Desktop is " + app + " and pvm is " + daemon + ". ",
       command,
-      " replaces the pvm command line only: install the matching PVM Desktop package again to bring it to the same version.",
+      " updates only the pvm command line tool: to update PVM Desktop to the same version, install the matching DMG on macOS, .deb on Linux, or installer on Windows.",
     ],
     fallback: (n: number) =>
       (n === 1 ? "1 running VM fell" : n + " running VMs fell") +
@@ -913,11 +914,12 @@ export const en = {
     tileStarting: (vm: string) => "starting " + vm,
     tileOpening: "opening",
     xpraTitle: "Install the Xpra client",
-    xpraText: "PVM Desktop needs the Xpra client on this computer to show windows from a VM.",
-    xpraMac: "Install Xpra.app from xpra.org (or with Homebrew), then open the program again.",
-    xpraLinux: "Install xpra 6.5.x from the xpra.org repository for your distribution, then open the program again.",
-    xpraWindows: "Run the pvm installer again to install the Xpra client it carries, then open the program again.",
-    xpraDownload: "Open xpra.org",
+    xpraText: "PVM Desktop needs the Xpra 6.5.x client on this computer to show windows from a VM, matching the Xpra 6.5.x server in the VM.",
+    xpraMac:
+      "Download the Xpra 6.5.x .dmg from https://xpra.org/dists/macos/ and install Xpra.app into /Applications, then open the program again. The Homebrew cask may carry a different release that does not match the guest's 6.5.x.",
+    xpraLinux: "Install xpra 6.5.x from the xpra.org repository for your distribution and pin it to 6.5.*, then open the program again.",
+    xpraWindows: "Run the pvm installer again to install the Xpra 6.5.x client it carries, then open the program again.",
+    xpraDownload: "Open Xpra 6.5.x downloads",
   },
 
   apps: {

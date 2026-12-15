@@ -16,7 +16,7 @@ func TestServiceDarwinPlistEscapesAndSetsPath(t *testing.T) {
 	exe := `/Applications/pvm & co/bin/"pvm"`
 	logPath := `/Users/a & b/.pvm/<daemon>.log`
 	pathEnv := servicePathEnv("/Users/a & b", "/opt/homebrew/bin")
-	def := launchdPlist(exe, logPath, logPath, pathEnv)
+	def := launchdPlist(exe, logPath, logPath, pathEnv, "")
 	var v any
 	if err := xml.Unmarshal([]byte(def), &v); err != nil {
 		t.Fatalf("plist is not valid XML: %v\n%s", err, def)
@@ -30,6 +30,46 @@ func TestServiceDarwinPlistEscapesAndSetsPath(t *testing.T) {
 	}
 	if serviceState(def) != ServiceCurrent {
 		t.Fatal("plist with --at-login must be ServiceCurrent")
+	}
+}
+
+func TestServiceDarwinPlistIncludesPVMHome(t *testing.T) {
+	plistEnv := func(def string) map[string]string {
+		out := map[string]string{}
+		dec := xml.NewDecoder(strings.NewReader(def))
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return out
+			}
+			if se, ok := tok.(xml.StartElement); ok && se.Name.Local == "dict" {
+				for k, v := range readPlistValue(dec, se).dict["EnvironmentVariables"].dict {
+					out[k] = v.str
+				}
+				return out
+			}
+		}
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PVM_HOME", "")
+	if got, err := servicePVMHomeEnv(); err != nil || got != "" {
+		t.Fatalf("unset PVM_HOME = %q, %v", got, err)
+	}
+	if env := plistEnv(launchdPlist("/bin/pvm", "/tmp/o", "/tmp/e", "/usr/bin", "")); env["PVM_HOME"] != "" {
+		t.Fatalf("unset PVM_HOME leaked into plist: %v", env)
+	}
+
+	t.Setenv("PVM_HOME", "~/pvm & state <dev>")
+	want := filepath.Join(home, "pvm & state <dev>")
+	pvmHome, err := servicePVMHomeEnv()
+	if err != nil || pvmHome != want {
+		t.Fatalf("servicePVMHomeEnv = %q, %v; want %q", pvmHome, err, want)
+	}
+	def := launchdPlist("/bin/pvm", "/tmp/o", "/tmp/e", "/usr/bin", pvmHome)
+	if env := plistEnv(def); env["PVM_HOME"] != want || env["PATH"] != "/usr/bin" {
+		t.Fatalf("plist env = %v, want PVM_HOME=%q", env, want)
 	}
 }
 
@@ -52,7 +92,7 @@ func TestServiceDarwinRefreshLoginService(t *testing.T) {
 	}
 
 	oldExe := "/opt/pvm old/bin/pvm"
-	old := strings.Replace(launchdPlist(oldExe, "/tmp/old.log", "/tmp/old.log", ""), `<string>--at-login</string>`, "", 1)
+	old := strings.Replace(launchdPlist(oldExe, "/tmp/old.log", "/tmp/old.log", "", ""), `<string>--at-login</string>`, "", 1)
 	if err := os.WriteFile(plistPath, []byte(old), 0o644); err != nil {
 		t.Fatal(err)
 	}

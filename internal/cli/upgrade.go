@@ -119,8 +119,8 @@ func CmdUpgrade(args []string) int {
 	if !releaseTagPattern.MatchString(tag) {
 		return fatalf("invalid release tag")
 	}
-	if tagBelow(tag, [3]int{1, 4, 0}) {
-		return fatalf("pvm v1.4+ cannot install %s with --to; use pvm upgrade --rollback -y, or that version's installer", tag)
+	if tagBelow(tag, [3]int{2, 0, 0}) {
+		return fatalf("pvm v2.0+ cannot install %s with --to; use that version's installer", tag)
 	}
 	cur := pvmBuildinfo.Version
 	fmt.Printf("current: %s, target: %s\n", cur, tag)
@@ -480,12 +480,14 @@ func rollbackUpgrade(exe string, noRestart, yes bool) int {
 	return 0
 }
 
-// perfVMSince is the first release that knows perfvm in config.yaml.
-var perfVMSince = [3]int{1, 4, 0}
+// perfVMSince bounds the v1.x line: no 1.x release (v1.3.x was the last
+// before v2.0.0) knows perfvm or power in config.yaml, per-VM QEMU pins, or
+// the PerfVM guest kernel args, so a rollback to any v1.x checks them.
+var perfVMSince = [3]int{2, 0, 0}
 
-// checkRollbackQEMUPins refuses a rollback to a pvm that would misread the
-// QEMU settings: one before v1.4.0 rejects perfvm in config.yaml, and one
-// before v1.4.0 runs every VM on the default build with its own CPU
+// checkRollbackQEMUPins refuses a rollback from v2.0.0 to a v1.x pvm that
+// would misread the QEMU settings: v1.3.x rejects perfvm and power in
+// config.yaml and runs every VM on the default build with its own CPU
 // arguments, so it must not find VMs pinned to a build or guests still
 // booting with the PerfVM kernel args.
 func checkRollbackQEMUPins(version string) error {
@@ -500,27 +502,25 @@ func checkRollbackQEMUPins(version string) error {
 	if err != nil {
 		return err
 	}
-	if tagBelow(version, [3]int{1, 4, 0}) {
-		specs, err := vm.ListAll(p)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
+	specs, err := vm.ListAll(p)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	var pinned, perfArgs []string
+	for _, s := range specs {
+		if s.QEMUBuild != "" {
+			pinned = append(pinned, s.Name)
+		} else if strings.Contains(" "+s.KernelArgs+" ", " "+qemu.KernelArgsAVX+" ") {
+			perfArgs = append(perfArgs, s.Name)
 		}
-		var pinned, perfArgs []string
-		for _, s := range specs {
-			if s.QEMUBuild != "" {
-				pinned = append(pinned, s.Name)
-			} else if strings.Contains(" "+s.KernelArgs+" ", " "+qemu.KernelArgsAVX+" ") {
-				perfArgs = append(perfArgs, s.Name)
-			}
-		}
-		if len(pinned) > 0 {
-			return fmt.Errorf("%s runs every VM on the default QEMU build; pinned to a build: %s. For each, first: pvm qemu use default --vm <vm>", version, strings.Join(pinned, ", "))
-		}
-		// The guest boots with the PerfVM kernel args until its next start
-		// under perfvm: off puts noxsave back.
-		if len(perfArgs) > 0 {
-			return fmt.Errorf("%s does not know the guest kernel args of PerfVM; still booting with them: %s. Set perfvm: off in config.yaml, start each once (pvm start <vm>) and stop it, then remove the perfvm line", version, strings.Join(perfArgs, ", "))
-		}
+	}
+	if len(pinned) > 0 {
+		return fmt.Errorf("%s runs every VM on the default QEMU build; pinned to a build: %s. For each, first: pvm qemu use default --vm <vm>", version, strings.Join(pinned, ", "))
+	}
+	// The guest boots with the PerfVM kernel args until its next start
+	// under perfvm: off puts noxsave back.
+	if len(perfArgs) > 0 {
+		return fmt.Errorf("%s does not know the guest kernel args of PerfVM; still booting with them: %s. Set perfvm: off in config.yaml, start each once (pvm start <vm>) and stop it, then remove the perfvm line", version, strings.Join(perfArgs, ", "))
 	}
 	if cfg.PerfVM != "" {
 		return fmt.Errorf("%s does not know perfvm in config.yaml; remove that line first", version)

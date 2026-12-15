@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/huangzheng2016/pvm/internal/daemon"
 )
@@ -44,10 +45,48 @@ func filterConsoleLines(lines []string, raw bool) []string {
 	return out
 }
 
-var ansiEsc = regexp.MustCompile("\x1b\\[[0-9;]*[a-zA-Z]")
+// consoleEscRE matches terminal escape sequences in guest console output,
+// including OSC (clipboard, hyperlinks, window title) and DCS/SOS/PM/APC
+// strings, as well as sequences truncated at the end of a line.
+var consoleEscRE = regexp.MustCompile(
+	`\x1b\[[0-9;?]*[ -/]*[@-~]` +
+		`|\x1b\[[0-9;?]*[ -/]*$` +
+		`|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)` +
+		`|\x1b[P^_X][\s\S]*?(?:\x1b\\|$)` +
+		`|\x1b[()#][0-9A-Za-z]` +
+		`|\x1b[@-Z\\-_]`,
+)
+
+// sanitizeConsoleLine strips terminal escape sequences and control characters
+// (C0 except tab, DEL, C1, and raw 0x80-0x9f bytes) from untrusted guest
+// console lines while keeping valid UTF-8 text intact.
+func sanitizeConsoleLine(s string) string {
+	s = consoleEscRE.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if c := s[i]; c < 0x20 && c != '\t' || c == 0x7f || c >= 0x80 && c <= 0x9f {
+				i++
+				continue
+			}
+			b.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		if r < 0x20 && r != '\t' || r == 0x7f || r >= 0x80 && r <= 0x9f {
+			i += size
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
+}
 
 func stripKernelPrefix(ln string) string {
-	ln = ansiEsc.ReplaceAllString(ln, "")
+	ln = sanitizeConsoleLine(ln)
 	if !strings.HasPrefix(ln, "[") {
 		return strings.TrimSpace(ln)
 	}
@@ -140,7 +179,7 @@ func followProvision(c *daemon.Client, name string, timeout time.Duration) int {
 			last := lastNonEmpty(cv.Lines, 3)
 			fmt.Printf("        !? no console output for 90s; last lines:\n")
 			for _, ln := range last {
-				fmt.Printf("        !?   %s\n", ln)
+				fmt.Printf("        !?   %s\n", sanitizeConsoleLine(ln))
 			}
 			fmt.Printf("        !? inspect: pvm logs %s --follow\n", name)
 		}
@@ -205,7 +244,7 @@ func CmdLogs(args []string) int {
 			fresh = skipOverlap(prev, cv.Lines)
 		}
 		for _, ln := range fresh {
-			fmt.Println(ln)
+			fmt.Println(sanitizeConsoleLine(ln))
 		}
 		prev = cv.Lines
 		first = false

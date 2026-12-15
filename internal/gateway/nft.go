@@ -3,6 +3,7 @@ package gateway
 import (
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"sort"
@@ -28,14 +29,14 @@ func RenderNFT(c *Config, uplink, br string, bypassIPs, privateBypassIPs []strin
 	// learned IPs via bypassIPs.
 	b.WriteString("  set bypass4 {\n")
 	b.WriteString("    type ipv4_addr; flags interval;\n")
-	if len(bypassIPs) > 0 {
-		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(bypassIPs, ", "))
+	if elems := ipv4SetElements(bypassIPs); len(elems) > 0 {
+		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(elems, ", "))
 	}
 	b.WriteString("  }\n")
 	b.WriteString("  set private_bypass4 {\n")
 	b.WriteString("    type ipv4_addr; flags interval;\n")
-	if len(privateBypassIPs) > 0 {
-		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(privateBypassIPs, ", "))
+	if elems := ipv4SetElements(privateBypassIPs); len(elems) > 0 {
+		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(elems, ", "))
 	}
 	b.WriteString("  }\n")
 	// exit_servers4 holds the in-tunnel exit server addresses (filled at
@@ -44,13 +45,13 @@ func RenderNFT(c *Config, uplink, br string, bypassIPs, privateBypassIPs []strin
 	// private-range drop below.
 	b.WriteString("  set exit_servers4 {\n    type ipv4_addr;\n  }\n")
 	b.WriteString("  set proxy_cidr4 {\n    type ipv4_addr; flags interval; auto-merge;\n")
-	if cidrs := proxyRuleCIDRs(c); len(cidrs) > 0 {
+	if cidrs := ipv4SetElements(proxyRuleCIDRs(c)); len(cidrs) > 0 {
 		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(cidrs, ", "))
 	}
 	b.WriteString("  }\n")
 	fmt.Fprintf(&b, "  set blocked_direct4 {\n    type ipv4_addr; flags interval;\n    elements = { %s }\n  }\n", strings.Join(exit.BlockedEgressCIDRs(), ", "))
 	b.WriteString("  set paused4 {\n    type ipv4_addr; flags interval;\n")
-	if paused := pausedVMIPs(c); len(paused) > 0 {
+	if paused := ipv4SetElements(pausedVMIPs(c)); len(paused) > 0 {
 		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(paused, ", "))
 	}
 	b.WriteString("  }\n")
@@ -67,12 +68,12 @@ func RenderNFT(c *Config, uplink, br string, bypassIPs, privateBypassIPs []strin
 		}
 	}
 	b.WriteString("  set verified_vms {\n    type ipv4_addr; flags interval;\n")
-	if len(verifiedIPs) > 0 {
-		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(verifiedIPs, ", "))
+	if elems := ipv4SetElements(verifiedIPs); len(elems) > 0 {
+		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(elems, ", "))
 	}
 	b.WriteString("  }\n  set unverified4 {\n    type ipv4_addr; flags interval;\n")
-	if len(unverifiedIPs) > 0 {
-		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(unverifiedIPs, ", "))
+	if elems := ipv4SetElements(unverifiedIPs); len(elems) > 0 {
+		fmt.Fprintf(&b, "    elements = { %s }\n", strings.Join(elems, ", "))
 	}
 	b.WriteString("  }\n")
 	// Rules reference these counters by name; nft requires the named counter
@@ -204,6 +205,31 @@ func RenderNFT(c *Config, uplink, br string, bypassIPs, privateBypassIPs []strin
 	b.WriteString("  }\n")
 	b.WriteString("}\n")
 	return b.String()
+}
+
+// ipv4SetElements drops anything that nft cannot load into an ipv4_addr set
+// (one bad element aborts the whole `nft -f` transaction).
+func ipv4SetElements(items []string) []string {
+	var out []string
+	for _, s := range items {
+		if s = strings.TrimSpace(s); isIPv4Element(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func isIPv4Element(s string) bool {
+	if a, b, ok := strings.Cut(s, "-"); ok {
+		ipA, ipB := net.ParseIP(strings.TrimSpace(a)), net.ParseIP(strings.TrimSpace(b))
+		return ipA != nil && ipA.To4() != nil && ipB != nil && ipB.To4() != nil
+	}
+	if strings.Contains(s, "/") {
+		ip, _, err := net.ParseCIDR(s)
+		return err == nil && ip.To4() != nil
+	}
+	ip := net.ParseIP(s)
+	return ip != nil && ip.To4() != nil
 }
 
 func pausedVMIPs(c *Config) []string {

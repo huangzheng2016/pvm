@@ -16,7 +16,7 @@ import (
 func TestServiceLinuxUnitEscapesExecStart(t *testing.T) {
 	exe := `/home/a b/bin\pvm "q" 100%`
 	pathEnv := servicePathEnv("/home/a b")
-	unit := linuxUnit(exe, pathEnv)
+	unit := linuxUnit(exe, pathEnv, "")
 	want := `ExecStart="/home/a b/bin\\pvm \"q\" 100%%" daemon run --at-login`
 	if !strings.Contains(unit, want) {
 		t.Fatalf("unit missing %s:\n%s", want, unit)
@@ -36,6 +36,40 @@ func TestServiceLinuxUnitEscapesExecStart(t *testing.T) {
 	}
 	if got := unitFirstArg(`ExecStart=/opt/pvm%%bin/pvm daemon run`); got != "/opt/pvm%bin/pvm" {
 		t.Fatalf("percent ExecStart = %q", got)
+	}
+}
+
+func TestServiceLinuxUnitIncludesPVMHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PVM_HOME", "")
+	if got, err := servicePVMHomeEnv(); err != nil || got != "" {
+		t.Fatalf("unset PVM_HOME = %q, %v", got, err)
+	}
+	if unit := linuxUnit("/usr/bin/pvm", "/usr/bin", ""); strings.Contains(unit, "PVM_HOME") {
+		t.Fatalf("unset PVM_HOME leaked into unit:\n%s", unit)
+	}
+
+	t.Setenv("PVM_HOME", `~/pvm "state" 100%`)
+	want := filepath.Join(home, `pvm "state" 100%`)
+	pvmHome, err := servicePVMHomeEnv()
+	if err != nil || pvmHome != want {
+		t.Fatalf("servicePVMHomeEnv = %q, %v; want %q", pvmHome, err, want)
+	}
+	unit := linuxUnit("/usr/bin/pvm", "/usr/bin", pvmHome)
+	if !strings.Contains(unit, `Environment="PVM_HOME=`) || !strings.Contains(unit, `100%%"`) {
+		t.Fatalf("unit missing escaped PVM_HOME:\n%s", unit)
+	}
+	found := false
+	for _, line := range strings.Split(unit, "\n") {
+		if strings.HasPrefix(line, "Environment=") {
+			if got := unitFirstArg(line); got == "PVM_HOME="+want {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("PVM_HOME did not roundtrip through unit:\n%s", unit)
 	}
 }
 

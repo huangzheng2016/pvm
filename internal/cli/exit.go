@@ -600,8 +600,6 @@ func exitTest(args []string) int {
 			return fatalf("re-enroll: %v", err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
 	probePublicEgress := func() {
 		p, err := paths.Default()
 		if err != nil {
@@ -647,6 +645,8 @@ func exitTest(args []string) int {
 			// trigger off real third-party infrastructure.
 			target = "203.0.113.1"
 		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
 		if err := t.WaitHandshake(ctx, target); err != nil {
 			t.Close()
 			return nil, err
@@ -673,8 +673,14 @@ func exitTest(args []string) int {
 		probePublicEgress()
 		return 0
 	}
+	ping := func(sip netip.Addr) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := t.Ping(ctx, sip)
+		return err
+	}
 	sip := netip.MustParseAddr(e.ServerIP)
-	if _, err := t.Ping(ctx, sip); err != nil {
+	if err := ping(sip); err != nil {
 		// A handshake without data means the agent knows this key under
 		// another tunnel ip (it was reaped and re-enrolled from a copy of
 		// this entry) and drops our source address. Enroll is idempotent
@@ -692,21 +698,31 @@ func exitTest(args []string) int {
 			return fatalf("handshake after re-enroll: %v", err)
 		}
 		sip = netip.MustParseAddr(e.ServerIP)
-		if _, err := t.Ping(ctx, sip); err != nil {
+		if err := ping(sip); err != nil {
 			return fatalf("tcp /ping after re-enroll: %v", err)
 		}
 	}
 	fmt.Println("tcp /ping: ok")
-	if err := t.ProbeUDP(ctx, sip); err != nil {
+	if err := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return t.ProbeUDP(ctx, sip)
+	}(); err != nil {
 		return fatalf("udp probe: %v", err)
 	}
 	fmt.Println("udp probe: ok")
-	if err := t.ProbeICMP(ctx, sip); err != nil {
+	if err := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return t.ProbeICMP(ctx, sip)
+	}(); err != nil {
 		return fatalf("icmp probe: %v", err)
 	}
 	fmt.Println("icmp probe: ok")
 	if *speed {
-		results := t.SampleSpeed(ctx, sip, exit.ProbeSpeedBytes, *samples)
+		speedCtx, speedCancel := context.WithTimeout(context.Background(), time.Duration(max(*samples, 1))*45*time.Second)
+		results := t.SampleSpeed(speedCtx, sip, exit.ProbeSpeedBytes, *samples)
+		speedCancel()
 		for i, s := range results {
 			if s.Err != nil {
 				fmt.Printf("sample%d failed: %v\n", i+1, s.Err)

@@ -383,7 +383,35 @@ func extractFile(dest *os.Root, name string, hdr *tar.Header, r io.Reader, opts 
 	if opts.Overwrite {
 		target = name + ".pvm-tmp-" + rand.Text()[:12]
 	}
-	f, err := dest.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	execBits := os.FileMode(0)
+	if hdr.Mode&0o111 != 0 {
+		execBits = 0o111
+	}
+	// On Unix, open(2) masks new files by the process umask, and overwriting
+	// an existing regular file keeps its permission bits (syncing only the
+	// executable bits) so a private 0600 file is never widened to 0644.
+	unixMode := runtime.GOOS != "windows"
+	createMode := os.FileMode(0o600)
+	chmodMode := os.FileMode(0o644) | execBits
+	doChmod := true
+	if unixMode {
+		doChmod = false
+		var existingPerm os.FileMode
+		existing := false
+		if opts.Overwrite {
+			if fi, err := dest.Lstat(name); err == nil && fi.Mode().IsRegular() {
+				existing = true
+				existingPerm = fi.Mode().Perm()
+			}
+		}
+		if existing {
+			doChmod = true
+			chmodMode = existingPerm&^0o111 | execBits
+		} else {
+			createMode = 0o666 | execBits
+		}
+	}
+	f, err := dest.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
 	if err != nil {
 		return "", err
 	}
@@ -402,13 +430,11 @@ func extractFile(dest *os.Root, name string, hdr *tar.Header, r io.Reader, opts 
 			return "content changed since it was scanned; rerun the command", nil
 		}
 	}
-	mode := os.FileMode(0o644)
-	if hdr.Mode&0o111 != 0 {
-		mode = 0o755
-	}
-	if err := dest.Chmod(target, mode); err != nil && runtime.GOOS != "windows" {
-		dest.Remove(target)
-		return "", err
+	if doChmod {
+		if err := dest.Chmod(target, chmodMode); err != nil && unixMode {
+			dest.Remove(target)
+			return "", err
+		}
 	}
 	if err := dest.Chtimes(target, hdr.ModTime, hdr.ModTime); err != nil {
 		dest.Remove(target)

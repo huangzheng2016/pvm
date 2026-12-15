@@ -8,12 +8,13 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/huangzheng2016/pvm/internal/exit"
 )
 
 var (
-	ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P^_X][\s\S]*?\x1b\\`)
 	pemRE  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----.*?-----END [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----|-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----.*`)
 
 	headerRE     = regexp.MustCompile(`(?im)^(\s*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie)\s*:\s*).*$`)
@@ -35,13 +36,37 @@ var docIPv4Prefixes = []string{"192.0.2.", "198.51.100.", "203.0.113."}
 // stay readable so routing and kill-switch evidence remains useful.
 // Redacting an already redacted string is a no-op.
 type Redactor struct {
-	mu      sync.RWMutex
-	secrets map[string]string
-	ordered []string
+	mu       sync.RWMutex
+	secrets  map[string]string
+	ordered  []string
+	loadMu   sync.Mutex
+	loader   func(*Redactor)
+	lastLoad time.Time
 }
+
+var redactorRefreshInterval = 5 * time.Second
 
 func NewRedactor() *Redactor {
 	return &Redactor{secrets: map[string]string{}}
+}
+
+// Refresh reloads state-backed credentials and endpoints when the Redactor
+// was created by RedactorForPaths; otherwise it is a no-op.
+func (r *Redactor) Refresh() {
+	r.reload(true)
+}
+
+func (r *Redactor) reload(force bool) {
+	if r.loader == nil {
+		return
+	}
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
+	if !force && time.Since(r.lastLoad) < redactorRefreshInterval {
+		return
+	}
+	r.lastLoad = time.Now()
+	r.loader(r)
 }
 
 // AddSecret registers an exact credential value (token, key, password).
@@ -89,6 +114,7 @@ func (r *Redactor) Redact(s string) string {
 	if s == "" {
 		return s
 	}
+	r.reload(false)
 	r.mu.RLock()
 	for _, k := range r.ordered {
 		if strings.Contains(s, k) {

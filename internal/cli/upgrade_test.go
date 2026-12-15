@@ -79,10 +79,10 @@ func TestUpgradeNoBackup(t *testing.T) {
 			t.Errorf("pvm upgrade %v was not refused", args)
 		}
 	}
-	if got := upgradeConfirmPrompt("v1.5.1", "v1.5.2", false); got != "upgrade pvm v1.5.1 -> v1.5.2?" {
+	if got := upgradeConfirmPrompt("v2.0.0", "v2.0.1", false); got != "upgrade pvm v2.0.0 -> v2.0.1?" {
 		t.Errorf("prompt = %q", got)
 	}
-	if got := upgradeConfirmPrompt("v1.5.1", "v1.5.2", true); !strings.Contains(got, "without keeping a rollback backup") {
+	if got := upgradeConfirmPrompt("v2.0.0", "v2.0.1", true); !strings.Contains(got, "without keeping a rollback backup") {
 		t.Errorf("--no-backup prompt does not say so: %q", got)
 	}
 
@@ -93,7 +93,7 @@ func TestUpgradeNoBackup(t *testing.T) {
 	if err := dropUpgradeRecovery(exe); err != nil {
 		t.Errorf("with no rollback point: %v", err)
 	}
-	if err := saveUpgradeRecovery(exe, upgradeRecovery{Version: "v1.5.0"}); err != nil {
+	if err := saveUpgradeRecovery(exe, upgradeRecovery{Version: "v2.0.0"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := dropUpgradeRecovery(exe); err != nil {
@@ -107,6 +107,25 @@ func TestUpgradeNoBackup(t *testing.T) {
 	}
 	if code := rollbackUpgrade(exe, true, true); code == 0 {
 		t.Error("a rollback without a rollback point succeeded")
+	}
+}
+
+func TestUpgradeRejectsPreV2Tag(t *testing.T) {
+	for _, tag := range []string{"v1.3.2", "v1.6.0"} {
+		var code int
+		errOut := captureStderr(t, func() {
+			code, _ = captureStdout(t, func() int { return CmdUpgrade([]string{"--check", "--to", tag}) })
+		})
+		want := "pvm v2.0+ cannot install " + tag + " with --to; use that version's installer"
+		if code == 0 || !strings.Contains(errOut, want) {
+			t.Errorf("--to %s: exit %d, stderr %q, want %q", tag, code, errOut, want)
+		}
+	}
+	for _, tag := range []string{"v2.0.0", "v2.0.1"} {
+		code, out := captureStdout(t, func() int { return CmdUpgrade([]string{"--check", "--to", tag}) })
+		if code != 0 || !strings.Contains(out, "target: "+tag) {
+			t.Errorf("--check --to %s: exit %d, stdout %q", tag, code, out)
+		}
 	}
 }
 
@@ -171,9 +190,9 @@ func TestInstallerChecksBeforeReplacingAndSetsUpQEMU(t *testing.T) {
 			}
 			write(filepath.Join(install, "pvm"), "old-binary")
 			qemuLog := filepath.Join(dir, "qemu.log")
-			version := "v1.4.1"
+			version := "v2.0.0"
 			if scenario == "binary-version-fails" {
-				version = "v9.9.9"
+				version = "v2.0.1"
 			}
 			binaryFiles := map[string]string{"pvm": "#!/bin/sh\nif [ \"$1\" = version ]; then echo " + version + "; exit 0; fi\n" +
 				"echo \"$PVM_BACKEND|$*\" >> \"$QEMU_LOG\"\n[ \"$SCENARIO\" != qemu-setup-fails ]\n"}
@@ -225,14 +244,14 @@ exec %q "$@"
 			if err != nil {
 				t.Fatal(err)
 			}
-			tag, mode := "v1.4.1", ""
+			tag, mode := "v2.0.0", ""
 			switch scenario {
 			case "official", "none":
 				mode = scenario
 			case "bad-pvm-qemu":
 				mode = "bundled"
 			case "old-tag":
-				tag = "v1.3.6"
+				tag = "v1.3.2"
 			}
 			cmd := exec.Command("sh", script)
 			for _, e := range os.Environ() {
@@ -253,7 +272,7 @@ exec %q "$@"
 				if err == nil || strings.Contains(string(out), "downloading") {
 					t.Fatalf("must refuse before any download: %v: %s", err, out)
 				}
-				want := map[string]string{"bad-pvm-qemu": "invalid PVM_QEMU=bundled", "old-tag": "raw.githubusercontent.com/huangzheng2016/pvm/v1.3.6/scripts/install.sh"}[scenario]
+				want := map[string]string{"bad-pvm-qemu": "invalid PVM_QEMU=bundled", "old-tag": "v1.3.2 predates v2.0.0; install it with its own release script: curl -fsSL https://raw.githubusercontent.com/huangzheng2016/pvm/v1.3.2/scripts/install.sh"}[scenario]
 				if !strings.Contains(string(out), want) {
 					t.Fatalf("output lacks %q: %s", want, out)
 				}
@@ -262,7 +281,7 @@ exec %q "$@"
 				if err != nil {
 					t.Fatalf("install: %v: %s", err, out)
 				}
-				if !strings.Contains(string(installed), "v1.4.1") {
+				if !strings.Contains(string(installed), "v2.0.0") {
 					t.Fatal("new binary not installed")
 				}
 				want := map[string]string{"project": "|qemu install -y\n", "official": "|qemu use official -y\n", "none": ""}[scenario]
@@ -272,6 +291,9 @@ exec %q "$@"
 				if scenario == "none" && !strings.Contains(string(out), "pvm qemu install") {
 					t.Fatalf("none must print the setup commands: %s", out)
 				}
+				if !strings.Contains(string(out), "pvm app needs the Xpra 6.5.x client on the host (see pvm skill)") {
+					t.Fatalf("output lacks the Xpra client note: %s", out)
+				}
 				if matches, _ := filepath.Glob(filepath.Join(install, "pvm.previous.*")); len(matches) != 1 {
 					t.Fatal("missing old binary")
 				}
@@ -279,7 +301,7 @@ exec %q "$@"
 				if err == nil || !strings.Contains(string(out), "pvm is installed; QEMU setup failed: retry pvm qemu install") {
 					t.Fatalf("a failed QEMU setup must fail visibly: %v: %s", err, out)
 				}
-				if !strings.Contains(string(installed), "v1.4.1") {
+				if !strings.Contains(string(installed), "v2.0.0") {
 					t.Fatal("a failed QEMU setup must keep the new binary")
 				}
 			default:
@@ -359,14 +381,14 @@ func TestReleaseAttestationPolicy(t *testing.T) {
 	t.Cleanup(func() { attestationAPI = old })
 	attestationAPI = srv.URL
 
-	if err := verifyReleaseAttestation(file, "v1.2.3"); err != nil {
+	if err := verifyReleaseAttestation(file, "v2.0.0"); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"--bundle\n", "--repo\n" + upgradeRepo, "--signer-workflow\n" + upgradeRepo + "/.github/workflows/build.yml", "--source-ref\nrefs/tags/v1.2.3", "--deny-self-hosted-runners"} {
+	for _, want := range []string{"--bundle\n", "--repo\n" + upgradeRepo, "--signer-workflow\n" + upgradeRepo + "/.github/workflows/build.yml", "--source-ref\nrefs/tags/v2.0.0", "--deny-self-hosted-runners"} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("missing policy %q", want)
 		}
@@ -375,7 +397,7 @@ func TestReleaseAttestationPolicy(t *testing.T) {
 		t.Fatalf("bundle file = %q, want one bundle per line", b)
 	}
 	t.Setenv("ATTEST_EXIT", "1")
-	if err := verifyReleaseAttestation(file, "v1.2.3"); err == nil || !strings.Contains(err.Error(), "sigstore.dev") {
+	if err := verifyReleaseAttestation(file, "v2.0.0"); err == nil || !strings.Contains(err.Error(), "sigstore.dev") {
 		t.Fatalf("gh failure must stop the check with its reason: %v", err)
 	}
 	t.Setenv("ATTEST_EXIT", "0")
@@ -389,12 +411,12 @@ func TestReleaseAttestationPolicy(t *testing.T) {
 		"garbage":   "read the attestation",
 	} {
 		mode = m
-		if err := verifyReleaseAttestation(file, "v1.2.3"); err == nil || !strings.Contains(err.Error(), want) {
+		if err := verifyReleaseAttestation(file, "v2.0.0"); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: err = %v, want %q", m, err, want)
 		}
 	}
 	srv.Close()
-	if err := verifyReleaseAttestation(file, "v1.2.3"); err == nil || !strings.Contains(err.Error(), "cannot reach api.github.com") {
+	if err := verifyReleaseAttestation(file, "v2.0.0"); err == nil || !strings.Contains(err.Error(), "cannot reach api.github.com") {
 		t.Errorf("unreachable API: err = %v", err)
 	}
 }
@@ -403,7 +425,7 @@ func TestUpgradeBinaryVersionValidation(t *testing.T) {
 	dir := t.TempDir()
 	source := filepath.Join(dir, "main.go")
 	binary := filepath.Join(dir, "pvm")
-	if err := os.WriteFile(source, []byte("package main\nimport \"fmt\"\nfunc main(){fmt.Println(\"v1.2.3\")}\n"), 0600); err != nil {
+	if err := os.WriteFile(source, []byte("package main\nimport \"fmt\"\nfunc main(){fmt.Println(\"v2.0.0\")}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("go", "build", "-o", binary, source)
@@ -411,17 +433,17 @@ func TestUpgradeBinaryVersionValidation(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("fixture build: %v: %s", err, out)
 	}
-	if err := validateUpgradeBinary(binary, "v1.2.3"); err != nil {
+	if err := validateUpgradeBinary(binary, "v2.0.0"); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateUpgradeBinary(binary, "v9.9.9"); err == nil {
+	if err := validateUpgradeBinary(binary, "v2.0.1"); err == nil {
 		t.Fatal("accepted incorrect release version")
 	}
 	original, err := os.ReadFile(binary)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := saveUpgradeRecovery(binary, upgradeRecovery{Version: "v1.2.3", Running: []string{"dev1"}}); err != nil {
+	if err := saveUpgradeRecovery(binary, upgradeRecovery{Version: "v2.0.0", Running: []string{"dev1"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(binary, []byte("broken-new-binary"), 0755); err != nil {

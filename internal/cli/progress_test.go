@@ -62,6 +62,95 @@ func TestStripKernelPrefix(t *testing.T) {
 	}
 }
 
+func TestLogsSanitizeConsoleLine(t *testing.T) {
+	cases := []struct{ name, in, want, absent string }{
+		{
+			name: "osc52 clipboard bel",
+			in:   "before \x1b]52;c;Y2xpcGJvYXJkLWpvYg==\x07 after",
+			want: "before  after", absent: "Y2xpcGJvYXJk",
+		},
+		{
+			name: "osc52 clipboard st",
+			in:   "\x1b]52;c;Y2xpcGJvYXJkLWpvYg==\x1b\\hello",
+			want: "hello", absent: "Y2xpcGJvYXJk",
+		},
+		{
+			name: "osc8 hyperlink",
+			in:   "\x1b]8;;https://evil.example.com\x1b\\click me\x1b]8;;\x1b\\",
+			want: "click me", absent: "evil.example.com",
+		},
+		{
+			name: "window title and csi",
+			in:   "\x1b]2;pwned\x07\x1b[1;31m<6>[    0.123456] boot ok\x1b[0m\x1b[2J",
+			want: "<6>[    0.123456] boot ok", absent: "pwned",
+		},
+		{
+			name: "dcs apc pm sos",
+			in:   "\x1bP$dcs\x1b\\A\x1b_apc\x1b\\B\x1b^pm\x1b\\C\x1bXsos\x1b\\D",
+			want: "ABCD", absent: "payload",
+		},
+		{
+			name: "control chars and newline injection",
+			in:   "col1\tcol2\r\nfake line\x08\x07\x00\x7f\u009b\u009d\x9b\x9d中文\tЀА🙂",
+			want: "col1\tcol2fake line中文\tЀА🙂", absent: "\x9b",
+		},
+		{
+			name: "truncated sequences at line end",
+			in:   "text\x1b]52;c;partial",
+			want: "text", absent: "partial",
+		},
+	}
+	for _, tc := range cases {
+		got := sanitizeConsoleLine(tc.in)
+		if got != tc.want {
+			t.Errorf("%s: sanitizeConsoleLine(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+		for _, bad := range []string{"\x1b", "\x07", "\r", "\x7f", "\u009b", tc.absent} {
+			if bad != "" && strings.Contains(got, bad) {
+				t.Errorf("%s: output still contains %q: %q", tc.name, bad, got)
+			}
+		}
+	}
+}
+
+func TestLogsCmdSanitizesConsoleOutput(t *testing.T) {
+	fakeVMDaemonWith(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/v1/vms/dev1/console" {
+			return false
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"size": 512,
+			"lines": []string{
+				"\x1b]52;c;Y2xpcGJvYXJkLWpvYg==\x07\x1b]8;;https://evil.example.com\x1b\\link\x1b]8;;\x1b\\",
+				"\x1b[31m[    1.234567] kernel: 启动完成\x1b[0m\rinjected",
+			},
+		})
+		return true
+	}, "dev1")
+	code, out := captureStdout(t, func() int { return CmdLogs([]string{"dev1"}) })
+	if code != 0 {
+		t.Fatalf("CmdLogs exit %d", code)
+	}
+	for _, bad := range []string{"\x1b", "\x07", "\r", "Y2xpcGJvYXJk", "evil.example.com"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("CmdLogs output contains %q: %q", bad, out)
+		}
+	}
+	for _, want := range []string{"link", "[    1.234567] kernel: 启动完成injected"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("CmdLogs output missing %q: %q", want, out)
+		}
+	}
+}
+
+func TestProgressStripKernelPrefixEscapes(t *testing.T) {
+	in := "\x1b]0;title\x07\x1b[32m[   12.345678] cloud-init[567]: Cloud-init v. 24.1 running 'init'\x1b[0m"
+	want := "cloud-init: Cloud-init v. 24.1 running 'init'"
+	if got := stripKernelPrefix(in); got != want {
+		t.Fatalf("stripKernelPrefix = %q, want %q", got, want)
+	}
+}
+
 func TestStuckTracker(t *testing.T) {
 	tr := newStuckTracker(50 * time.Millisecond)
 	tr.observe(100)

@@ -1476,7 +1476,15 @@ func (s *Server) recoverRelays() error {
 }
 
 func Run(p *paths.Paths, srv *Server) error {
-	sock := p.DaemonSock()
+	raiseFileLimit()
+	defer func() {
+		// Once.Do synchronizes with any in-flight initialization without
+		// creating a new Manager during shutdown.
+		srv.keepAwakeOnce.Do(func() {})
+		if srv.keepAwake != nil {
+			srv.keepAwake.Close()
+		}
+	}()
 	// Hold the run lock for the daemon lifetime: a second daemon could
 	// overwrite cluster state with stale in-memory data. The CLI autospawn
 	// lock is separate and only serialises spawning.
@@ -1489,6 +1497,10 @@ func Run(p *paths.Paths, srv *Server) error {
 		return fmt.Errorf("another pvm daemon is already running (pid %s)", holder)
 	}
 	defer runLock.Unlock()
+	sock := p.DaemonSock()
+	if err := checkUnixSocketPath(sock); err != nil {
+		return err
+	}
 	os.WriteFile(p.DaemonRunLock(), []byte(fmt.Sprint(os.Getpid())), 0o600)
 
 	var ln net.Listener

@@ -12,7 +12,10 @@ type Manager struct {
 	mu      sync.Mutex
 	active  bool
 	release func()
+	exited  <-chan struct{} // closed when the helper process exits
 }
+
+var acquireAssertion = acquire
 
 func NewManager() *Manager { return &Manager{} }
 
@@ -24,6 +27,7 @@ func (m *Manager) SetActive(active bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reapExitedLocked()
 	if active == m.active {
 		return
 	}
@@ -32,15 +36,46 @@ func (m *Manager) SetActive(active bool) {
 			m.release()
 			m.release = nil
 		}
+		m.exited = nil
 		m.active = false
 		return
 	}
-	rel, err := acquire()
+	rel, exited, err := acquireAssertion()
 	if err != nil {
 		return
 	}
 	m.release = rel
+	m.exited = exited
 	m.active = true
+	if exited != nil {
+		go m.watchHelper(exited)
+	}
+}
+
+// reapExitedLocked notices a helper that already died so SetActive(true)
+// re-acquires immediately instead of waiting for watchHelper to be scheduled.
+func (m *Manager) reapExitedLocked() {
+	if !m.active || m.exited == nil {
+		return
+	}
+	select {
+	case <-m.exited:
+		m.active = false
+		m.release = nil
+		m.exited = nil
+	default:
+	}
+}
+
+func (m *Manager) watchHelper(exited <-chan struct{}) {
+	<-exited
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.exited == exited {
+		m.active = false
+		m.release = nil
+		m.exited = nil
+	}
 }
 
 func (m *Manager) Close() { m.SetActive(false) }

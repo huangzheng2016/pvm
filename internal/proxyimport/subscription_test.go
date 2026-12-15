@@ -1,11 +1,17 @@
 package proxyimport
 
 import (
+	"bufio"
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -28,10 +34,14 @@ func useTestServer(t *testing.T, h http.HandlerFunc) string {
 	t.Helper()
 	srv := httptest.NewTLSServer(h)
 	t.Cleanup(srv.Close)
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
 	old := subscriptionClient.Transport
-	subscriptionClient.Transport = srv.Client().Transport
+	subscriptionClient.Transport = tr
 	t.Cleanup(func() { subscriptionClient.Transport = old })
-	return srv.URL
+	return "https://example.com:" + strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port)
 }
 
 func TestDownload(t *testing.T) {
@@ -77,6 +87,149 @@ func TestDialPublicSubscriptionRefusesPrivateTargets(t *testing.T) {
 		if err == nil {
 			conn.Close()
 			t.Fatalf("dialed private target %s", addr)
+		}
+	}
+}
+
+func clearProxyEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+		t.Setenv(k, "")
+	}
+}
+
+// startConnectProxy runs a local HTTP CONNECT proxy that tunnels only to
+// targetAddr, recording the authority of each CONNECT request.
+func startConnectProxy(t *testing.T, targetAddr string, seen *[]string, dials *atomic.Int32) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dials.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					return
+				}
+				*seen = append(*seen, req.Host)
+				up, err := net.Dial("tcp", targetAddr)
+				if err != nil {
+					c.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+					return
+				}
+				defer up.Close()
+				if _, err := c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+					return
+				}
+				done := make(chan struct{})
+				go func() {
+					_, _ = io.Copy(up, br)
+					close(done)
+				}()
+				_, _ = io.Copy(c, up)
+				<-done
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestDownloadThroughLocalHTTPConnectProxy(t *testing.T) {
+	clearProxyEnv(t)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sub":
+			w.Write([]byte("proxies: []\n"))
+		case "/redir-local":
+			http.Redirect(w, r, "https://127.0.0.1:1/sub?token=YOUR_TOKEN", http.StatusFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	var seen []string
+	var proxyDials atomic.Int32
+	proxyAddr := startConnectProxy(t, srv.Listener.Addr().String(), &seen, &proxyDials)
+	t.Setenv("HTTPS_PROXY", "http://"+proxyAddr)
+
+	oldLookup := lookupSubscriptionIP
+	lookupSubscriptionIP = func(_ context.Context, host string) ([]net.IP, error) {
+		if host == "intranet.example.com" {
+			return []net.IP{net.ParseIP("10.0.0.5")}, nil
+		}
+		return []net.IP{net.ParseIP("203.0.113.10")}, nil
+	}
+	t.Cleanup(func() { lookupSubscriptionIP = oldLookup })
+
+	tlsCfg := srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tlsCfg.ServerName = "example.com"
+	old := subscriptionClient.Transport
+	subscriptionClient.Transport = newSubscriptionTransport(nil, tlsCfg)
+	t.Cleanup(func() { subscriptionClient.Transport = old })
+
+	port := strconv.Itoa(srv.Listener.Addr().(*net.TCPAddr).Port)
+	base := "https://example.com:" + port
+	raw, err := Download(context.Background(), base+"/sub?token=YOUR_TOKEN")
+	if err != nil || string(raw) != "proxies: []\n" {
+		t.Fatalf("Download via local proxy = %q, %v", raw, err)
+	}
+	if len(seen) != 1 || !strings.HasPrefix(seen[0], "example.com:") {
+		t.Fatalf("proxy CONNECT targets = %v", seen)
+	}
+
+	for _, link := range []string{
+		"https://intranet.example.com/sub?token=YOUR_TOKEN",
+		base + "/redir-local?token=YOUR_TOKEN",
+		"https://127.0.0.1:" + port + "/sub?token=YOUR_TOKEN",
+	} {
+		before := proxyDials.Load()
+		if _, err := Download(context.Background(), link); err == nil {
+			t.Errorf("Download(%s) succeeded, want blocked", link)
+		} else if strings.Contains(err.Error(), "YOUR_TOKEN") {
+			t.Errorf("error quotes the token: %v", err)
+		}
+		if proxyDials.Load() != before {
+			t.Errorf("blocked target %s still dialed the proxy", link)
+		}
+	}
+}
+
+func TestDownloadDirectStillBlocksLocalTargets(t *testing.T) {
+	noProxy := func(*http.Request) (*url.URL, error) { return nil, nil }
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("proxies: []\n"))
+	}))
+	t.Cleanup(srv.Close)
+
+	oldLookup := lookupSubscriptionIP
+	lookupSubscriptionIP = func(_ context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+	t.Cleanup(func() { lookupSubscriptionIP = oldLookup })
+
+	old := subscriptionClient.Transport
+	subscriptionClient.Transport = newSubscriptionTransport(noProxy, srv.Client().Transport.(*http.Transport).TLSClientConfig)
+	t.Cleanup(func() { subscriptionClient.Transport = old })
+
+	for _, link := range []string{
+		srv.URL + "/sub?token=YOUR_TOKEN",
+		"https://rebind.example.com/sub?token=YOUR_TOKEN",
+	} {
+		_, err := Download(context.Background(), link)
+		if err == nil {
+			t.Fatalf("direct Download(%s) succeeded, want blocked", link)
+		}
+		if strings.Contains(err.Error(), "YOUR_TOKEN") {
+			t.Errorf("error quotes the token: %v", err)
 		}
 	}
 }

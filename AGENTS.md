@@ -33,7 +33,7 @@
 - `internal/gateway`: guest 网关的网桥、DHCP、DNS、NAT、fake-ip 和 fail-closed kill-switch。
 - `internal/gw`: host/guest 共享的 DNS、policy 和 rules 逻辑。
 - `internal/exit`: 出口服务器、peer 注册、分角色 token 和一次性邀请串（`auth.json` 只存哈希）、WireGuard 和 nft/iptables/userspace NAT。
-- `internal/exitsvc`: `pvm-exit` 的命令、`config.yaml`、system/user 两种 systemd unit（非 root 运行）和从 v1.4.x 及更早的 `pvm exit-agent install` 部署的迁移。
+- `internal/exitsvc`: `pvm-exit` 的命令、`config.yaml`、system/user 两种 systemd unit（非 root 运行）和从 v1.3.x 及更早的 `pvm exit-agent install` 部署的迁移。
 - `internal/warp`: Cloudflare WARP 设备注册、删除和出口配置转换。
 - `internal/tunnel`: UDP/TCP 两种传输的 WireGuard device 封装。
 - `internal/agent`: guest 内 exec agent 和并发会话。

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os/exec"
+	"runtime"
 
 	"github.com/huangzheng2016/pvm/internal/native"
 	"github.com/huangzheng2016/pvm/internal/qemu"
@@ -71,8 +72,8 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.CPUs != 0 && (req.CPUs < 1 || req.CPUs > 64) {
-		writeErr(w, 400, fmt.Errorf("cpus %d out of range [1,64]", req.CPUs))
+	if maxCPUs := qemu.MaxCPUs(runtime.GOOS); req.CPUs != 0 && (req.CPUs < 1 || req.CPUs > maxCPUs) {
+		writeErr(w, 400, fmt.Errorf("cpus %d out of range [1,%d]", req.CPUs, maxCPUs))
 		return
 	}
 	if req.MemMB != 0 {

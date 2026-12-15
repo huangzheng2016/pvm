@@ -55,13 +55,13 @@ fi
 case "$TAG" in
   ''|*[!a-zA-Z0-9.-]*|.*|-*) echo "invalid release tag" >&2; exit 1 ;;
 esac
-# This script sets QEMU up with `pvm qemu`, which older releases lack; they
-# install with the script of their own tag.
+# This script sets QEMU up with `pvm qemu`, which releases before v2.0.0
+# lack; they install with the release script of their own tag.
 major=$(printf %s "$TAG" | sed -n 's/^v\([0-9][0-9]*\)\.\([0-9][0-9]*\)\..*/\1/p')
 minor=$(printf %s "$TAG" | sed -n 's/^v\([0-9][0-9]*\)\.\([0-9][0-9]*\)\..*/\2/p')
 [ -n "$major" ] && [ -n "$minor" ] || { echo "invalid release tag" >&2; exit 1; }
-if [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -lt 4 ]; }; then
-  echo "$TAG predates pvm qemu; install it with its own script: curl -fsSL https://raw.githubusercontent.com/$OWNER/$REPO/$TAG/scripts/install.sh | TAG=$TAG sh" >&2
+if [ "$major" -lt 2 ]; then
+  echo "$TAG predates v2.0.0; install it with its own release script: curl -fsSL https://raw.githubusercontent.com/$OWNER/$REPO/$TAG/scripts/install.sh | TAG=$TAG sh" >&2
   exit 1
 fi
 command -v gh >/dev/null 2>&1 || { echo "GitHub CLI (gh) with attestation support is required to check the release; no GitHub login is needed" >&2; exit 1; }
@@ -192,3 +192,4 @@ case "$PVM_QEMU" in
     echo "QEMU not set up; pvm needs one to run VMs: pvm qemu install (a build from the pvm-qemu project), or pvm qemu use official (your platform's QEMU)" ;;
 esac
 echo "next: pvm create --image ubuntu:26.04 --name dev1 --user dev  (the first create downloads the image and bakes the golden image once, about ten minutes)"
+echo "pvm app needs the Xpra 6.5.x client on the host (see pvm skill)"

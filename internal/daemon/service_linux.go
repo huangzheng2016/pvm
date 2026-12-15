@@ -94,18 +94,22 @@ func unitFirstArg(line string) string {
 	return ""
 }
 
-func linuxUnit(exe, pathEnv string) string {
+func linuxUnit(exe, pathEnv, pvmHome string) string {
+	pvmHomeLine := ""
+	if pvmHome != "" {
+		pvmHomeLine = fmt.Sprintf("Environment=\"PVM_HOME=%s\"\n", systemdEscape(pvmHome))
+	}
 	return fmt.Sprintf(`[Unit]
 Description=pvm daemon
 
 [Service]
 ExecStart="%s" daemon run --at-login
 Environment="PATH=%s"
-Restart=on-failure
+%sRestart=on-failure
 
 [Install]
 WantedBy=default.target
-`, systemdEscape(exe), systemdEscape(pathEnv))
+`, systemdEscape(exe), systemdEscape(pathEnv), pvmHomeLine)
 }
 
 func warnIfNoLinger(w io.Writer, run func(name string, args ...string) ([]byte, error), username string) {
@@ -139,7 +143,11 @@ func ServiceInstall(p *paths.Paths) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	unit := linuxUnit(exe, servicePathEnv(home))
+	pvmHome, err := servicePVMHomeEnv()
+	if err != nil {
+		return err
+	}
+	unit := linuxUnit(exe, servicePathEnv(home), pvmHome)
 	path := filepath.Join(dir, "pvm.service")
 	if err := fsutil.AtomicWrite(path, []byte(unit), 0o644); err != nil {
 		return err
@@ -220,9 +228,16 @@ func RefreshLoginService(p *paths.Paths) (bool, error) {
 	if pathEnv == "" {
 		pathEnv = servicePathEnv(home)
 	}
-	if err := fsutil.AtomicWrite(path, []byte(linuxUnit(exe, pathEnv)), 0o644); err != nil {
+	if err := fsutil.AtomicWrite(path, []byte(linuxUnit(exe, pathEnv, "")), 0o644); err != nil {
 		return false, err
 	}
 	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
 	return true, nil
+}
+
+func servicePVMHomeEnv() (string, error) {
+	if env := os.Getenv("PVM_HOME"); env != "" {
+		return paths.NormalizeHome(env)
+	}
+	return "", nil
 }

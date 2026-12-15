@@ -199,8 +199,8 @@ const state: State = {
   backend: scene === "wsl" ? "wsl" : "native",
   daemon_healthy: scene !== "stopped" && scene !== "down",
   daemon_stopped: scene === "stopped",
-  app_version: "v1.4.0",
-  daemon_version: "v1.4.1",
+  app_version: "v2.0.0",
+  daemon_version: "v2.0.1",
   accel: mockPlatform === "darwin" ? "hvf" : mockPlatform === "linux" ? "kvm" : "whpx",
   tcg_fallback: 1,
   data_dir: mockPlatform === "darwin" ? "/Users/me/.pvm" : mockPlatform === "linux" ? "/home/me/.pvm" : "C:\\Users\\me\\.pvm",
@@ -618,7 +618,7 @@ const backend: Backend = {
     { id: tag, size_mb: 72, recommended: true, installed: qemuBuilds.some((b) => b.id === tag), withdrawn: "" },
     { id: "11.0.2-pvm1", size_mb: 70, recommended: false, installed: qemuBuilds.some((b) => b.id === "11.0.2-pvm1"), withdrawn: "" },
   ],
-  QEMULeftovers: async () => (leftovers ? [{ path: "C:\\Users\\me\\.pvm\\runtime\\qemu\\x86_64", reason: "used by pvm before v1.5", size_mb: 131 }] : []),
+  QEMULeftovers: async () => (leftovers ? [{ path: "C:\\Users\\me\\.pvm\\runtime\\qemu\\x86_64", reason: "used by pvm before v2.0", size_mb: 131 }] : []),
   InstallQEMUBuild: (id) =>
     qemuBuilds.some((b) => b.id === id)
       ? refuse("QEMU build " + id + " is already installed")
@@ -628,7 +628,7 @@ const backend: Backend = {
   CleanQEMU: (confirmed) =>
     !confirmed
       ? refuse("removing the QEMU leftovers was not confirmed")
-      : one("Remove QEMU leftovers", "PVM_BACKEND=native pvm qemu gc -y", leftovers ? ["   131 MB  C:\\Users\\me\\.pvm\\runtime\\qemu\\x86_64  (used by pvm before v1.5)"] : ["nothing to remove"], () => (leftovers = false)),
+      : one("Remove QEMU leftovers", "PVM_BACKEND=native pvm qemu gc -y", leftovers ? ["   131 MB  C:\\Users\\me\\.pvm\\runtime\\qemu\\x86_64  (used by pvm before v2.0)"] : ["nothing to remove"], () => (leftovers = false)),
   PickQEMUArchive: async () => "C:\\Users\\me\\Downloads\\pvm-qemu-" + tag + "-windows-amd64.tar.gz",
   CheckQEMUAgain: async () => {
     await sleep(300);
@@ -889,7 +889,7 @@ const backend: Backend = {
   RouteRules: async () => structuredClone(routeRules),
   PickMihomoFile: async () => "C:\\Users\\me\\Downloads\\sub.yaml",
   PickSaveFile: async (name) => "C:\\Users\\me\\Downloads\\" + name,
-  Upgrade: async () => (scene === "upgrade" ? "v1.6.0" : ""),
+  Upgrade: async () => (scene === "upgrade" ? "v2.0.1" : ""),
   SaveSnapshot: (vm, confirmed) => {
     if (!confirmed) {
       return refuse("saving a snapshot of " + vm + " was not confirmed");

@@ -33,6 +33,39 @@ func TestPVMHomeOverride(t *testing.T) {
 	}
 }
 
+func TestPathsNormalizePVMHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+
+	for env, want := range map[string]string{
+		"~/state/pvm": filepath.Join(home, "state", "pvm"),
+		"~":           filepath.Clean(home),
+		"rel/pvm":     filepath.Join(cwd, "rel", "pvm"),
+		home:          filepath.Clean(home),
+	} {
+		t.Setenv("PVM_HOME", env)
+		p, err := Default()
+		if err != nil {
+			t.Fatalf("PVM_HOME=%q: %v", env, err)
+		}
+		if p.Home != want || !filepath.IsAbs(p.Home) {
+			t.Errorf("PVM_HOME=%q: Home=%q, want %q", env, p.Home, want)
+		}
+	}
+
+	t.Setenv("PVM_HOME", "")
+	p, err := Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(home, ".pvm"); p.Home != want {
+		t.Errorf("unset PVM_HOME: Home=%q, want %q", p.Home, want)
+	}
+}
+
 func TestCheckPermissionsDoesNotModifyExistingRoot(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix permission bits; pvm does not check them on Windows")

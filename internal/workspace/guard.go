@@ -15,7 +15,14 @@ var credentialNames = map[string]bool{
 	".netrc": true, ".git-credentials": true, ".gitconfig": true,
 	".npmrc": true, ".pypirc": true, ".azure": true, ".gcloud": true,
 	".s3cfg": true, ".boto": true, ".vault-token": true, ".terraform.d": true,
+	".claude": true, ".claude.json": true, ".codex": true, ".gemini": true,
 	"id_rsa": true, "id_dsa": true, "id_ecdsa": true, "id_ed25519": true,
+}
+
+var credentialPathSuffixes = []string{
+	"library/keychains",
+	".cargo/credentials",
+	".cargo/credentials.toml",
 }
 
 var envTemplateSuffixes = []string{".example", ".sample", ".template", ".dist"}
@@ -57,7 +64,7 @@ func CheckUploadSource(root string, homes []string, pvmHome string, m Matcher) e
 		}
 	}
 	fold := folds(dir)
-	if isCredentialName(filepath.Base(dir), fold) {
+	if isCredentialName(filepath.Base(dir), fold) || isCredentialPath(filepath.ToSlash(dir), fold) {
 		return refuse("it is a credential directory")
 	}
 	var found []string
@@ -82,7 +89,9 @@ func CheckUploadSource(root string, homes []string, pvmHome string, m Matcher) e
 		if m != nil && m.Excluded(rel, d.IsDir()) {
 			return skip()
 		}
-		if isCredentialName(d.Name(), fold) {
+		if isCredentialName(d.Name(), fold) ||
+			isCredentialPath(rel, fold) ||
+			isCredentialPath(filepath.ToSlash(filepath.Join(filepath.Base(dir), rel)), fold) {
 			found = append(found, rel)
 			return skip()
 		}
@@ -119,6 +128,19 @@ func isCredentialName(name string, fold bool) bool {
 	}
 	for _, suffix := range []string{".pem", ".p12", ".pfx"} {
 		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCredentialPath(slashPath string, fold bool) bool {
+	p := strings.Trim(slashPath, "/")
+	if fold {
+		p = strings.ToLower(p)
+	}
+	for _, suffix := range credentialPathSuffixes {
+		if p == suffix || strings.HasSuffix(p, "/"+suffix) {
 			return true
 		}
 	}

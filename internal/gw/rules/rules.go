@@ -121,9 +121,12 @@ func compile(r Rule) (entry, error) {
 		return en, fmt.Errorf("rule pattern must not be empty")
 	}
 	if r.Type == CIDR {
-		_, n, err := net.ParseCIDR(r.Pattern)
+		ip, n, err := net.ParseCIDR(r.Pattern)
 		if err != nil {
 			return en, err
+		}
+		if ip.To4() == nil {
+			return en, fmt.Errorf("CIDR %q is IPv6; the cluster is IPv4-only", r.Pattern)
 		}
 		en.cidr = n
 	} else {

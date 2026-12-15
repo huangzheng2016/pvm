@@ -48,7 +48,7 @@ pvm 支持 arm64 的 macOS、amd64 的 Linux 和 amd64 的 Windows。
 - 一台机器只用一种安装包：两者都会拒绝覆盖另一种。要换用另一种，先在“设置 > 应用”里卸载。
 - `pvm upgrade` 只更新 `pvm.exe`。更新 PVM Desktop 需要运行新的安装包。
 - 卸载会保留 `~/.pvm` 下的虚拟机、密钥、配置和 QEMU 构建。构建在 `~/.pvm\runtime\qemu\builds`，不再需要时自行删除。
-- pvm v1.4.0 起不再使用 v1.3.x 及其安装包自带的 QEMU。升级后请在 PVM Desktop 里或用 `pvm qemu install` 设置 QEMU，并用 `pvm qemu gc` 删除旧目录。
+- pvm v2.0.0 起不再使用 v1.3.x 及其安装包自带的 QEMU。升级后请在 PVM Desktop 里或用 `pvm qemu install` 设置 QEMU，并用 `pvm qemu gc` 删除旧目录。
 
 <details>
 <summary>关于 Windows 安装包的更多说明</summary>
@@ -84,7 +84,7 @@ Windows 有两种后端，用 `PVM_BACKEND` 或 `~/.pvm/config.yaml` 中的 `bac
 curl -fsSL https://raw.githubusercontent.com/huangzheng2016/pvm/master/scripts/install.sh | sh
 ```
 
-脚本把 `pvm` 安装到 `~/.local/bin`（可用 `INSTALL_DIR` 修改）。替换任何文件之前，它会校验校验和以及 GitHub 构建证明，并保留上一个版本。查询构建证明不需要登录；共享出口用完了 GitHub 每小时的匿名额度时，可以把 `GH_TOKEN` 设为一个 GitHub token。之后按 `PVM_QEMU` 设置 QEMU：`project`（默认）运行 `pvm qemu install -y`；`official` 运行 `pvm qemu use official -y`，使用你从 Homebrew 或发行版装好的 QEMU；`none` 只打印这两条命令。QEMU 设置失败时 pvm 仍保持安装，脚本以非零退出码结束。脚本只安装 v1.4.0 及以后的版本；`TAG` 更早时，它会给出那个版本自己的脚本地址。
+脚本把 `pvm` 安装到 `~/.local/bin`（可用 `INSTALL_DIR` 修改）。替换任何文件之前，它会校验校验和以及 GitHub 构建证明，并保留上一个版本。查询构建证明不需要登录；共享出口用完了 GitHub 每小时的匿名额度时，可以把 `GH_TOKEN` 设为一个 GitHub token。之后按 `PVM_QEMU` 设置 QEMU：`project`（默认）运行 `pvm qemu install -y`；`official` 运行 `pvm qemu use official -y`，使用你从 Homebrew 或发行版装好的 QEMU；`none` 只打印这两条命令。QEMU 设置失败时 pvm 仍保持安装，脚本以非零退出码结束。脚本只安装 v2.0.0 及以后的版本；`TAG` 更早时，它会给出那个版本自己的脚本地址。
 
 ### 快速开始
 
@@ -160,7 +160,7 @@ pvm app stop dev1 --all
 
 `pvm desktop dev1` 通过 noVNC 在浏览器标签页里打开虚拟机的 XFCE 桌面，地址只在本机回环上。`--public` 监听所有网卡，仍需要 VNC 密码。
 
-`pvm desktop dev1 --modern` 把同一个桌面作为宿主机上的一个窗口打开，和 `pvm app` 一样经由 Xpra，沿用该虚拟机 `pvm app config` 的剪贴板、文件拖放和声音设置，并支持宿主机输入法。调整窗口大小时桌面随之改变。目前需要显式选择；`--legacy` 表示 noVNC 页面，在 1.6.x 把 `--modern` 改为默认之前它仍是默认。`pvm desktop dev1 --stop` 停止任一种。
+`pvm desktop dev1 --modern` 把同一个桌面作为宿主机上的一个窗口打开，和 `pvm app` 一样经由 Xpra，沿用该虚拟机 `pvm app config` 的剪贴板、文件拖放和声音设置，并支持宿主机输入法。调整窗口大小时桌面随之改变。目前需要显式选择；`--legacy` 表示 noVNC 页面，`--modern` 目前仍需显式选择。`pvm desktop dev1 --stop` 停止任一种。
 
 snap 应用（例如 Ubuntu 的 Firefox）在两种桌面里都无法启动；尝试启动时会弹窗说明，并给出改用的 `pvm app` 命令。
 
@@ -261,11 +261,13 @@ sudo pvm-exit invite laptop        # 输出：pvm exit add my-exit --invite pvmx
 
 能经 SSH 连到 VPS 的宿主机上，`pvm exit invite my-exit laptop` 会在 VPS 上生成邀请串，并打印给另一台电脑用的 `pvm exit add` 命令；它记得 `pvm exit deploy` 用过的 SSH 地址，否则第一次用 `--ssh root@vps.example.com` 指定；`--ttl` 设置有效期（最长 24 小时）。PVM Desktop 在 pvm-exit 出口页面的"生成邀请"里提供同样的功能。
 
-邀请串只能用一次，15 分钟后过期。它给宿主机发放一个独立的 token，只能注册 peer，不能管理服务器；用 `pvm-exit token ls` 和 `pvm-exit token rm <id>` 查看和吊销；`pvm exit rm` 在本机 token 不再有 peer 时也会吊销它。用 pvm v1.3.x 或更早版本的 `pvm exit-agent install` 部署的 VPS，用 `pvm-exit init --migrate`（或 `pvm exit deploy ... --migrate`）迁移，token、指纹和 peer 都保留。pvm v1.4.0 已没有 `pvm exit-agent`，所以要先迁移这样的 VPS，再升级它上面的 pvm。详见 [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh)。
+邀请串只能用一次，15 分钟后过期。它给宿主机发放一个独立的 token，只能注册 peer，不能管理服务器；用 `pvm-exit token ls` 和 `pvm-exit token rm <id>` 查看和吊销；`pvm exit rm` 在本机 token 不再有 peer 时也会吊销它。用 pvm v1.3.x 或更早版本的 `pvm exit-agent install` 部署的 VPS，用 `pvm-exit init --migrate`（或 `pvm exit deploy ... --migrate`）迁移，token、指纹和 peer 都保留。pvm v2.0.0 已没有 `pvm exit-agent`，所以要先迁移这样的 VPS，再升级它上面的 pvm。详见 [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh)。
 
 VPS 防火墙需要放行 TCP 18443（控制面）、UDP 18443（WireGuard over UDP）和 TCP 18444（WireGuard over TCP），并允许转发 `pvmexit0`、`pvmexit1` 设备的流量。ufw 默认的 `deny (routed)` 会拦截这种转发，需要放行（把 `eth0` 换成 VPS 的公网网卡）：
 
 ```bash
+ufw allow in on pvmexit0
+ufw allow in on pvmexit1
 ufw route allow in on pvmexit0 out on eth0
 ufw route allow in on pvmexit1 out on eth0
 ```

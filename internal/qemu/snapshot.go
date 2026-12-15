@@ -141,7 +141,7 @@ func (m *SnapshotManifest) checkMatch(c *VMConfig, tc *Toolchain) error {
 		return fmt.Errorf("snapshot has the pvm.stream port but the vm config does not; heterogeneous restore refused, delete the snapshot")
 	}
 	if m.QEMUBuild == nil {
-		return fmt.Errorf("the snapshot of %s was written before pvm v1.4.0 and cannot be bound to a QEMU build; only pvm v1.3.x restores it: drop it with pvm snapshot rm %s", m.Name, m.Name)
+		return fmt.Errorf("the snapshot of %s was written before pvm v2.0.0 and cannot be bound to a QEMU build; only pvm v1.3.x restores it: drop it with pvm snapshot rm %s", m.Name, m.Name)
 	}
 	if tc != nil && tc.Build != nil && !m.QEMUBuild.Same(tc.Build) {
 		return fmt.Errorf("%s has a RAM snapshot taken with %s; the VM's QEMU is %s, and a snapshot restores only into the build that wrote it: pvm qemu use %s --vm %s, or drop it: pvm snapshot rm %s", m.Name, m.QEMUBuild, tc.Build, m.QEMUBuild.ID, m.Name, m.Name)
@@ -212,7 +212,7 @@ func (in *Instance) CreateSnapshot(vmDir, pvmVersion string) (retErr error) {
 		return fmt.Errorf("native Windows has no RAM snapshots: QEMU blocks migration of WHPX VMs (missing dirty memory tracking support); use the WSL2 backend for snapshots")
 	}
 	if st.QEMUBuild == nil {
-		return fmt.Errorf("%s was started by a pvm older than v1.4.0; restart it first (pvm stop %s && pvm start %s), then snapshot", in.Cfg.Name, in.Cfg.Name, in.Cfg.Name)
+		return fmt.Errorf("%s was started by a pvm older than v2.0.0; restart it first (pvm stop %s && pvm start %s), then snapshot", in.Cfg.Name, in.Cfg.Name, in.Cfg.Name)
 	}
 	if in.Toolchain != nil && in.Toolchain.Build != nil && !st.QEMUBuild.Same(in.Toolchain.Build) {
 		return fmt.Errorf("%s runs on %s, not on the QEMU build it would snapshot with (%s), because its QEMU changed since it started; restart %s first, then snapshot", in.Cfg.Name, st.QEMUBuild, in.Toolchain.Build, in.Cfg.Name)
@@ -438,7 +438,7 @@ func captureSnapshotDisk(tc *Toolchain, src, dst string) error {
 	if info, err := readDiskImageInfo(tc, src); err == nil {
 		if backing := canonicalBacking(src, info); backing != "" && info.BackingFilenameFormat != "" {
 			if _, statErr := os.Stat(backing); statErr == nil {
-				args = append(args, "-B", BackingPath(backing), "-F", info.BackingFilenameFormat)
+				args = append(args, convertBackingFlag(tc.Version), BackingPath(backing), "-F", info.BackingFilenameFormat)
 			}
 		}
 	}

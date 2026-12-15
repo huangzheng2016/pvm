@@ -434,6 +434,12 @@ func cmdInit(args []string) int {
 	fmt.Printf("  fingerprint: %s\n", fp)
 	fmt.Printf("  service:     %s (%s)\n", unitPath, map[bool]string{true: "not started", false: "started"}[*noStart])
 	fmt.Printf("open TCP %s and UDP %d (WireGuard/UDP), TCP %d (WireGuard/TCP) in the VPS firewall\n", cfg.ListenPort(), cfg.UDPPort, cfg.TCPPort)
+	if effective, err := exit.ResolveNATName(cfg.NAT); err == nil && effective != exit.NATUserspace && ufwActive() {
+		fmt.Println("ufw is active: besides `ufw route allow`, allow in-tunnel traffic to the exit (.1 domain-connect/ping/probe), or ufw's INPUT chain drops it:")
+		fmt.Println("  sudo ufw route allow in on pvmexit+")
+		fmt.Println("  sudo ufw allow in on pvmexit0")
+		fmt.Println("  sudo ufw allow in on pvmexit1")
+	}
 	if effective, err := exit.ResolveNATName(cfg.NAT); err == nil && effective == exit.NATUserspace {
 		g := os.Getgid()
 		if mode == ModeSystem {
@@ -460,6 +466,13 @@ func userFlag(mode Mode) string {
 		return "--user "
 	}
 	return ""
+}
+
+func ufwActive() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ufw", "status").Output()
+	return err == nil && strings.Contains(string(out), "Status: active")
 }
 
 func atoiOr(s string) int {

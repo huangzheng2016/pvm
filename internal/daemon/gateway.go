@@ -328,7 +328,27 @@ func (s *Server) ensureLink(cl *cluster.Cluster, vmName string) error {
 	return nil
 }
 
+// checkUnixSocketPath fails fast on a permanent configuration error that
+// retrying cannot fix: sockaddr_un.sun_path is 104 bytes on macOS and 108 on
+// Linux, including the trailing NUL.
+func checkUnixSocketPath(path string) error {
+	if runtime.GOOS == "windows" || strings.HasPrefix(path, "tcp:") {
+		return nil
+	}
+	maxLen := 108
+	if runtime.GOOS == "darwin" {
+		maxLen = 104
+	}
+	if len(path) >= maxLen {
+		return fmt.Errorf("PVM_HOME is too long for Unix sockets (%s is %d bytes, maximum %d); move PVM_HOME to a shorter path", path, len(path), maxLen-1)
+	}
+	return nil
+}
+
 func (s *Server) ensureLinkRetry(ctx context.Context, cl *cluster.Cluster, vmName string) error {
+	if err := checkUnixSocketPath(s.Clusters.LinkSock(cl.ID, vmName)); err != nil {
+		return err
+	}
 	var lastErr error
 	for i := 0; i < gatewayRetryAttempts; i++ {
 		if err := s.ensureLink(cl, vmName); err == nil {

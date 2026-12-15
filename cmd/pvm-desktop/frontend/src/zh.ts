@@ -497,8 +497,8 @@ export const zh: Messages = {
     transport: "传输方式",
     transportAuto: "自动",
     transportTcp: "TCP（UDP 被挡时用）",
-    planned: "pvm 1.5 还不能改这一项。",
-    plannedNew: "pvm 1.5 还没有这项功能。",
+    planned: "当前 pvm 版本暂不支持修改这一项。",
+    plannedNew: "当前 pvm 版本暂不支持这项功能。",
     account: "账户",
     registered: "已注册",
     device: "设备",
@@ -776,7 +776,8 @@ export const zh: Messages = {
     whenAsk: "先询问",
     newer: (v) => v + " 可以更新",
     toQemu: "管理",
-    upgradeHow: "在终端里更新，它会替换 pvm 和 PVM Desktop 并重启守护进程：",
+    upgradeHow:
+      "pvm upgrade 只更新 pvm 命令行工具并重启守护进程。更新 PVM Desktop 本身：macOS 请安装新的 DMG，Linux 请安装新的 .deb，Windows 请运行新的安装包。在终端里更新命令行工具：",
     checkUpgrade: "检查更新",
     title: "设置",
     readError: "无法读取设置：",
@@ -814,7 +815,7 @@ export const zh: Messages = {
     versions: (app, daemon, command): Part[] => [
       "PVM Desktop 是 " + app + "，pvm 是 " + daemon + "。",
       command,
-      " 只会替换 pvm 命令行：要让 PVM Desktop 升到同一版本，请重新安装对应平台的 PVM Desktop 安装包。",
+      " 只更新 pvm 命令行工具：要让 PVM Desktop 升到同一版本，macOS 请安装对应的 DMG，Linux 请安装对应的 .deb，Windows 请运行对应的安装包。",
     ],
     fallback: (n) => "有 " + n + " 台运行中的虚拟机因为无法使用硬件加速，退回到了软件模拟（TCG）。它们会慢很多。",
   },
@@ -879,11 +880,12 @@ export const zh: Messages = {
     tileStarting: (vm) => "正在启动 " + vm,
     tileOpening: "正在打开",
     xpraTitle: "安装 Xpra 客户端",
-    xpraText: "PVM Desktop 需要本机的 Xpra 客户端来显示虚拟机里的窗口。",
-    xpraMac: "请从 xpra.org 安装 Xpra.app（或使用 Homebrew 安装），然后重新打开程序。",
-    xpraLinux: "请从 xpra.org 软件源为你的发行版安装 xpra 6.5.x，然后重新打开程序。",
-    xpraWindows: "请重新运行 pvm 安装包安装随附的 Xpra 客户端，然后重新打开程序。",
-    xpraDownload: "打开 xpra.org",
+    xpraText: "PVM Desktop 需要本机安装 Xpra 6.5.x 客户端来显示虚拟机里的窗口，与虚拟机内的 Xpra 6.5.x 服务端版本保持一致。",
+    xpraMac:
+      "请从 https://xpra.org/dists/macos/ 下载 Xpra 6.5.x 的 .dmg，把 Xpra.app 安装到 /Applications，然后重新打开程序。Homebrew cask 的版本可能与虚拟机里的 6.5.x 不匹配。",
+    xpraLinux: "请从 xpra.org 软件源为你的发行版安装 xpra 6.5.x 并固定在 6.5.*，然后重新打开程序。",
+    xpraWindows: "请重新运行 pvm 安装包安装随附的 Xpra 6.5.x 客户端，然后重新打开程序。",
+    xpraDownload: "打开 Xpra 6.5.x 下载页",
   },
 
   apps: {

@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/huangzheng2016/pvm/internal/exit"
 	"github.com/huangzheng2016/pvm/internal/paths"
@@ -13,11 +14,19 @@ import (
 // RedactorForPaths registers the exact credentials and endpoints stored under
 // p so log output and diagnostic bundles redact them even when they do not
 // match a generic key=value pattern. Unreadable or absent state is skipped.
+// The Redactor reloads state periodically so exits added while a daemon is
+// running are redacted too; Refresh forces an immediate reload.
 func RedactorForPaths(p *paths.Paths) *Redactor {
 	r := NewRedactor()
 	if p == nil {
 		return r
 	}
+	r.loader = func(r *Redactor) { r.registerPathSecrets(p) }
+	r.Refresh()
+	return r
+}
+
+func (r *Redactor) registerPathSecrets(p *paths.Paths) {
 	r.AddPath(p.Home, "[pvm-home]")
 	if home, err := os.UserHomeDir(); err == nil {
 		r.AddPath(home, "[home]")
@@ -42,16 +51,37 @@ func RedactorForPaths(p *paths.Paths) *Redactor {
 	}
 	if fis, err := os.ReadDir(exitsDir); err == nil {
 		for _, fi := range fis {
-			if filepath.Ext(fi.Name()) != ".warp-pending" {
+			if fi.IsDir() || filepath.Ext(fi.Name()) != ".warp-pending" {
 				continue
 			}
-			if raw, err := os.ReadFile(filepath.Join(exitsDir, fi.Name())); err == nil {
-				var pending struct {
-					Token string `json:"token"`
-				}
-				if json.Unmarshal(raw, &pending) == nil {
-					r.AddSecret(pending.Token)
-				}
+			raw, err := os.ReadFile(filepath.Join(exitsDir, fi.Name()))
+			if err != nil {
+				continue
+			}
+			var pending struct {
+				PrivateKey   string `json:"private_key"`
+				Registration struct {
+					Token   string `json:"token"`
+					Account struct {
+						License string `json:"license"`
+					} `json:"account"`
+				} `json:"registration"`
+			}
+			if json.Unmarshal(raw, &pending) == nil {
+				r.AddSecret(pending.PrivateKey)
+				r.AddSecret(pending.Registration.Token)
+				r.AddSecret(pending.Registration.Account.License)
+			}
+		}
+	}
+	sourcesDir := filepath.Join(exitsDir, "sources")
+	if fis, err := os.ReadDir(sourcesDir); err == nil {
+		for _, fi := range fis {
+			if fi.IsDir() || filepath.Ext(fi.Name()) != ".url" {
+				continue
+			}
+			if raw, err := os.ReadFile(filepath.Join(sourcesDir, fi.Name())); err == nil {
+				r.AddSecret(strings.TrimSpace(string(raw)))
 			}
 		}
 	}
@@ -72,7 +102,6 @@ func RedactorForPaths(p *paths.Paths) *Redactor {
 			}
 		}
 	}
-	return r
 }
 
 func hostOnly(hostport string) string {

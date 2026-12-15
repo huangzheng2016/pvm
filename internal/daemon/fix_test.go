@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -15,7 +16,12 @@ func TestDaemonRunLockSingleInstance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Run = t.TempDir()
+	shortRun, err := os.MkdirTemp("/tmp", "pvm-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(shortRun) })
+	p.Run = shortRun
 	hold, err := fsutil.TryLock(p.DaemonRunLock())
 	if err != nil {
 		t.Fatal(err)

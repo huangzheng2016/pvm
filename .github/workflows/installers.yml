@@ -10,6 +10,9 @@ on:
   pull_request:
     paths:
       - scripts/install.sh
+      - scripts/install-exit.sh
+      - script/desktop/**
+      - script/package-exit-deb.sh
       - script/windows/**
       - script/ci/windows-installers.ps1
       - .github/workflows/installers.yml
@@ -55,10 +58,10 @@ jobs:
             tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           fi
           gh release view "$tag" -R "$GITHUB_REPOSITORY" --json tagName >/dev/null
-          # checks only a release from v1.4.0 on: older ones bundle QEMU
+          # checks only a release from v2.0.0 on: v1.x releases bundle QEMU
           # and have their own install.sh
-          if [ "$(printf '%s\nv1.4.0\n' "${tag%%-*}" | sort -V | head -n1)" != v1.4.0 ]; then
-            echo "::notice::$tag predates pvm qemu; nothing to check until a release from v1.4.0 on"
+          if [ "$(printf '%s\nv2.0.0\n' "${tag%%-*}" | sort -V | head -n1)" != v2.0.0 ]; then
+            echo "::notice::$tag predates v2.0.0; nothing to check until a release from v2.0.0 on"
             exit 0
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

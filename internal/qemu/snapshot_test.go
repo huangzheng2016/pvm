@@ -123,8 +123,8 @@ func TestCheckMatchGPUOverride(t *testing.T) {
 		t.Fatalf("another build must refuse the restore: %v", err)
 	}
 	m.QEMUBuild = nil
-	if err := m.checkMatch(c, testTC); err == nil || !strings.Contains(err.Error(), "before pvm v1.4.0") {
-		t.Fatalf("a pre-1.4 snapshot must be refused: %v", err)
+	if err := m.checkMatch(c, testTC); err == nil || !strings.Contains(err.Error(), "before pvm v2.0.0") {
+		t.Fatalf("a pre-2.0 snapshot must be refused: %v", err)
 	}
 }
 

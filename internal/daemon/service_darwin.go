@@ -23,7 +23,11 @@ func xmlEscape(s string) string {
 }
 
 // KeepAlive is false on purpose: `pvm daemon stop` must stick.
-func launchdPlist(exe, outPath, errPath, pathEnv string) string {
+func launchdPlist(exe, outPath, errPath, pathEnv, pvmHome string) string {
+	envDict := "<key>PATH</key><string>" + xmlEscape(pathEnv) + "</string>"
+	if pvmHome != "" {
+		envDict += "<key>PVM_HOME</key><string>" + xmlEscape(pvmHome) + "</string>"
+	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -32,14 +36,14 @@ func launchdPlist(exe, outPath, errPath, pathEnv string) string {
 	<key>ProgramArguments</key>
 	<array><string>%s</string><string>daemon</string><string>run</string><string>--at-login</string></array>
 	<key>EnvironmentVariables</key>
-	<dict><key>PATH</key><string>%s</string></dict>
+	<dict>%s</dict>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><false/>
 	<key>StandardOutPath</key><string>%s</string>
 	<key>StandardErrorPath</key><string>%s</string>
 </dict>
 </plist>
-`, launchdLabel, xmlEscape(exe), xmlEscape(pathEnv), xmlEscape(outPath), xmlEscape(errPath))
+`, launchdLabel, xmlEscape(exe), envDict, xmlEscape(outPath), xmlEscape(errPath))
 }
 
 type plistValue struct {
@@ -146,7 +150,11 @@ func ServiceInstall(p *paths.Paths) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	plist := launchdPlist(exe, p.DaemonLog(), p.DaemonLog(), servicePathEnv(home, "/opt/homebrew/bin"))
+	pvmHome, err := servicePVMHomeEnv()
+	if err != nil {
+		return err
+	}
+	plist := launchdPlist(exe, p.DaemonLog(), p.DaemonLog(), servicePathEnv(home, "/opt/homebrew/bin"), pvmHome)
 	path := filepath.Join(dir, launchdLabel+".plist")
 	if err := fsutil.AtomicWrite(path, []byte(plist), 0o644); err != nil {
 		return err
@@ -219,5 +227,12 @@ func RefreshLoginService(p *paths.Paths) (bool, error) {
 	if pathEnv == "" {
 		pathEnv = servicePathEnv(home, "/opt/homebrew/bin")
 	}
-	return true, fsutil.AtomicWrite(path, []byte(launchdPlist(exe, outPath, errPath, pathEnv)), 0o644)
+	return true, fsutil.AtomicWrite(path, []byte(launchdPlist(exe, outPath, errPath, pathEnv, "")), 0o644)
+}
+
+func servicePVMHomeEnv() (string, error) {
+	if env := os.Getenv("PVM_HOME"); env != "" {
+		return paths.NormalizeHome(env)
+	}
+	return "", nil
 }

@@ -1,14 +1,18 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/huangzheng2016/pvm/internal/cluster"
 	"github.com/huangzheng2016/pvm/internal/config"
+	"github.com/huangzheng2016/pvm/internal/daemon"
 	"github.com/huangzheng2016/pvm/internal/exit"
 	"github.com/huangzheng2016/pvm/internal/gw/rules"
 	"github.com/huangzheng2016/pvm/internal/keys"
@@ -216,10 +220,85 @@ func CmdDoctor(args []string) int {
 		}
 		checks = append(checks, auditCheck{item.name, status, detail})
 	}
+	checks = append(checks, hostDoctorChecks(p)...)
 	checks = append(checks, windowsDoctorChecks(p)...)
 	checks = append(checks, qemuDoctorChecks(p)...)
 	checks = append(checks, auditCheck{"runtime", "skipped", "local disk snapshot; active relays and applied gateway rules are not inspected"})
 	return printAudit(os.Stdout, checks)
+}
+
+var (
+	doctorGOOS           = runtime.GOOS
+	doctorLookPath       = exec.LookPath
+	doctorServiceAtLogin = daemon.ServiceAtLogin
+	doctorResolveQEMU    = qemu.Resolve
+	doctorDetectAccel    = qemu.Detect
+	doctorKVMPath        = "/dev/kvm"
+)
+
+func hostDoctorChecks(p *paths.Paths) []auditCheck {
+	var checks []auditCheck
+	add := func(name, status, detail string) { checks = append(checks, auditCheck{name, status, detail}) }
+
+	if _, err := doctorLookPath("ssh"); err != nil {
+		hint := "install the OpenSSH client"
+		switch doctorGOOS {
+		case "darwin":
+			hint = "install Command Line Tools (xcode-select --install) or restore /usr/bin/ssh"
+		case "linux":
+			hint = "install it (for example: sudo apt install openssh-client, sudo dnf install openssh-clients, or sudo pacman -S openssh)"
+		case "windows":
+			hint = "enable Windows OpenSSH Client"
+		}
+		add("ssh_client", "fail", "OpenSSH client (ssh) was not found in PATH; "+hint)
+	} else {
+		add("ssh_client", "ok", "OpenSSH client is available")
+	}
+
+	switch st, err := doctorServiceAtLogin(p); {
+	case err != nil:
+		add("login_service", "warn", "cannot read the login service status; run `pvm daemon install` to reinstall it")
+	case st == daemon.ServiceOld:
+		add("login_service", "warn", "the login service is outdated; run `pvm daemon install` to update it so VMs set to autostart start at login")
+	case st == daemon.ServiceCurrent:
+		add("login_service", "ok", "login service is installed and starts autostart VMs at login")
+	default:
+		add("login_service", "ok", "login service is not installed; optional: run `pvm daemon install` to start autostart VMs at login")
+	}
+
+	if st, err := qemu.LoadState(p); err == nil && st.Default != "" {
+		switch doctorGOOS {
+		case "darwin":
+			if tc, err := doctorResolveQEMU(p); err == nil {
+				if doctorDetectAccel(tc, doctorGOOS) == qemu.AccelHVF {
+					add("accelerator", "ok", "HVF hardware acceleration is available")
+				} else {
+					add("accelerator", "warn", "HVF is unavailable, so QEMU falls back to slow TCG; reboot the host if Hypervisor.framework is refusing new VMs")
+				}
+			}
+		case "linux":
+			f, err := os.OpenFile(doctorKVMPath, os.O_RDWR, 0)
+			if err == nil {
+				f.Close()
+			}
+			c := kvmAccelCheck(err)
+			add("accelerator", c.Status, c.Detail)
+		}
+	}
+	return checks
+}
+
+func kvmAccelCheck(openErr error) auditCheck {
+	switch {
+	case openErr == nil:
+		return auditCheck{"accelerator", "ok", "KVM hardware acceleration is available"}
+	case errors.Is(openErr, os.ErrPermission):
+		return auditCheck{"accelerator", "warn", "/dev/kvm is not readable and writable by this user; add your user to the kvm group (sudo usermod -aG kvm $USER) and log in again, otherwise QEMU falls back to slow TCG"}
+	case errors.Is(openErr, os.ErrNotExist):
+		return auditCheck{"accelerator", "warn", "/dev/kvm is missing; enable hardware virtualization or nested virtualization, otherwise QEMU falls back to slow TCG"}
+	default:
+		return auditCheck{"accelerator", "warn", "/dev/kvm cannot be opened for reading and writing; check KVM device permissions, otherwise QEMU falls back to slow TCG"}
+	}
 }
 
 // doctorFixSafe performs only non-destructive repairs: tightening private

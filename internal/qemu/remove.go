@@ -77,7 +77,7 @@ type Leftover struct {
 }
 
 // Leftovers lists what no registered build uses: staging and trash
-// folders, and the QEMU folders pvm before v1.4.0 used, which pvm no longer
+// folders, and the QEMU folders pvm before v2.0.0 used, which pvm no longer
 // reads.
 func Leftovers(p *paths.Paths) []Leftover {
 	var out []Leftover
@@ -103,7 +103,7 @@ func Leftovers(p *paths.Paths) []Leftover {
 	}
 	for _, slot := range slots {
 		if _, err := os.Lstat(slot); err == nil {
-			add(slot, "the qemu folder of a pvm before v1.4.0, which pvm no longer reads")
+			add(slot, "the qemu folder of a pvm before v2.0.0, which pvm no longer reads")
 		}
 	}
 	if entries, err := os.ReadDir(root); err == nil {

@@ -160,11 +160,9 @@ func rcodeBad(rcode int) bool {
 	return rcode == mdns.RcodeServerFailure || rcode == mdns.RcodeRefused || rcode == mdns.RcodeFormatError
 }
 
-// ServeSingleConn adapts a miekg/dns DNS stream (TCP length-prefixed or UDP
-// packet over net.Pipe) to an Upstream so net.Resolver can use DoH endpoints.
+// ServeSingleConn adapts a TCP length-prefixed DNS stream to an Upstream so
+// net.Resolver can use DoH endpoints over net.Pipe.
 func ServeSingleConn(ctx context.Context, conn net.Conn, up Upstream) error {
-	tcp := &mdns.Client{Net: "tcp", Timeout: 5 * time.Second}
-	_ = tcp
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 		var hdr [2]byte

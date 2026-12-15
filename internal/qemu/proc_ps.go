@@ -1,4 +1,4 @@
-//go:build !windows && !linux
+//go:build !windows && !linux && !darwin
 
 package qemu
 
@@ -13,8 +13,9 @@ import (
 
 func IdentityOf(pid int) (*ProcIdentity, error) {
 	cmd := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=,lstart=,stat=")
-	// lstart is locale-sensitive (LC_TIME); CJK dates break the field-count parse.
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	// lstart is locale- and zone-sensitive (LC_TIME, TZ); CJK dates break the
+	// field-count parse, and local zones drift when the host zone changes.
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "TZ=UTC")
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError

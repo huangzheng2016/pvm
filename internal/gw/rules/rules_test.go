@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -189,6 +190,7 @@ func TestRejectInvalidRulesOnAddAndLoad(t *testing.T) {
 		{Type: DomainSuffix, Pattern: " . ", Action: Direct},
 		{Type: DomainPrefix, Pattern: "", Action: Direct},
 		{Type: DomainKeyword, Pattern: "", Action: Direct},
+		{Type: CIDR, Pattern: "::/0", Action: Direct},
 	} {
 		e := newTestEngine(t)
 		if err := e.Add(r); err == nil {
@@ -205,5 +207,19 @@ func TestRejectInvalidRulesOnAddAndLoad(t *testing.T) {
 		if _, err := NewEngine(path, nil); err == nil {
 			t.Fatalf("Load accepted invalid rule: %+v", r)
 		}
+	}
+}
+
+func TestRejectIPv6CIDR(t *testing.T) {
+	e := newTestEngine(t)
+	for _, pattern := range []string{"2001:db8::/32", "fe80::/10", "::/0"} {
+		r := Rule{Type: CIDR, Pattern: pattern, Action: Proxy, Exit: "my-exit"}
+		err := e.Add(r)
+		if err == nil || !strings.Contains(err.Error(), "IPv6") {
+			t.Fatalf("Add(%s) = %v, want explicit IPv6 rejection", pattern, err)
+		}
+	}
+	if len(e.List()) != 0 {
+		t.Fatalf("rejected IPv6 CIDR rules were stored: %v", e.List())
 	}
 }

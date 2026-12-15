@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -89,8 +90,8 @@ func Bake(o *BakeOptions) (result *GoldenEntry, retErr error) {
 	if err := o.Proxy.validate(); err != nil {
 		return nil, err
 	}
-	if o.BuildCPUs < 0 || o.BuildCPUs > 64 || o.BuildMem < 0 || o.BuildMem > 1048576 || o.BuildDisk < 0 || o.BuildDisk > 4096 {
-		return nil, fmt.Errorf("invalid build resources: cpus 1..64, mem 128..1048576 MiB, disk 1..4096 GiB (0 uses defaults)")
+	if maxCPUs := qemu.MaxCPUs(runtime.GOOS); o.BuildCPUs < 0 || o.BuildCPUs > maxCPUs || o.BuildMem < 0 || o.BuildMem > 1048576 || o.BuildDisk < 0 || o.BuildDisk > 4096 {
+		return nil, fmt.Errorf("invalid build resources: cpus 1..%d, mem 128..1048576 MiB, disk 1..4096 GiB (0 uses defaults)", maxCPUs)
 	}
 	if o.BuildMem > 0 && o.BuildMem < 128 {
 		return nil, fmt.Errorf("build memory must be at least 128 MiB")
