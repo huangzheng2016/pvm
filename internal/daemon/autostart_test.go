@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/huangzheng2016/pvm/internal/config"
@@ -24,7 +23,7 @@ func TestAutostartSetPersistsAndRejectsGateway(t *testing.T) {
 		{Name: "dev1", Role: "user", User: "dev", CPUs: 1, MemMB: 128},
 		{Name: "gw1", Role: "gateway", CPUs: 1, MemMB: 128},
 	} {
-		if err := os.MkdirAll(filepath.Dir(p.QMPSock(spec.Name)), 0o700); err != nil {
+		if err := os.MkdirAll(p.VMDir(spec.Name), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if err := spec.Save(p); err != nil {

@@ -85,7 +85,8 @@ func TestCLILocatorOrder(t *testing.T) {
 		t.Fatalf("~/.local/bin: %q %v %v", p, bundled, err)
 	}
 	delete(files, localBin)
-	if p, bundled, err := loc.find(); err != nil || p != "/opt/homebrew/bin/pvm" || bundled {
+	wantBrew, _ := filepath.Abs("/opt/homebrew/bin/pvm")
+	if p, bundled, err := loc.find(); err != nil || p != wantBrew || bundled {
 		t.Fatalf("homebrew: %q %v %v", p, bundled, err)
 	}
 	delete(files, "/opt/homebrew/bin/pvm")
@@ -102,7 +103,8 @@ func TestCLILocatorOrder(t *testing.T) {
 
 	// Linux prefers /usr/local/bin then /usr/bin before PATH.
 	files["/usr/bin/pvm"] = true
-	if p, _, err := newLoc("linux").find(); err != nil || p != "/usr/bin/pvm" {
+	wantUsrBin, _ := filepath.Abs("/usr/bin/pvm")
+	if p, _, err := newLoc("linux").find(); err != nil || p != wantUsrBin {
 		t.Fatalf("linux /usr/bin: %q %v", p, err)
 	}
 }

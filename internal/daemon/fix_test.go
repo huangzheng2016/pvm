@@ -16,7 +16,7 @@ func TestDaemonRunLockSingleInstance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shortRun, err := os.MkdirTemp("/tmp", "pvm-")
+	shortRun, err := os.MkdirTemp("", "pvm-")
 	if err != nil {
 		t.Fatal(err)
 	}
