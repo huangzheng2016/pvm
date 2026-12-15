@@ -291,13 +291,6 @@ func (r *Resolver) accountShell() string {
 			}
 		}
 	}
-	if r.opts.GOOS == "linux" && uid != "" {
-		if out, err := runOutput(ctx, "getent", "passwd", uid); err == nil {
-			if f := strings.Split(strings.TrimSpace(string(out)), ":"); len(f) >= 7 {
-				return f[6]
-			}
-		}
-	}
 	if data, err := os.ReadFile(r.opts.Passwd); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			if line == "" || strings.HasPrefix(line, "#") {
@@ -305,6 +298,13 @@ func (r *Resolver) accountShell() string {
 			}
 			f := strings.Split(line, ":")
 			if len(f) >= 7 && ((username != "" && f[0] == username) || (uid != "" && f[2] == uid)) {
+				return f[6]
+			}
+		}
+	}
+	if r.opts.GOOS == "linux" && uid != "" {
+		if out, err := runOutput(ctx, "getent", "passwd", uid); err == nil {
+			if f := strings.Split(strings.TrimSpace(string(out)), ":"); len(f) >= 7 {
 				return f[6]
 			}
 		}

@@ -134,11 +134,8 @@ func isCredentialName(name string, fold bool) bool {
 	return false
 }
 
-func isCredentialPath(slashPath string, fold bool) bool {
-	p := strings.Trim(slashPath, "/")
-	if fold {
-		p = strings.ToLower(p)
-	}
+func isCredentialPath(slashPath string, _ bool) bool {
+	p := strings.ToLower(strings.Trim(slashPath, "/"))
 	for _, suffix := range credentialPathSuffixes {
 		if p == suffix || strings.HasSuffix(p, "/"+suffix) {
 			return true

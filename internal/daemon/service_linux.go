@@ -68,9 +68,11 @@ func systemdUnescape(s string) string {
 	return strings.ReplaceAll(b.String(), "%%", "%")
 }
 
-// unitFirstArg extracts the executable path from an ExecStart line.
+// unitFirstArg extracts the first value token of a unit directive such as
+// ExecStart= or Environment=.
 func unitFirstArg(line string) string {
-	s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "ExecStart="))
+	_, val, _ := strings.Cut(strings.TrimSpace(line), "=")
+	s := strings.TrimSpace(val)
 	s = strings.TrimLeft(s, "-@:+!")
 	if s == "" {
 		return ""

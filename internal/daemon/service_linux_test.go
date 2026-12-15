@@ -130,7 +130,7 @@ func TestServiceLinuxRefreshLoginService(t *testing.T) {
 		t.Fatalf("missing unit: done=%v err=%v", done, err)
 	}
 	oldExe := "/opt/pvm old/bin/pvm"
-	old := "[Unit]\nDescription=pvm daemon\n\n[Service]\nExecStart=" + oldExe + " daemon run\nRestart=on-failure\n"
+	old := "[Unit]\nDescription=pvm daemon\n\n[Service]\nExecStart=\"" + oldExe + "\" daemon run\nRestart=on-failure\n"
 	if err := os.WriteFile(unitPath, []byte(old), 0o644); err != nil {
 		t.Fatal(err)
 	}
