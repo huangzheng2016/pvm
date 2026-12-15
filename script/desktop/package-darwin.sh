@@ -13,6 +13,8 @@ identity="${PVM_CODESIGN_IDENTITY:--}"
 
 [ -d "$app" ] || { echo "error: $app not found" >&2; exit 1; }
 [ -f "$cli" ] || { echo "error: $cli not found" >&2; exit 1; }
+app=$(cd "$app" && pwd)
+cli=$(cd "$(dirname "$cli")" && pwd)/$(basename "$cli")
 mkdir -p "$(dirname "$out")"
 out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
 
