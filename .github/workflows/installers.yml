@@ -31,7 +31,7 @@ concurrency:
 
 env:
   # the MSI an upgrade starts from: the last release with QEMU in it
-  OLD_MSI_TAG: v1.3.6
+  OLD_MSI_TAG: v1.3.2
 
 jobs:
   release:
@@ -55,11 +55,18 @@ jobs:
             tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           fi
           gh release view "$tag" -R "$GITHUB_REPOSITORY" --json tagName >/dev/null
+          # checks only a release from v1.4.0 on: older ones bundle QEMU
+          # and have their own install.sh
+          if [ "$(printf '%s\nv1.4.0\n' "${tag%%-*}" | sort -V | head -n1)" != v1.4.0 ]; then
+            echo "::notice::$tag predates pvm qemu; nothing to check until a release from v1.4.0 on"
+            exit 0
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "checking $tag"
 
   install-sh:
     needs: release
+    if: needs.release.outputs.tag != ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -88,6 +95,7 @@ jobs:
 
   windows:
     needs: release
+    if: needs.release.outputs.tag != ''
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
