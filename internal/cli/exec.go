@@ -11,6 +11,7 @@ import (
 
 	"github.com/huangzheng2016/pvm/internal/agent"
 	"github.com/huangzheng2016/pvm/internal/daemon"
+	"github.com/huangzheng2016/pvm/internal/workspace"
 	"golang.org/x/term"
 )
 
@@ -38,16 +39,34 @@ func CmdExec(args []string) int {
 	if len(command) == 0 {
 		return fatalf("usage: pvm exec [--yes] [<vm>] <cmd...>")
 	}
-	// unlike ssh, exec does not enter the workspace folder: the agent runs
-	// as root, which cannot enter the login user's reverse sshfs mounts
-	name, _, _, err := resolveVM(c, p, explicit)
+	name, ws, rel, err := resolveVM(c, p, explicit)
 	if err != nil {
 		return fatalf("%v", err)
 	}
 	if err := vmUp(c, name, yes); err != nil {
 		return fatalf("%v", err)
 	}
-	return runExec(c, name, command)
+	return runExec(c, name, execInDir(agentWorkspaceDir(ws, rel), command))
+}
+
+// agentWorkspaceDir returns the guest folder the agent should start in for
+// ws, or "" outside a workspace and for reverse sshfs mounts, which only
+// the login user can enter (and which are down when ssh is unreachable).
+func agentWorkspaceDir(ws *workspace.Workspace, rel string) string {
+	if ws == nil || ws.Mode == workspace.ModeMount && ws.Transport == workspace.TransportSFTP {
+		return ""
+	}
+	dir, _ := guestDir(ws, rel)
+	return dir
+}
+
+// execInDir runs argv in dir through sh, failing like ssh when dir is
+// missing rather than running elsewhere, and keeping argv's boundaries.
+func execInDir(dir string, argv []string) []string {
+	if dir == "" || len(argv) == 0 {
+		return argv
+	}
+	return append([]string{"sh", "-c", "cd " + sshShellQuote(dir) + ` && exec "$@"`, "sh"}, argv...)
 }
 
 // runExec runs argv in the VM over the agent channel. A stdin that is not

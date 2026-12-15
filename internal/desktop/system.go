@@ -1,0 +1,98 @@
+package desktop
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+
+	"github.com/huangzheng2016/pvm/internal/daemon"
+	"github.com/huangzheng2016/pvm/internal/paths"
+)
+
+// system is what the app asks of the desktop itself, apart from pvm.
+type system struct {
+	// openTerminal runs pvm with args in a new terminal window, in dir
+	// when it is set.
+	openTerminal  func(dir string, args []string) error
+	openFolder    func(path string) error
+	appAtLogin    func() (bool, error)
+	setAppAtLogin func(on bool) error
+	// daemonAtLogin is whether `pvm daemon install` registered its login service.
+	daemonAtLogin func() (bool, error)
+	// daemonTaskOld is whether that service predates autostart, and so
+	// starts no VMs at login.
+	daemonTaskOld func() bool
+}
+
+func daemonServiceAtLogin(p *paths.Paths) (bool, error) {
+	st, err := daemon.ServiceAtLogin(p)
+	if err != nil {
+		return false, err
+	}
+	return st != daemon.ServiceNone, nil
+}
+
+func daemonServiceOld(p *paths.Paths) bool {
+	st, err := daemon.ServiceAtLogin(p)
+	return err == nil && st == daemon.ServiceOld
+}
+
+func nativeTitlebar(goos string) string {
+	switch goos {
+	case "darwin":
+		return "inset"
+	case "linux":
+		return "system"
+	default:
+		return ""
+	}
+}
+
+func appMenuLabel(goos string) string {
+	switch goos {
+	case "darwin":
+		return "Applications"
+	case "linux":
+		return "Applications menu"
+	default:
+		return "Start menu"
+	}
+}
+
+func hostXpraAvailable() bool {
+	exeDir := ""
+	if exe, err := os.Executable(); err == nil {
+		exeDir = filepath.Dir(exe)
+	}
+	return xpraAvailable(runtime.GOOS, exeDir, os.Getenv, os.Stat, exec.LookPath)
+}
+
+// xpraAvailable reports whether a host Xpra client is installed, without
+// running it.
+func xpraAvailable(goos, exeDir string, getenv func(string) string, stat func(string) (os.FileInfo, error), lookPath func(string) (string, error)) bool {
+	exists := func(p string) bool {
+		_, err := stat(p)
+		return p != "" && err == nil
+	}
+	if p := getenv("PVM_XPRA"); exists(p) {
+		return true
+	}
+	switch goos {
+	case "darwin":
+		return exists("/Applications/Xpra.app")
+	case "windows":
+		if exeDir != "" && exists(filepath.Join(exeDir, "xpra", "Xpra.exe")) {
+			return true
+		}
+		for _, env := range []string{"ProgramFiles", "ProgramW6432"} {
+			if d := getenv(env); d != "" && exists(filepath.Join(d, "Xpra", "Xpra.exe")) {
+				return true
+			}
+		}
+		return false
+	default:
+		_, err := lookPath("xpra")
+		return err == nil
+	}
+}

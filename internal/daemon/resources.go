@@ -47,6 +47,11 @@ type balloonSample struct {
 	ProbeOK   bool    `json:"-"`
 }
 
+const (
+	balloonBaseInterval = 5 * time.Second
+	balloonMaxInterval  = 30 * time.Second
+)
+
 type balloonState struct {
 	current   uint64
 	limit     uint64
@@ -126,6 +131,42 @@ func decideBalloon(now time.Time, s *balloonState, in balloonSample) uint64 {
 	return s.current
 }
 
+// balloonCalm reports whether a probe saw nothing that needs fast
+// follow-up: the target stayed where it was applied, the guest has no
+// memory pressure and no new OOM kills, did not reboot, and answered.
+func balloonCalm(prevBoot string, prevOOM uint64, s *balloonState, in balloonSample, targetChanged bool) bool {
+	if !in.ProbeOK || targetChanged {
+		return false
+	}
+	if in.BootID != "" && in.BootID != prevBoot {
+		return false
+	}
+	if in.OOMKills > prevOOM {
+		return false
+	}
+	return in.PSISome < 1.0 && in.Available >= s.current*15/100
+}
+
+// nextBalloonInterval backs off from 5s up to 30s while the guest stays
+// calm, so idle VMs do not fork a probe in the guest every 5s. Any change
+// or probe failure returns to 5s; eco mode stays at 30s.
+func nextBalloonInterval(cur time.Duration, eco, calm bool) time.Duration {
+	if eco {
+		return balloonMaxInterval
+	}
+	if !calm {
+		return balloonBaseInterval
+	}
+	if cur < balloonBaseInterval {
+		return balloonBaseInterval
+	}
+	next := cur * 2
+	if next > balloonMaxInterval {
+		next = balloonMaxInterval
+	}
+	return next
+}
+
 func (s *Server) watchBalloon(spec *vm.Spec, seq uint64) {
 	if !spec.Balloon || spec.Role != "user" {
 		return
@@ -140,17 +181,12 @@ func (s *Server) watchBalloon(spec *vm.Spec, seq uint64) {
 		limit := uint64(spec.MemMB) << 20
 		st := newBalloonState(limit)
 		applied := limit
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		tick := 0
-		for range ticker.C {
+		interval := balloonBaseInterval
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		for range timer.C {
 			if s.currentWatchSeq(spec.Name) != seq {
 				return
-			}
-			tick++
-			// an idle VM in eco is probed every 30 s, not every 5
-			if p := s.powerInfo(spec.Name); p != nil && p.Mode == qemu.PowerEco && tick%6 != 0 {
-				continue
 			}
 			if running, err := s.instance(spec).Running(); err != nil || running == nil {
 				return
@@ -162,30 +198,34 @@ func (s *Server) watchBalloon(spec *vm.Spec, seq uint64) {
 			if err == nil && code == 0 && json.Unmarshal([]byte(strings.TrimSpace(out)), &sample) == nil {
 				sample.ProbeOK = true
 			}
+			prevBoot, prevOOM := st.bootID, st.lastOOM
 			target := decideBalloon(time.Now(), st, sample)
-			if target == applied {
-				continue
+			targetChanged := target != applied
+			if targetChanged {
+				// QEMU serves one QMP client at a time; share the VM lock with
+				// power scheduling and lifecycle operations, skipping this tick
+				// if the VM is busy.
+				lock := qemu.LockVM(spec.Name)
+				if lock.TryLock() {
+					q, err := qemu.DialQMP(s.P.QMPSock(spec.Name))
+					if err == nil {
+						err = q.SetBalloonTarget(target)
+						q.Close()
+					}
+					lock.Unlock()
+					if err != nil {
+						log.Printf("vm %s: balloon target %s MiB failed: %v", spec.Name, strconv.FormatUint(target>>20, 10), err)
+					} else {
+						applied = target
+					}
+				}
 			}
-			// QEMU serves one QMP client at a time; share the VM lock with
-			// power scheduling and lifecycle operations, skipping this tick
-			// if the VM is busy.
-			lock := qemu.LockVM(spec.Name)
-			if !lock.TryLock() {
-				continue
+			eco := false
+			if p := s.powerInfo(spec.Name); p != nil && p.Mode == qemu.PowerEco {
+				eco = true
 			}
-			q, err := qemu.DialQMP(s.P.QMPSock(spec.Name))
-			if err != nil {
-				lock.Unlock()
-				continue
-			}
-			err = q.SetBalloonTarget(target)
-			q.Close()
-			lock.Unlock()
-			if err != nil {
-				log.Printf("vm %s: balloon target %s MiB failed: %v", spec.Name, strconv.FormatUint(target>>20, 10), err)
-				continue
-			}
-			applied = target
+			interval = nextBalloonInterval(interval, eco, balloonCalm(prevBoot, prevOOM, st, sample, targetChanged))
+			timer.Reset(interval)
 		}
 	}()
 }

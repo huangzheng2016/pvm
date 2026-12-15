@@ -40,8 +40,10 @@ type PinHost struct {
 type PinBuild struct {
 	Hosts map[string]PinHost `json:"hosts"`
 	// Declares holds capabilities that change guest-visible CPU behaviour.
-	// They come only from here, never from the archive.
-	Declares map[string]bool `json:"declares,omitempty"`
+	// They come only from here, never from the archive. HostDeclares holds
+	// capabilities only some hosts of the build have (e.g. virgl).
+	Declares     map[string]bool            `json:"declares,omitempty"`
+	HostDeclares map[string]map[string]bool `json:"host_declares,omitempty"`
 }
 
 // OfficialPin declares capabilities for an official channel's QEMU version
@@ -99,6 +101,14 @@ func parsePins(data []byte) (*Pins, error) {
 	for tag, b := range p.Builds {
 		if err := checkDeclares(b.Declares); err != nil {
 			return nil, fmt.Errorf("pvmqemu.json: %s: %w", tag, err)
+		}
+		for host, d := range b.HostDeclares {
+			if _, ok := b.Hosts[host]; !ok {
+				return nil, fmt.Errorf("pvmqemu.json: %s: host_declares for unpinned host %q", tag, host)
+			}
+			if err := checkDeclares(d); err != nil {
+				return nil, fmt.Errorf("pvmqemu.json: %s on %s: %w", tag, host, err)
+			}
 		}
 	}
 	for _, o := range p.OfficialValidated {
@@ -166,7 +176,11 @@ func checkDeclares(d map[string]bool) error {
 // this host: a pinned project build's, or a validated official version's.
 func (p *Pins) DeclaresFor(b BuildIdentity) map[string]bool {
 	if b.Source == SourceProject {
-		return p.Builds[b.ID].Declares
+		pb := p.Builds[b.ID]
+		if d, ok := pb.HostDeclares[HostKey()]; ok {
+			return d
+		}
+		return pb.Declares
 	}
 	for _, o := range p.OfficialValidated {
 		if o.Host == HostKey() && o.Channel == b.Channel && o.Version == b.Version {

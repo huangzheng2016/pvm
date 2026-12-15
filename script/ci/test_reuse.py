@@ -10,10 +10,14 @@ class ReuseTests(unittest.TestCase):
         for field,value in dict(event="pull_request",head_branch="other",head_sha="def",conclusion="failure",status="in_progress",workflow_id=43,repository={"full_name":"other/pvm"},head_repository={"full_name":"other/pvm"}).items():
             run=copy.deepcopy(self.run);run[field]=value
             self.assertFalse(trusted_run(run,"example/pvm","abc",42),field)
+    def test_artifacts_cover_every_packaged_desktop_and_cli(self):
+        for name in ("raw-pvm_desktop_darwin_arm64", "raw-pvm_desktop_linux_amd64", "raw-pvm-desktop_windows_amd64"):
+            self.assertIn(name, RAW_ARTIFACTS)
     def test_artifacts_must_all_exist_and_be_unexpired(self):
-        artifacts=[dict(name=n,expired=False,size_in_bytes=100) for n in RAW_ARTIFACTS]
+        artifacts=[dict(name=n,expired=False,size_in_bytes=100) for n in sorted(RAW_ARTIFACTS)]
         self.assertTrue(complete_artifacts(artifacts))
-        self.assertFalse(complete_artifacts(artifacts[:-1]))
+        for missing in sorted(RAW_ARTIFACTS):
+            self.assertFalse(complete_artifacts([a for a in artifacts if a["name"] != missing]), missing)
         artifacts[0]["expired"]=True
         self.assertFalse(complete_artifacts(artifacts))
     def test_exact_run_with_all_artifacts_is_reused(self):

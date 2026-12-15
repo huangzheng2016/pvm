@@ -97,7 +97,7 @@ func exitInvite(args []string) int {
 func inviteScript(client string, ttl time.Duration, server, exitName string) string {
 	args := fmt.Sprintf("invite %s --raw --ttl %s --server %s --exit %s", shellQuoteArg(client), ttl, shellQuoteArg(server), shellQuoteArg(exitName))
 	return `u="$HOME/.local/bin/pvm-exit"
-if ! command -v pvm-exit >/dev/null 2>&1 && [ -x "$u" ]; then
+if [ "$(id -u)" != 0 ] && [ -x "$u" ]; then
   exec "$u" ` + args + `
 fi
 p=$(command -v pvm-exit) || { echo "pvm-exit is not installed on this host" >&2; exit 3; }

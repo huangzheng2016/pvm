@@ -406,8 +406,12 @@ fi
 // aptInstallMissing installs pkg unless cmd is there, updating the
 // package lists only when the first try fails. It runs as the VM user.
 func aptInstallMissing(cmd, pkg string) string {
+	return `command -v ` + cmd + ` >/dev/null 2>&1 || ` + aptInstall(pkg)
+}
+
+func aptInstall(pkg string) string {
 	const apt = "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -q -o DPkg::Lock::Timeout=300"
-	return `command -v ` + cmd + ` >/dev/null 2>&1 || ` + apt + ` install -y --no-install-recommends ` + pkg + ` || { ` + apt + ` update && ` + apt + ` install -y --no-install-recommends ` + pkg + `; }`
+	return `{ apt="` + apt + `"; $apt install -y --no-install-recommends ` + pkg + ` || { $apt update && $apt install -y --no-install-recommends ` + pkg + `; }; }`
 }
 
 // xpraXServer returns, with gpu, the server script's lines that set xvnc
@@ -511,18 +515,7 @@ command -v pulseaudio >/dev/null && env="$env PULSE_SERVER=unix:${XDG_RUNTIME_DI
 dbus-update-activation-environment --systemd $env 2>/dev/null || systemctl --user set-environment $env
 systemctl --user reset-failed xdg-desktop-portal.service xdg-desktop-portal-gtk.service >/dev/null 2>&1 || true
 keyring=` + shellQuote(keyring) + `
-if [ "$keyring" != off ] && command -v gnome-keyring-daemon >/dev/null; then
-  rc=0
-  printf %s "$keyring_pw" | python3 "$d/keyring.py" "$keyring" || rc=$?
-  if [ "$rc" = 3 ]; then
-    echo "the login keyring in the vm has a password pvm did not set, so pvm leaves it locked and starts no app; keep it with --keyring off, or move ~/.local/share/keyrings/login.keyring away in the vm for pvm to make a new one (the secrets in it are lost)" >&2
-    exit 3
-  elif [ "$rc" != 0 ]; then
-    echo "could not unlock the keyring, so no app starts: apps would fall back to another key and lose their sign-in" >&2
-    exit 1
-  fi
-fi
-if ! systemctl --user is-active --quiet ` + appServerUnit + `; then
+` + appKeyringScript() + `if ! systemctl --user is-active --quiet ` + appServerUnit + `; then
   systemctl --user reset-failed ` + appServerUnit + ` >/dev/null 2>&1 || true
   rm -f "$d/xpra.sock"
 ` + xvnc + `  # the server starts that PulseAudio, which refuses to while PULSE_SERVER
@@ -548,6 +541,33 @@ if [ -z "$up" ]; then
   exit 1
 fi
 ` + appSnapAudio(appDisplay)
+}
+
+// appKeyringScript unlocks the VM's Secret Service keyring before any app
+// starts, unless keyring is off. Without gnome-keyring or python3-gi the
+// unlock script cannot run and apps would store keys elsewhere or in
+// plain text, so it installs them or stops instead of skipping the unlock.
+func appKeyringScript() string {
+	return `if [ "$keyring" != off ]; then
+  km() { ! command -v gnome-keyring-daemon >/dev/null 2>&1 || ! python3 -c 'import gi' >/dev/null 2>&1; }
+  if km && command -v apt-get >/dev/null 2>&1; then
+    ` + aptInstall("gnome-keyring python3-gi") + ` || true
+  fi
+  if km; then
+    echo "--keyring $keyring needs gnome-keyring and python3-gi in the vm, and pvm could not install them; install them there or use --keyring off" >&2
+    exit 1
+  fi
+  rc=0
+  printf %s "$keyring_pw" | python3 "$d/keyring.py" "$keyring" || rc=$?
+  if [ "$rc" = 3 ]; then
+    echo "the login keyring in the vm has a password pvm did not set, so pvm leaves it locked and starts no app; keep it with --keyring off, or move ~/.local/share/keyrings/login.keyring away in the vm for pvm to make a new one (the secrets in it are lost)" >&2
+    exit 3
+  elif [ "$rc" != 0 ]; then
+    echo "could not unlock the keyring, so no app starts: apps would fall back to another key and lose their sign-in" >&2
+    exit 1
+  fi
+fi
+`
 }
 
 // appSnapAudio routes the sound of snap apps through the Xpra server on

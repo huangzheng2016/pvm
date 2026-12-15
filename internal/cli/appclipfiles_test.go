@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -15,18 +16,48 @@ func TestClipFileName(t *testing.T) {
 		"a.txt":         "a.txt",
 		"./dir/b c.txt": "dir/b c.txt",
 		"dir/":          "dir",
+		"dir/.":         "dir",
+		"..hidden":      "..hidden",
 		"中文/文件.md":      "中文/文件.md",
 		"dir/./x":       "dir/x",
 	}
-	for in, want := range ok {
-		if got := clipFileName(in); got != want {
-			t.Errorf("clipFileName(%q) = %q, want %q", in, got, want)
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		for in, want := range ok {
+			if got := clipFileNameFor(goos, in); got != want {
+				t.Errorf("clipFileNameFor(%s, %q) = %q, want %q", goos, in, got, want)
+			}
+		}
+		for _, bad := range []string{"", ".", "..", "../x", "a/../../x", "/etc/passwd", "dir/..", "file\x00no", "bad\x01name", "bad\x7fname", "bad\tname", "bad\nname"} {
+			if got := clipFileNameFor(goos, bad); got != "" {
+				t.Errorf("clipFileNameFor(%s, %q) = %q, want it refused", goos, bad, got)
+			}
 		}
 	}
-	for _, bad := range []string{"", ".", "..", "../x", "a/../../x", "/etc/passwd", `a\b`, "c:x", "a:stream",
-		"CON", "con.txt", "dir/NUL", "LPT1.log", "x?", "a|b", "trailing.", "trailing ", "bad\x01name"} {
-		if got := clipFileName(bad); got != "" {
-			t.Errorf("clipFileName(%q) = %q, want it refused", bad, got)
+	unixOnly := map[string]string{
+		`a\b`:       `a\b`,
+		"c:x":       "c:x",
+		"a:stream":  "a:stream",
+		"CON":       "CON",
+		"con.txt":   "con.txt",
+		"dir/NUL":   "dir/NUL",
+		"LPT1.log":  "LPT1.log",
+		"x?":        "x?",
+		"a|b":       "a|b",
+		`a<b>"c*d`:  `a<b>"c*d`,
+		"trailing.": "trailing.",
+		"trailing ": "trailing ",
+		".. ":       ".. ",
+	}
+	for _, goos := range []string{"linux", "darwin"} {
+		for in, want := range unixOnly {
+			if got := clipFileNameFor(goos, in); got != want {
+				t.Errorf("clipFileNameFor(%s, %q) = %q, want %q", goos, in, got, want)
+			}
+		}
+	}
+	for in := range unixOnly {
+		if got := clipFileNameFor("windows", in); got != "" {
+			t.Errorf("clipFileNameFor(windows, %q) = %q, want it refused", in, got)
 		}
 	}
 }
@@ -72,6 +103,9 @@ func TestClipFilesRoundTrip(t *testing.T) {
 	tops, err := extractClipFiles(bytes.NewReader(joined), dst, &skipped)
 	must(err)
 	want := []string{filepath.Join(dst, "proj"), filepath.Join(dst, "one.bin")}
+	if runtime.GOOS != "windows" {
+		want = append(want, filepath.Join(dst, "CON"))
+	}
 	if strings.Join(tops, "|") != strings.Join(want, "|") {
 		t.Errorf("tops = %q, want %q", tops, want)
 	}
@@ -84,13 +118,21 @@ func TestClipFilesRoundTrip(t *testing.T) {
 	if fi, err := os.Stat(filepath.Join(dst, "one.bin")); err != nil || fi.Size() != 70000 {
 		t.Errorf("one.bin: %v", err)
 	}
-	for _, p := range []string{filepath.Join(root, "escape.txt"), filepath.Join(dst, "link"), filepath.Join(dst, "CON")} {
+	for _, p := range []string{filepath.Join(root, "escape.txt"), filepath.Join(dst, "link")} {
 		if _, err := os.Lstat(p); err == nil {
 			t.Errorf("%s was written", p)
 		}
 	}
-	if !strings.Contains(skipped.String(), "escape.txt") || !strings.Contains(skipped.String(), `"CON"`) {
+	if !strings.Contains(skipped.String(), "escape.txt") {
 		t.Errorf("skipped names not reported: %s", skipped.String())
+	}
+	_, conErr := os.Lstat(filepath.Join(dst, "CON"))
+	if runtime.GOOS == "windows" {
+		if conErr == nil || !strings.Contains(skipped.String(), `"CON"`) {
+			t.Errorf("CON on Windows: err=%v skipped=%s", conErr, skipped.String())
+		}
+	} else if conErr != nil {
+		t.Errorf("CON is a valid Unix name and should be extracted: %v", conErr)
 	}
 }
 

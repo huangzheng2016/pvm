@@ -52,7 +52,7 @@ func TestManifestSaveLoad(t *testing.T) {
 }
 
 func TestCheckMatch(t *testing.T) {
-	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, QEMUBuild: testBuild}
+	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, DiskQueues: DiskQueues, QEMUBuild: testBuild}
 	ok := &VMConfig{CPUs: 2, MemMB: 2048, Accel: AccelHVF}
 	if err := m.checkMatch(ok, testTC); err != nil {
 		t.Fatalf("identical config should match: %v", err)
@@ -72,8 +72,23 @@ func TestCheckMatch(t *testing.T) {
 	}
 }
 
+func TestCheckMatchDiskQueues(t *testing.T) {
+	c := &VMConfig{CPUs: 2, MemMB: 2048, Accel: AccelHVF}
+	for _, q := range []int{0, 1, 2, 8} {
+		m := &SnapshotManifest{Name: "dev1", Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, DiskQueues: q, QEMUBuild: testBuild}
+		err := m.checkMatch(c, testTC)
+		if err == nil || !strings.Contains(err.Error(), "pvm snapshot rm dev1") {
+			t.Fatalf("disk_queues=%d must refuse restore into %d-queue VM: %v", q, DiskQueues, err)
+		}
+	}
+	m := &SnapshotManifest{Name: "dev1", Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, DiskQueues: DiskQueues, QEMUBuild: testBuild}
+	if err := m.checkMatch(c, testTC); err != nil {
+		t.Fatalf("matching %d queues refused: %v", DiskQueues, err)
+	}
+}
+
 func TestCheckMatchAccelFallback(t *testing.T) {
-	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, QEMUBuild: testBuild}
+	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, DiskQueues: DiskQueues, QEMUBuild: testBuild}
 	c := &VMConfig{CPUs: 2, MemMB: 2048, Accel: AccelTCG}
 	if err := m.checkMatch(c, testTC); err != nil {
 		t.Fatalf("hvf snapshot must be restorable on tcg host: %v", err)
@@ -89,7 +104,7 @@ func TestCheckMatchAccelFallback(t *testing.T) {
 }
 
 func TestCheckMatchGPUOverride(t *testing.T) {
-	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, GPU: true, QEMUBuild: testBuild}
+	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, GPU: true, DiskQueues: DiskQueues, QEMUBuild: testBuild}
 	c := &VMConfig{CPUs: 2, MemMB: 2048, Accel: AccelHVF, GPU: true}
 	if err := m.checkMatch(c, testTC); err != nil {
 		t.Fatal(err)
@@ -295,7 +310,7 @@ func TestPrepareRestorePreservesExistingBackup(t *testing.T) {
 	sp := SnapPaths(dir)
 	tc := &Toolchain{Version: [3]int{11, 1, 2}, Build: testBuild}
 	cfg := VMConfig{CPUs: 2, MemMB: 2048, Accel: AccelTCG}
-	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelTCG, QEMUBuild: testBuild}
+	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelTCG, DiskQueues: DiskQueues, QEMUBuild: testBuild}
 	if err := m.save(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +398,7 @@ func TestCaptureSnapshotDiskPreservesBacking(t *testing.T) {
 // it: migration needs the same device set.
 func TestManifestStreamPortMatch(t *testing.T) {
 	base := func() *VMConfig { return &VMConfig{CPUs: 1, MemMB: 128, StreamSock: "tcp:127.0.0.1:45004"} }
-	m := &SnapshotManifest{Arch: native.Arch, CPUs: 1, MemMB: 128, QEMUBuild: testBuild}
+	m := &SnapshotManifest{Arch: native.Arch, CPUs: 1, MemMB: 128, DiskQueues: DiskQueues, QEMUBuild: testBuild}
 	c := base()
 	if err := m.checkMatch(c, testTC); err != nil {
 		t.Fatal(err)
@@ -404,7 +419,7 @@ func TestManifestStreamPortMatch(t *testing.T) {
 }
 
 func TestCheckMatchRefusesVirgl(t *testing.T) {
-	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, GPU: true, QEMUBuild: testBuild}
+	m := &SnapshotManifest{Arch: native.Arch, CPUs: 2, MemMB: 2048, Accel: AccelHVF, GPU: true, DiskQueues: DiskQueues, QEMUBuild: testBuild}
 	c := &VMConfig{CPUs: 2, MemMB: 2048, Accel: AccelHVF, GPU: true, Virgl: true}
 	if err := m.checkMatch(c, testTC); err == nil || !strings.Contains(err.Error(), "virgl") {
 		t.Fatalf("a snapshot must not restore into a VM with a virgl GPU: %v", err)

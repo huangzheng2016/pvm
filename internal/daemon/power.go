@@ -35,7 +35,7 @@ const (
 	ecoBootMax = 10 * time.Minute
 )
 
-// Reasons for a VM's mode, as `pvm ls` shows them.
+// Reasons for a VM's mode, as `pvm ls` and pvm Desktop show them.
 const (
 	reasonOff     = "off"     // power: off in config.yaml
 	reasonIdle    = "idle"    // little guest work

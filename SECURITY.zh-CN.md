@@ -29,9 +29,19 @@ pvm 提供本地 QEMU 开发虚拟机和可配置的网络路由。它不保证�
 
 在 Windows 上，daemon 使用本机回环 TCP 而不是 Unix socket，除 `/v1/health` 外的所有 API 都需要 `~/.pvm/run/admin.token` 中的 bearer token。这个 token 是本地控制面凭据，必须保密。
 
-### Windows 上的 daemon
+### PVM Desktop
 
-- daemon 的登录任务（`pvm daemon install`）是当前用户的计划任务，以最低权限运行 `pvm daemon start --at-login`，负责启动用 `pvm autostart` 设置的虚拟机。daemon 发现旧版本留下的任务时，会用同一程序和同一用户重写它，但不立即运行；daemon 为其他 `PVM_HOME` 运行时不碰它。在 Windows 上，daemon 还会把 QEMU 提到高于正常的优先级、其中的 vCPU 线程设为最低，并在 CPU 集和节能状态之间移动 vCPU 线程；这些只改变它自己启动的进程的调度。
+PVM Desktop（macOS、Linux 和 Windows 上的 `pvm-desktop`）是同一个 daemon 和命令行的另一个客户端，以宿主机用户身份运行，权限与宿主机 `pvm` 二进制相同。它不增加任何权限，也没有自己的命令。
+
+- 它不打开任何网络监听：窗口页面由进程内存提供。
+- 每个改动都以参数数组的形式运行 `pvm` 命令行，从不经过 shell，并且名称先通过命令行自己的检查。在 macOS 或 Linux 图形会话中启动时，应用会从用户的登录 shell 读取环境变量（5 秒超时）以恢复 `PATH` 和 `SSH_AUTH_SOCK`；除这次环境探测外，不会执行 shell 启动文件中的其他命令。
+- daemon 的管理 token、出口 token 和私钥只留在应用的 Go 后端，从不发送给窗口。在“添加出口”表单里输入的 token 会写入 pvm run 目录下的私有文件，传给 `pvm exit add --token-file`，之后删除，失败时也会删除；如果应用在命令执行中被杀掉而留下文件，下次启动时会删除它。token 从不出现在命令行上，包含它的输出行会被遮盖。
+- 用“创建”表单建的虚拟机先以停止状态创建，设好出口后才启动，所以不会用别的出口启动；如果设置出口失败，虚拟机保持停止。
+- 来自虚拟机和 daemon API 的文本都按文本显示，从不当作 HTML 解析。
+- 应用图标来自虚拟机。daemon 只接受开头字节与类型相符、不超过 256 KiB 的 PNG 和 SVG 文件，窗口只把它们当作图片显示，此时 SVG 不运行脚本，也不加载任何内容；窗口的内容策略只对图片允许 `data:` URL。
+- “登录时打开应用”只在用户请求时写入当前用户的自启项：Windows 为 `Run` 注册表值（卸载程序会删除），macOS 为 `~/Library/LaunchAgents` 下的 LaunchAgent plist，Linux 为 `~/.config/autostart` 下的 `.desktop` 文件。
+- 在 Windows 上，pvm Desktop 每次启动时，会把自己的 AppUserModelID（`System.AppUserModel.ID`）写入用户开始菜单和任务栏固定项里指向自身 `pvm-desktop.exe` 且不带参数的普通快捷方式；不改动其他属性，也不碰其他快捷方式。
+- daemon 的登录服务（`pvm daemon install`）以当前用户身份在登录时运行（Windows 最低权限计划任务、macOS LaunchAgent 或 Linux systemd user unit），负责启动用 `pvm autostart` 设置的虚拟机。daemon 发现旧版本留下的服务文件时，会为同一程序和同一用户仅重写磁盘上的文件，不重启正在运行的 daemon；属于其他 `PVM_HOME` 的服务不碰。在 Windows 上，daemon 还会把 QEMU 提到高于正常的优先级、其中的 vCPU 线程设为最低，并在 CPU 集和节能状态之间移动 vCPU 线程；这些只改变它自己启动的进程的调度。
 
 ### 客户机二进制和通道
 

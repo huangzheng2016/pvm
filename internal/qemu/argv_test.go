@@ -124,6 +124,24 @@ func TestBuildArgsNativeTCG(t *testing.T) {
 	}
 }
 
+func TestBuildArgsBootDiskMultiQueue(t *testing.T) {
+	for _, cpus := range []int{1, 2, 8} {
+		cfg := testCfg(AccelHVF)
+		cfg.CPUs = cpus
+		args, err := BuildArgs(&Toolchain{FirmwareDir: "/fw"}, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := joined(args)
+		if !strings.Contains(j, "if=none,id=bootdisk,") || !strings.Contains(j, "-device virtio-blk-pci,drive=bootdisk,num-queues=4") {
+			t.Fatalf("cpus=%d boot disk must use virtio-blk-pci with 4 queues:\n%s", cpus, j)
+		}
+		if strings.Contains(j, "if=virtio,cache=writeback") {
+			t.Fatalf("cpus=%d boot disk still uses if=virtio:\n%s", cpus, j)
+		}
+	}
+}
+
 func TestBuildArgsNativeNeedsFirmware(t *testing.T) {
 	if native.Arch != "arm64" {
 		t.Skip("UEFI firmware check is arm64-specific")

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PVM Desktop
+Comment=Run Linux virtual machines and their graphical apps with pvm
+Exec=pvm-desktop
+Icon=pvm-desktop
+Terminal=false
+StartupWMClass=pvm-desktop
+Categories=Development;System;
+Keywords=vm;qemu;virtualization;pvm;

@@ -19,6 +19,7 @@ concurrency:
 env:
   GO_VERSION: '1.27.5'
   GARBLE_VERSION: 'v0.18.0'
+  NODE_VERSION: '24.22.3'
   GOVULNCHECK_VERSION: 'v1.9.0'
   UBUNTU_MIRROR: 'https://mirrors.edge.kernel.org/ubuntu/'
   COPYFILE_DISABLE: '1'
@@ -95,7 +96,7 @@ jobs:
           GOOS=windows GOARCH=amd64 go build ./...
           sh -n scripts/install.sh
           sh -n scripts/install-exit.sh
-          for f in script/build.sh script/pack_assets.sh script/package-exit-deb.sh script/ci/*.sh script/windows/*.sh; do bash -n "$f"; done
+          for f in script/build.sh script/build-desktop.sh script/pack_assets.sh script/package-exit-deb.sh script/ci/*.sh script/desktop/*.sh script/windows/*.sh; do bash -n "$f"; done
           python3 -B -m unittest discover -s script/ci -p 'test_*.py'
       - name: Test and vet native VPS agent
         if: ${{ !matrix.host }}
@@ -112,6 +113,13 @@ jobs:
         if: matrix.host
         run: |
           if ! command -v garble >/dev/null; then go install mvdan.cc/garble@"$GARBLE_VERSION"; fi
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.out == 'pvm_linux_amd64'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: cmd/pvm-desktop/frontend/package-lock.json
       - name: Build once and check embedded documentation
         run: |
           export PVM_VERSION="$(cat VERSION)"
@@ -121,6 +129,7 @@ jobs:
               CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -tags embedassets -buildvcs=false -trimpath \
                 -ldflags "-s -w -buildid= -X github.com/huangzheng2016/pvm/internal/buildinfo.Version=${PVM_VERSION}" \
                 -o pvm.exe ./cmd/pvm
+              PVM_DESKTOP_TARGET=windows PVM_OUT_DIR="$RUNNER_TEMP/desktop-windows" bash script/build-desktop.sh
             fi
           else
             CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-s -w -buildid= -X github.com/huangzheng2016/pvm/internal/buildinfo.Version=${PVM_VERSION}" -o pvm ./cmd/pvm
@@ -181,6 +190,137 @@ jobs:
         with:
           name: raw-pvm_windows_amd64
           path: pvm.exe
+          retention-days: 14
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'push' && matrix.out == 'pvm_linux_amd64'
+        with:
+          name: raw-pvm-desktop_windows_amd64
+          path: ${{ runner.temp }}/desktop-windows/pvm-desktop.exe
+          retention-days: 14
+          if-no-files-found: error
+
+  # PVM Desktop for macOS (.app) and Linux (cgo + WebKitGTK). Windows is
+  # cross-built in native above. Its Go build cache is separate from the CLI's.
+  desktop:
+    needs: prepare
+    if: needs.prepare.outputs.run_id == ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: darwin
+            out: pvm_desktop_darwin_arm64
+          - os: ubuntu-24.04
+            target: linux
+            out: pvm_desktop_linux_amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: cmd/pvm-desktop/frontend/package-lock.json
+      # Only master saves caches; entries saved from a PR or tag ref cannot be
+      # restored by any other ref and would only evict master's.
+      - name: Point Go at the module and desktop build caches
+        run: |
+          echo "GOMODCACHE=${{ runner.temp }}/go-mod" >> "$GITHUB_ENV"
+          echo "GOCACHE=${{ runner.temp }}/go-desktop-build" >> "$GITHUB_ENV"
+      - name: Restore and save the Go module cache
+        if: github.ref == 'refs/heads/master'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+      - name: Restore the Go module cache
+        if: github.ref != 'refs/heads/master'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-${{ runner.os }}-
+      - name: Restore and save the Desktop Go build cache
+        if: github.ref == 'refs/heads/master'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-desktop-build
+          key: go-desktop-build-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-desktop-build-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}-
+            go-desktop-build-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-
+      - name: Restore the Desktop Go build cache
+        if: github.ref != 'refs/heads/master'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/go-desktop-build
+          key: go-desktop-build-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-desktop-build-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}-
+            go-desktop-build-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-
+      - name: Restore and save the apt package cache
+        if: runner.os == 'Linux' && github.ref == 'refs/heads/master'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-desktop-${{ runner.os }}-${{ runner.arch }}-v1
+      - name: Restore the apt package cache
+        if: runner.os == 'Linux' && github.ref != 'refs/heads/master'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/apt-debs
+          key: apt-desktop-${{ runner.os }}-${{ runner.arch }}-v1
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/apt-debs"
+          if compgen -G "$RUNNER_TEMP/apt-debs/*.deb" > /dev/null; then
+            sudo cp "$RUNNER_TEMP"/apt-debs/*.deb /var/cache/apt/archives/
+          fi
+          printf '%s\n' "$UBUNTU_MIRROR" | sudo tee /etc/apt/apt-mirrors.txt
+          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 install -y --no-install-recommends \
+            libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-bin xz-utils binutils
+          cp /var/cache/apt/archives/*.deb "$RUNNER_TEMP/apt-debs/" 2>/dev/null || true
+      - name: Build PVM Desktop
+        env:
+          PVM_DESKTOP_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [ "$PVM_DESKTOP_TARGET" = darwin ]; then
+            CGO_ENABLED=1 CGO_LDFLAGS="-framework UniformTypeIdentifiers" go test -tags desktop ./cmd/pvm-desktop
+          else
+            CGO_ENABLED=1 go test -tags desktop,webkit2_41 ./cmd/pvm-desktop
+          fi
+          ./script/build-desktop.sh
+          mkdir -p "$RUNNER_TEMP/upload"
+          if [ "$PVM_DESKTOP_TARGET" = darwin ]; then
+            plutil -lint "dist/desktop/PVM Desktop.app/Contents/Info.plist"
+            codesign --verify --deep --strict "dist/desktop/PVM Desktop.app"
+            go version -m "dist/desktop/PVM Desktop.app/Contents/MacOS/pvm-desktop" | grep -F 'github.com/huangzheng2016/pvm/cmd/pvm-desktop'
+            ditto -c -k --keepParent "dist/desktop/PVM Desktop.app" "$RUNNER_TEMP/upload/PVM Desktop.app.zip"
+          else
+            go version -m dist/desktop/pvm-desktop | grep -F -e '-tags=desktop,production,webkit2_41'
+            ldd dist/desktop/pvm-desktop | grep -F webkit2gtk
+            cp dist/desktop/pvm-desktop dist/desktop/pvm-desktop.png "$RUNNER_TEMP/upload/"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'push'
+        with:
+          name: raw-${{ matrix.out }}
+          path: ${{ runner.temp }}/upload
           retention-days: 14
           if-no-files-found: error
 
@@ -305,8 +445,8 @@ jobs:
         run: go test ./internal/agent -run '^$' -fuzz '^FuzzReadFrameBounded$' -fuzztime=15s -parallel=2
 
   package:
-    needs: [prepare, pins, native, windows, network, vulnerabilities]
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.prepare.result == 'success' && needs.pins.result == 'success' && (needs.prepare.outputs.run_id != '' || (needs.native.result == 'success' && needs.windows.result == 'success' && needs.network.result == 'success' && needs.vulnerabilities.result == 'success'))
+    needs: [prepare, pins, native, desktop, windows, network, vulnerabilities]
+    if: always() && startsWith(github.ref, 'refs/tags/') && needs.prepare.result == 'success' && needs.pins.result == 'success' && (needs.prepare.outputs.run_id != '' || (needs.native.result == 'success' && needs.desktop.result == 'success' && needs.windows.result == 'success' && needs.network.result == 'success' && needs.vulnerabilities.result == 'success'))
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -356,6 +496,26 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ needs.prepare.outputs.run_id || github.run_id }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.out == 'pvm_linux_amd64'
+        with:
+          name: raw-pvm-desktop_windows_amd64
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.prepare.outputs.run_id || github.run_id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.out == 'pvm_darwin_arm64'
+        with:
+          name: raw-pvm_desktop_darwin_arm64
+          path: ${{ runner.temp }}/desktop-darwin
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.prepare.outputs.run_id || github.run_id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.out == 'pvm_linux_amd64'
+        with:
+          name: raw-pvm_desktop_linux_amd64
+          path: ${{ runner.temp }}/desktop-linux
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.prepare.outputs.run_id || github.run_id }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: runner.os == 'Linux'
         with:
           name: raw-pvm-exit_linux_${{ endsWith(matrix.out, 'arm64') && 'arm64' || 'amd64' }}
@@ -372,6 +532,22 @@ jobs:
             go version -m pvm.exe > "$RUNNER_TEMP/build-info-win.txt"
             grep -F 'go1.27.5' "$RUNNER_TEMP/build-info-win.txt"
             grep -F 'github.com/huangzheng2016/pvm/cmd/pvm' "$RUNNER_TEMP/build-info-win.txt"
+            go version -m pvm-desktop.exe > "$RUNNER_TEMP/build-info-desktop.txt"
+            grep -F 'go1.27.5' "$RUNNER_TEMP/build-info-desktop.txt"
+            grep -F 'github.com/huangzheng2016/pvm/cmd/pvm-desktop' "$RUNNER_TEMP/build-info-desktop.txt"
+            grep -F -e '-tags=desktop,production,wv2runtime.browser' "$RUNNER_TEMP/build-info-desktop.txt"
+            chmod +x "$RUNNER_TEMP/desktop-linux/pvm-desktop"
+            go version -m "$RUNNER_TEMP/desktop-linux/pvm-desktop" > "$RUNNER_TEMP/build-info-desktop-linux.txt"
+            grep -F 'go1.27.5' "$RUNNER_TEMP/build-info-desktop-linux.txt"
+            grep -F 'github.com/huangzheng2016/pvm/cmd/pvm-desktop' "$RUNNER_TEMP/build-info-desktop-linux.txt"
+            grep -F -e '-tags=desktop,production,webkit2_41' "$RUNNER_TEMP/build-info-desktop-linux.txt"
+          fi
+          if [ '${{ matrix.out }}' = 'pvm_darwin_arm64' ]; then
+            ditto -x -k "$RUNNER_TEMP/desktop-darwin/PVM Desktop.app.zip" "$RUNNER_TEMP/desktop-darwin"
+            codesign --verify --deep --strict "$RUNNER_TEMP/desktop-darwin/PVM Desktop.app"
+            go version -m "$RUNNER_TEMP/desktop-darwin/PVM Desktop.app/Contents/MacOS/pvm-desktop" > "$RUNNER_TEMP/build-info-desktop-mac.txt"
+            grep -F 'go1.27.5' "$RUNNER_TEMP/build-info-desktop-mac.txt"
+            grep -F 'github.com/huangzheng2016/pvm/cmd/pvm-desktop' "$RUNNER_TEMP/build-info-desktop-mac.txt"
           fi
           if [ '${{ runner.os }}' = 'Linux' ]; then
             chmod +x pvm-exit
@@ -418,14 +594,18 @@ jobs:
         run: |
           if [ '${{ runner.os }}' = 'macOS' ]; then
             codesign -s "${PVM_CODESIGN_IDENTITY:--}" --force pvm >/dev/null 2>&1
+            ./script/desktop/package-darwin.sh "$RUNNER_TEMP/desktop-darwin/PVM Desktop.app" pvm pvm_desktop_darwin_arm64.dmg
           fi
           if [ '${{ matrix.out }}' = 'pvm_linux_amd64' ]; then
             printf '%s\n' "$UBUNTU_MIRROR" | sudo tee /etc/apt/apt-mirrors.txt
             sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 update
-            sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 install -y --no-install-recommends p7zip-full unzip nsis wixl
+            sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 install -y --no-install-recommends p7zip-full unzip nsis wixl xz-utils binutils
             ./script/windows/fetch-xpra-client.sh "$RUNNER_TEMP/win-xpra"
-            ./script/windows/pack-setup.sh pvm.exe "$RUNNER_TEMP/win-xpra" pvm_windows_amd64_setup
+            ./script/windows/pack-setup.sh pvm.exe pvm-desktop.exe "$RUNNER_TEMP/win-xpra" pvm_windows_amd64_setup
             tar -czf pvm_windows_amd64.tar.gz pvm.exe
+            ./script/desktop/package-linux.sh "$RUNNER_TEMP/desktop-linux/pvm-desktop" pvm "$RUNNER_TEMP/desktop-linux/pvm-desktop.png" "$(cat VERSION)" pvm_desktop_linux_amd64
+            dpkg-deb --info pvm_desktop_linux_amd64.deb
+            dpkg-deb --contents pvm_desktop_linux_amd64.deb
           fi
           tar -czf '${{ matrix.out }}.tar.gz' pvm
           if [ '${{ runner.os }}' = 'Linux' ]; then
@@ -443,6 +623,7 @@ jobs:
             *_setup.exe
             *_setup.msi
             *.deb
+            *.dmg
       - name: Remove temporary signing credentials
         if: always() && runner.os == 'macOS'
         run: |
@@ -466,7 +647,7 @@ jobs:
           merge-multiple: true
       - name: Hash release artifacts
         working-directory: release
-        run: sha256sum *.tar.gz *_setup.exe *_setup.msi *.deb > SHA256SUMS
+        run: sha256sum *.tar.gz *_setup.exe *_setup.msi *.deb *.dmg > SHA256SUMS
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-path: release/*

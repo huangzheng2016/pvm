@@ -114,7 +114,7 @@ func exitDeploy(args []string) int {
 	var sshOpts stringList
 	fs.Var(&sshOpts, "ssh-opt", "extra ssh argument, repeatable (e.g. --ssh-opt=-p --ssh-opt=2222)")
 	userMode := fs.Bool("user-mode", false, "install as a systemd user service of the ssh user (no root, userspace NAT)")
-	pub := fs.String("public-endpoint", "", "host clients use for the exit (default: the ssh host)")
+	pub := fs.String("public-endpoint", "", "host clients use for the exit (default: the ssh hostname from ssh -G)")
 	migrate := fs.Bool("migrate", false, "take over an existing `pvm exit-agent` service on the VPS")
 	binary := fs.String("binary", "", "local linux pvm-exit to upload instead of the release download")
 	tag := fs.String("tag", "", "release to install (default: this pvm's version)")
@@ -149,12 +149,9 @@ func exitDeploy(args []string) int {
 	if _, err := exit.LoadEntry(dir, name); err == nil {
 		return fatalf("exit %q already exists", name)
 	}
-	host := *pub
-	if host == "" {
-		host = sshHost(*target)
-	}
-	if strings.ContainsAny(host, " \t'\"\\$`;&|<>") || host == "" {
-		return fatalf("invalid public endpoint %q", host)
+	host, err := resolvePublicEndpoint(*pub, *target, sshOpts)
+	if err != nil {
+		return fatalf("%v", err)
 	}
 	clientName := *client
 	if clientName == "" {
@@ -165,7 +162,12 @@ func exitDeploy(args []string) int {
 	}
 
 	fmt.Printf("connecting to %s...\n", *target)
-	sess := exec.Command("ssh", append(append([]string{}, sshOpts...), "-T", "--", *target, "sh -c "+shellQuoteArg(deployBootstrap))...)
+	sshArgs := append([]string{}, sshOpts...)
+	if !isTTY(os.Stdin) {
+		sshArgs = append(sshArgs, "-o", "BatchMode=yes")
+	}
+	sshArgs = append(sshArgs, "-T", "--", *target, "sh -c "+shellQuoteArg(deployBootstrap))
+	sess := exec.Command("ssh", sshArgs...)
 	sess.Stderr = os.Stderr
 	stdin, err := sess.StdinPipe()
 	if err != nil {
@@ -232,7 +234,7 @@ func exitDeploy(args []string) int {
 	}
 
 	upload := ""
-	if t.packaged {
+	if t.packaged && !*userMode {
 		if *binary != "" || (*tag != "" && *tag != t.installed) {
 			return stop("the VPS has pvm-exit %s from the .deb package; upgrade it there (apt install ./pvm-exit_<version>_%s.deb) and rerun, or deploy without --binary/--tag to use it as is", t.installed, t.arch)
 		}
@@ -362,6 +364,46 @@ func sshHost(target string) string {
 	return strings.Trim(h, "[]")
 }
 
+var sshConfigQuery = func(target string, opts []string) (string, error) {
+	argv := append([]string{}, opts...)
+	argv = append(argv, "-G", "--", target)
+	out, err := exec.Command("ssh", argv...).Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func parseSSHConfigHostname(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) >= 2 && strings.EqualFold(f[0], "hostname") {
+			return strings.Trim(strings.Trim(f[1], `"'`), "[]")
+		}
+	}
+	return ""
+}
+
+// resolvePublicEndpoint defaults to the hostname ssh itself resolves for
+// the target, so an ~/.ssh/config alias becomes an address clients reach.
+func resolvePublicEndpoint(pub, target string, sshOpts []string) (string, error) {
+	host := pub
+	if host == "" {
+		out, err := sshConfigQuery(target, sshOpts)
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve the public address of %s with ssh -G (%v); pass --public-endpoint HOST", target, err)
+		}
+		host = parseSSHConfigHostname(out)
+		if host == "" {
+			return "", fmt.Errorf("ssh -G %s reported no hostname; pass --public-endpoint HOST", target)
+		}
+	}
+	if strings.ContainsAny(host, " \t'\"\\$`;&|<>") || host == "" {
+		return "", fmt.Errorf("invalid public endpoint %q", host)
+	}
+	return host, nil
+}
+
 func defaultClientName() string {
 	h, err := os.Hostname()
 	if err != nil {
@@ -488,6 +530,12 @@ func deployScript(uploaded bool, installed string, useSudo, userMode, migrate bo
 		}
 		fmt.Fprintf(&b, "%sinstall -m 0755 \"$d/pvm-exit\" %s\n", s, dest)
 		fmt.Fprintf(&b, "echo \"installed $(%s version)\"\n", dest)
+	} else if userMode {
+		// A system pvm-exit on PATH must not turn --user-mode into a system
+		// install; seed the user's binary from it when it is not there yet.
+		if installed != "" && installed != "$HOME/.local/bin/pvm-exit" {
+			fmt.Fprintf(&b, "if [ ! -x %s ]; then mkdir -p \"$HOME/.local/bin\" && install -m 0755 %s %s; fi\n", dest, shellQuoteArg(installed), dest)
+		}
 	} else {
 		dest = shellQuoteArg(installed)
 		if installed == "/usr/bin/pvm-exit" {

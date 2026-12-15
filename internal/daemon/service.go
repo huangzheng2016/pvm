@@ -1,6 +1,9 @@
 package daemon
 
-import "strings"
+import (
+	"path/filepath"
+	"strings"
+)
 
 // ServiceState is what the login service of this user looks like.
 type ServiceState string
@@ -18,4 +21,12 @@ func serviceState(def string) ServiceState {
 		return ServiceCurrent
 	}
 	return ServiceOld
+}
+
+// servicePathEnv gives the login service a predictable PATH that includes
+// user-installed tools even when the session manager has a minimal PATH.
+func servicePathEnv(home string, extra ...string) string {
+	parts := append([]string{filepath.Join(home, ".local", "bin")}, extra...)
+	parts = append(parts, "/usr/local/bin", "/usr/bin", "/bin")
+	return strings.Join(parts, ":")
 }

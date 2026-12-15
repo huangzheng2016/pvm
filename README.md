@@ -13,7 +13,8 @@ Personal QEMU dev VMs in a single binary: create an isolated Linux development m
 - **VM programs as host windows.** `pvm app dev1 -- gedit` opens one program as its own window on your desktop; its cookies, fingerprint and traffic stay in the VM.
 - **Your project folders in the VM.** Mount a folder, keep two synced copies, or upload once and download the result.
 - **Made for scripts and agents.** `--json` output, `pvm capabilities`, `pvm job` and a read-only `pvm dashboard`.
-- **Windows without administrator rights.** One installer brings PVM and the Xpra client; `pvm qemu install` then sets up QEMU.
+- **PVM Desktop on macOS, Linux and Windows.** Manage VMs, apps, workspaces and exits from a native window on all three desktop platforms.
+- **Windows without administrator rights.** One installer brings pvm, the PVM Desktop app and the Xpra client; PVM Desktop or `pvm qemu install` then sets up QEMU.
 
 ## Roadmap
 
@@ -40,20 +41,22 @@ pvm runs on macOS on arm64, Linux on amd64, and Windows on amd64.
 
 1. Download `pvm_windows_amd64_setup.exe` or `pvm_windows_amd64_setup.msi` from [Releases](../../releases). To verify it first: `gh attestation verify pvm_windows_amd64_setup.exe --repo huangzheng2016/pvm`.
 2. Run it. No administrator rights are needed.
-3. Open a new terminal and run `pvm qemu install`.
+3. Open **PVM Desktop** from the Start menu and set up QEMU there, or open a new terminal and run `pvm qemu install`.
 
-Both installers put `pvm.exe` in `%LOCALAPPDATA%\pvm`, add that folder to the user `PATH` and install the Xpra client. They carry no QEMU: see [QEMU](#qemu) for the two sources. Your pvm data folder is `%USERPROFILE%\.pvm`, or `PVM_HOME`.
+Both installers put `pvm.exe` and `pvm-desktop.exe` in `%LOCALAPPDATA%\pvm`, add that folder to the user `PATH`, add a Start menu shortcut and install the Xpra client. They carry no QEMU: see [QEMU](#qemu) for the two sources. Your pvm data folder is `%USERPROFILE%\.pvm`, or `PVM_HOME`.
 
 - Stay with the installer type you started with; each refuses to run over the other. To switch, uninstall in Settings > Apps first.
+- `pvm upgrade` updates only `pvm.exe`. Run the new installer to update PVM Desktop.
 - Uninstalling keeps your VMs, keys, configuration and QEMU builds under `~/.pvm`. The builds are in `~/.pvm\runtime\qemu\builds`; delete them yourself if you no longer need them.
-- pvm v1.4.0 and later no longer use the QEMU that v1.3.x and its installers bundled. After an upgrade, set QEMU up with `pvm qemu install`, and remove the old folder with `pvm qemu gc`.
+- pvm v1.4.0 and later no longer use the QEMU that v1.3.x and its installers bundled. After an upgrade, set QEMU up in PVM Desktop or with `pvm qemu install`, and remove the old folder with `pvm qemu gc`.
 
 <details>
 <summary>More about the Windows installers</summary>
 
-- Files in use cannot be replaced. Interactive runs offer to stop the daemon, which also stops running VMs; silent runs (`/S`, `msiexec /qn`) refuse, so run `pvm daemon stop` first.
+- Files in use cannot be replaced. Interactive runs offer to close PVM Desktop and stop the daemon, which also stops running VMs; silent runs (`/S`, `msiexec /qn`) refuse, so close PVM Desktop and run `pvm daemon stop` first.
 - Silent MSI install: `msiexec /i pvm_windows_amd64_setup.msi /qn`. Pass `PVMHOME=D:\pvm-home` to choose the data folder; upgrades and uninstalls reuse it.
-- Uninstalling removes PVM, the Xpra client and the `PATH` entry.
+- The last page of the `.exe` installer offers "Open PVM Desktop". The MSI has no such page.
+- Uninstalling removes pvm, PVM Desktop with its shortcut and its "open at login" entry, the Xpra client and the `PATH` entry.
 
 Known limitations:
 
@@ -178,7 +181,19 @@ pvm workspace pull web
 
 Uploads skip `.gitignore` matches and `node_modules`; `.pvmignore` adds rules. pvm refuses to share your home folder, a file system root, its own data folder, or folders with credentials such as `.ssh`, `.aws` or `.env` (`pvm mount --allow-sensitive` overrides this). `pvm workspace rm` never deletes host files.
 
-**The VM name can be left out.** Inside a workspace folder, `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the workspace's VM, and `pvm ssh` and `pvm app` start in the matching folder. Elsewhere they use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
+**The VM name can be left out.** Inside a workspace folder, `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the workspace's VM, and `pvm ssh`, `pvm app` and (outside Windows SFTP workspaces) `pvm exec` start in the matching folder. Symbolic links such as `/tmp` on macOS resolve to the same workspace. Elsewhere they use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
+
+### PVM Desktop
+
+A native desktop window for the common tasks on **macOS**, **Linux** and **Windows** (native backend). Install it from `pvm_desktop_darwin_arm64.dmg` (`PVM Desktop.app`, which also bundles the matching `pvm` CLI), `pvm_desktop_linux_amd64.deb` / `.tar.gz`, or the Windows installers.
+
+- **Apps**: the graphical programs of every VM in one grid, with favorites, recently used and a search; a stopped VM starts first. One-click shortcuts on the Desktop or in the app menu (`Start menu`, `Applications` or `~/.local/share/applications`) launch an app or desktop directly.
+- **VMs**: state and startup stage; start, stop, delete, resize; open a terminal, an app or the file manager. Each VM has its own page with a snapshot, port maps, mounts, installed apps and the QEMU build.
+- **Create**: a new VM with its size, exit, app settings and apps to preinstall.
+- **Exits**: the exits and the default exit; per exit its connection, a test, time zone and locale, IP drift protection and a WireGuard config for another device; import a Clash or Mihomo config; edit the routing rules and see where a VM's traffic to a domain goes.
+- **Workspaces**, **QEMU**, **Diagnostics** (`pvm doctor`, `pvm check`, `pvm audit` and a redacted diagnostic zip) and **Settings** (language, light or dark, default VM, start at login, and the update notice).
+
+Every change runs the `pvm` CLI with an argument array, so the app can do nothing the CLI cannot. When launched from the Finder, Dock or a desktop menu it recovers your login shell's `PATH`, then finds `pvm` next to the app bundle, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or on `PATH` (`PVM_BINARY` overrides). It uses the system's webview: WKWebView on macOS, WebKitGTK 4.1/4.0 on Linux, and Microsoft Edge WebView2 on Windows.
 
 ### Power and starting at sign-in
 
@@ -244,7 +259,7 @@ The system service runs as the `pvm-exit` user, with `CAP_NET_ADMIN` and `CAP_NE
 sudo pvm-exit invite laptop        # prints: pvm exit add my-exit --invite pvmx1:...
 ```
 
-From a host that reaches the VPS over SSH, `pvm exit invite my-exit laptop` makes the invite there and prints the `pvm exit add` line for the other computer; it remembers the SSH destination of `pvm exit deploy`, or takes `--ssh root@vps.example.com` once, and `--ttl` sets how long the invite lasts (at most 24h).
+From a host that reaches the VPS over SSH, `pvm exit invite my-exit laptop` makes the invite there and prints the `pvm exit add` line for the other computer; it remembers the SSH destination of `pvm exit deploy`, or takes `--ssh root@vps.example.com` once, and `--ttl` sets how long the invite lasts (at most 24h). PVM Desktop has the same as "Create an invite" on a pvm-exit's page.
 
 An invite works once and expires after 15 minutes. It gives the host its own token, which can register peers but not manage the server; `pvm-exit token ls` and `pvm-exit token rm <id>` list and revoke them, and `pvm exit rm` revokes the host's own token once it has no peer left. A VPS deployed with `pvm exit-agent install` by pvm v1.3.x or earlier moves over with `pvm-exit init --migrate` (or `pvm exit deploy ... --migrate`), keeping its token, fingerprint and peers. pvm v1.4.0 no longer has `pvm exit-agent`, so migrate such a VPS before upgrading the pvm on it. [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh) has the details.
 
@@ -259,7 +274,7 @@ For a phone or laptop with a standard WireGuard client, `pvm exit client-config 
 
 ## Upgrade
 
-`pvm upgrade` verifies the release, checks that the new version accepts your QEMU, saves a recovery point, replaces the binary, restarts the daemon and starts the VMs that were running. It never changes QEMU. `pvm upgrade --rollback` goes back; `--no-backup` keeps no copy of the old binary to go back to.
+`pvm upgrade` verifies the release, checks that the new version accepts your QEMU, saves a recovery point, replaces the binary, restarts the daemon and starts the VMs that were running. It never changes QEMU or PVM Desktop. `pvm upgrade --rollback` goes back; `--no-backup` keeps no copy of the old binary to go back to.
 
 Update checks are off by default; set `update_check: true` in `~/.pvm/config.yaml` to turn them on.
 
@@ -280,6 +295,7 @@ go test ./...
 ```
 
 - On Windows, install Git for Windows, Go and garble, then run `.\script\build.ps1` from PowerShell; it writes `pvm.exe`.
+- `./script/build-desktop.sh` builds PVM Desktop for the host OS (or `PVM_DESKTOP_TARGET=darwin|linux|windows`) into `dist/desktop/`, and needs Node.js 24 (plus GTK/WebKitGTK headers on Linux). `script/desktop/package-darwin.sh` and `script/desktop/package-linux.sh` assemble the DMG and `.deb`. `cmd/pvm-desktop` sits behind the `desktop` build tag, so plain `go build ./...` and `go test ./...` need neither Node.js nor GUI headers.
 - Do not run the full `go test ./...` on Windows: the suite is written for Unix and many tests fail there for unrelated reasons. Run targeted tests, such as `go test ./internal/qemu -run Accel`, and the full suite on Linux, macOS or WSL2.
 - No build includes QEMU. CI checks the pinned pvm-qemu builds against their releases and attestations.
 

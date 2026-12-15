@@ -38,7 +38,11 @@ func CmdAutostart(args []string) int {
 			fmt.Printf("%s no longer starts at login\n", args[0])
 			return 0
 		}
-		fmt.Printf("%s starts when the daemon starts at login, in eco until it is ready\n", args[0])
+		msg := fmt.Sprintf("%s starts when the daemon starts at login", args[0])
+		if qemu.PowerSupported() {
+			msg += ", in eco until it is ready"
+		}
+		fmt.Println(msg)
 		warnLoginService(p)
 		return 0
 	}

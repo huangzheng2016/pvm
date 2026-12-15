@@ -57,7 +57,7 @@ function Msi($verb, $file, $hm) {
   return (Run 'msiexec.exe' $a 900).Code
 }
 function Installed() {
-  (Test-Path $Pvm) -and (Test-Path (Join-Path $Dir 'xpra\Xpra.exe'))
+  (Test-Path $Pvm) -and (Test-Path (Join-Path $Dir 'pvm-desktop.exe')) -and (Test-Path (Join-Path $Dir 'xpra\Xpra.exe'))
 }
 function Uninstalled() {
   for ($i = 0; $i -lt 120 -and ((Test-Path $Key) -or (Test-Path $Pvm)); $i++) { Start-Sleep 1 }
@@ -65,7 +65,7 @@ function Uninstalled() {
   Check 'uninstall entry removed' (-not (Test-Path $Key))
 }
 function Program($hm) {
-  Check 'PVM and Xpra installed' (Installed)
+  Check 'pvm, PVM Desktop and Xpra installed' (Installed)
   if (-not (Installed)) { return }
   Check "pvm version is $Version" ((Pvm $hm @('version') 30).Text -like "$Version*")
   $env:PVM_HOME = $hm
@@ -83,6 +83,7 @@ $env:PVM_HOME = $h
 Check 'installer exit 0' ((Run "$New\pvm_windows_amd64_setup.exe" @('/S') 600).Code -eq 0)
 Program $h
 Check 'no QEMU placed by the installer' (-not (Test-Path "$h\runtime\qemu"))
+Check 'Start menu shortcut' (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\PVM Desktop.lnk")
 Check 'qemu check says not set up (exit 3)' ((Pvm $h @('qemu', 'check', '--default')).Code -eq 3)
 Check 'pvm qemu install' ((Pvm $h @('qemu', 'install', '-y') 900).Code -eq 0)
 Check 'qemu check passes' ((Pvm $h @('qemu', 'check', '--default') 300).Code -eq 0)

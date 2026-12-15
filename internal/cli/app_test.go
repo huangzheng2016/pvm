@@ -8,9 +8,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/huangzheng2016/pvm/internal/fsutil"
+	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/qemu"
 )
 
 // A command started inside a workspace is sent with its guest folder and
@@ -250,19 +255,90 @@ func TestAppInstallAndList(t *testing.T) {
 	}
 }
 
-func TestXpraClientEnv(t *testing.T) {
+func TestAppXpraClientEnv(t *testing.T) {
 	for _, tt := range []struct {
 		goos  string
 		scale float64
+		drop  bool
 		want  []string
 	}{
-		{"linux", 1, nil},
-		{"linux", 1.25, []string{"XPRA_SCALING_FILTER=bilinear"}},
-		{"windows", 1, []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata}},
-		{"windows", 1.5, []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata, "XPRA_SCALING_FILTER=bilinear"}},
+		{"linux", 1, false, nil},
+		{"linux", 1.25, false, []string{"XPRA_SCALING_FILTER=bilinear"}},
+		{"windows", 1, false, []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata}},
+		{"windows", 1.5, false, []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata, "XPRA_SCALING_FILTER=bilinear"}},
+		{"darwin", 1, false, []string{"XPRA_SHOW_UPLOAD_MENU=0"}},
+		{"darwin", 1.25, false, []string{"XPRA_SCALING_FILTER=bilinear", "XPRA_SHOW_UPLOAD_MENU=0"}},
+		{"darwin", 1.25, true, []string{"XPRA_SCALING_FILTER=bilinear"}},
+		{"darwin", 1, true, nil},
 	} {
-		if got := xpraClientEnv(tt.goos, tt.scale); !slices.Equal(got, tt.want) {
-			t.Errorf("xpraClientEnv(%s, %v) = %q, want %q", tt.goos, tt.scale, got, tt.want)
+		if got := xpraClientEnv(tt.goos, tt.scale, tt.drop); !slices.Equal(got, tt.want) {
+			t.Errorf("xpraClientEnv(%s, %v, %v) = %q, want %q", tt.goos, tt.scale, tt.drop, got, tt.want)
 		}
+	}
+}
+
+// PERFVM describes WHPX vCPU placement, which only Windows uses.
+func TestQEMUListPerfVMColumn(t *testing.T) {
+	p := paths.New(t.TempDir())
+	if err := p.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	st := qemu.State{
+		Schema:  1,
+		Default: "official",
+		Builds: []qemu.Build{{
+			BuildIdentity: qemu.BuildIdentity{ID: "official", Source: qemu.SourceOfficial, Channel: "homebrew", Version: "10.0.0"},
+			System:        "/opt/homebrew/bin/qemu-system-aarch64",
+			Caps:          qemu.Caps{Virtio9p: true},
+		}},
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fsutil.AtomicWrite(p.QEMUState(), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out := captureStdout(t, func() int { return qemuList(p, false) })
+	if code != 0 {
+		t.Fatalf("qemu ls: exit %d: %s", code, out)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected header and build row:\n%s", out)
+	}
+	header := strings.Fields(lines[0])
+	hasPerf := slices.Contains(header, "PERFVM")
+	if want := runtime.GOOS == "windows"; hasPerf != want {
+		t.Errorf("PERFVM column present = %v, want %v:\n%s", hasPerf, want, out)
+	}
+	wantHeader := []string{"DEFAULT", "BUILD", "SOURCE", "QEMU", "VIRTIO-9P"}
+	if runtime.GOOS == "windows" {
+		wantHeader = append(wantHeader, "PERFVM")
+	}
+	wantHeader = append(wantHeader, "VIRGL", "SIZE", "PINNED", "PATH")
+	if !slices.Equal(header, wantHeader) {
+		t.Errorf("header = %q, want %q", header, wantHeader)
+	}
+}
+
+func TestAppAutostartPowerHint(t *testing.T) {
+	fakeVMDaemonWith(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/v1/vms/dev1/autostart" {
+			fmt.Fprintln(w, `{"autostart":true}`)
+			return true
+		}
+		return false
+	}, "dev1")
+	code, out := captureStdout(t, func() int { return CmdAutostart([]string{"dev1", "on"}) })
+	if code != 0 {
+		t.Fatalf("autostart on: exit %d", code)
+	}
+	want := "dev1 starts when the daemon starts at login"
+	if qemu.PowerSupported() {
+		want += ", in eco until it is ready"
+	}
+	if strings.TrimSpace(out) != want {
+		t.Errorf("output = %q, want %q", out, want)
 	}
 }

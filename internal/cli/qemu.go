@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 
@@ -240,7 +241,11 @@ func qemuList(p *paths.Paths, asJSON bool) int {
 		fmt.Println("no QEMU builds registered")
 	} else {
 		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "DEFAULT\tBUILD\tSOURCE\tQEMU\tVIRTIO-9P\tPERFVM\tVIRGL\tSIZE\tPINNED\tPATH")
+		header := "DEFAULT\tBUILD\tSOURCE\tQEMU\tVIRTIO-9P"
+		if runtime.GOOS == "windows" {
+			header += "\tPERFVM"
+		}
+		fmt.Fprintln(tw, header+"\tVIRGL\tSIZE\tPINNED\tPATH")
 		for _, b := range l.Builds {
 			mark, size := "", ""
 			if b.Default {
@@ -266,7 +271,11 @@ func qemuList(p *paths.Paths, asJSON bool) int {
 			if len(b.VMs) > 0 {
 				pinned = strings.Join(b.VMs, ",")
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", mark, b.ID, src, b.Version, nine, perf, virgl, size, pinned, b.System)
+			line := fmt.Sprintf("%s\t%s\t%s\t%s\t%s", mark, b.ID, src, b.Version, nine)
+			if runtime.GOOS == "windows" {
+				line += "\t" + perf
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", line, virgl, size, pinned, b.System)
 		}
 		tw.Flush()
 		for _, b := range l.Builds {

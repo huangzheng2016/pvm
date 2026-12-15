@@ -30,6 +30,7 @@ Types: deb
 URIs: $4
 Suites: ${5:-stable}
 Components: main
+Architectures: amd64 arm64
 Signed-By: /etc/apt/keyrings/$1.asc
 EOF
   $apt update

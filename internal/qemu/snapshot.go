@@ -35,6 +35,9 @@ type SnapshotManifest struct {
 	GPU     bool   `json:"gpu"`
 	Balloon bool   `json:"balloon"`
 	Stream  bool   `json:"stream,omitempty"` // the VM had the pvm.stream port
+	// DiskQueues is the boot disk's virtio-blk num-queues; manifests written
+	// before multi-queue boot disks omit it and had a single queue.
+	DiskQueues int `json:"disk_queues,omitempty"`
 	// QEMUBuild is the build that wrote the RAM stream, and QEMUArgs the
 	// CPU-relevant arguments the VM ran with: a stream restores only into
 	// the same binary and CPU model. Snapshots written before pvm v1.4 have
@@ -85,6 +88,13 @@ func LoadManifest(vmDir string) (*SnapshotManifest, error) {
 	return &m, nil
 }
 
+func (m *SnapshotManifest) diskQueues() int {
+	if m.DiskQueues <= 0 {
+		return 1
+	}
+	return m.DiskQueues
+}
+
 func (m *SnapshotManifest) save(vmDir string) error {
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -115,6 +125,9 @@ func (m *SnapshotManifest) checkMatch(c *VMConfig, tc *Toolchain) error {
 	}
 	if m.Balloon != c.Balloon {
 		return fmt.Errorf("snapshot balloon layout (%v) differs from the vm (%v); heterogeneous restore refused, delete the snapshot", m.Balloon, c.Balloon)
+	}
+	if m.diskQueues() != DiskQueues {
+		return fmt.Errorf("snapshot disk queue count (%d) differs from the vm (%d); heterogeneous restore refused, drop it: pvm snapshot rm %s", m.diskQueues(), DiskQueues, m.Name)
 	}
 	// no snapshot has a virgl GPU (ErrVirglSnapshot)
 	if c.Virgl {
@@ -332,6 +345,7 @@ func (in *Instance) CreateSnapshot(vmDir, pvmVersion string) (retErr error) {
 		GPU:        in.Cfg.GPU,
 		Balloon:    in.Cfg.Balloon,
 		Stream:     slices.Contains(st.Args, StreamPortDevice),
+		DiskQueues: DiskQueues,
 		QEMUBuild:  st.QEMUBuild,
 		QEMUArgs:   CPUArgs(st.Args),
 		PVMVersion: pvmVersion,

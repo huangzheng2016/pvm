@@ -3,10 +3,16 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -14,61 +20,332 @@ import (
 
 const clipboardBridgeSupported = true
 
-func linuxClipTools() (readText, writeText *exec.Cmd, ok bool) {
-	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if _, err := exec.LookPath("wl-paste"); err == nil {
-			if _, err := exec.LookPath("wl-copy"); err == nil {
-				return exec.Command("wl-paste", "--no-newline"), exec.Command("wl-copy"), true
-			}
-		}
-		return nil, nil, false
-	}
-	if _, err := exec.LookPath("xclip"); err == nil {
-		return exec.Command("xclip", "-selection", "clipboard", "-o"), exec.Command("xclip", "-selection", "clipboard", "-i"), true
-	}
-	return nil, nil, false
+const (
+	maxLinuxClipText  = 1 << 20
+	maxLinuxClipImage = 16 << 20
+)
+
+// linuxSession reports whether an X server is reachable (directly or
+// through XWayland) and whether the session is Wayland.
+func linuxSession(getenv func(string) string) (x11, wayland bool) {
+	x11 = getenv("DISPLAY") != ""
+	wayland = getenv("XDG_SESSION_TYPE") == "wayland" || getenv("WAYLAND_DISPLAY") != ""
+	return x11, wayland
 }
 
-func linuxVMFocused(vm string) bool {
-	if _, err := exec.LookPath("xdotool"); err != nil {
+// x11ClientFocused reports whether the active X11 window belongs to the
+// Xpra client; window titles differ between apps and pvm desktop.
+func x11ClientFocused(clientPID int) bool {
+	out, err := exec.Command("xdotool", "getactivewindow", "getwindowpid").Output()
+	if err != nil {
 		return false
 	}
-	out, err := exec.Command("xdotool", "getactivewindow", "getwindowname").Output()
-	return err == nil && strings.HasSuffix(strings.TrimSpace(string(out)), " ["+vm+"]")
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	return err == nil && pid == clientPID
+}
+
+// x11ClipTargets orders the advertised X11 clipboard targets by what the
+// bridge sends: copied files first (some file managers and clipboard
+// tools add an image/png thumbnail of a copied image file), then a PNG
+// image, then text ("" reads xclip's default UTF8_STRING, keeping trailing
+// newlines). A browser copying an image offers a remote text/uri-list
+// beside image/png; when the URI list holds no local files,
+// x11ReadClipboard falls through to the next target.
+func x11ClipTargets(advertised []string) []string {
+	has := func(want string) bool {
+		for _, t := range advertised {
+			if strings.TrimSpace(t) == want {
+				return true
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, t := range []string{"x-special/gnome-copied-files", "text/uri-list", "image/png"} {
+		if has(t) {
+			out = append(out, t)
+		}
+	}
+	for _, t := range []string{"UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING", "TEXT"} {
+		if has(t) {
+			out = append(out, "")
+			break
+		}
+	}
+	return out
+}
+
+func x11ClipOutput(limit int64, args ...string) ([]byte, error) {
+	cmd := exec.Command("xclip", append([]string{"-selection", "clipboard"}, args...)...)
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, rerr := io.ReadAll(io.LimitReader(out, limit+1))
+	err = cmd.Wait()
+	if rerr != nil || err != nil {
+		return nil, fmt.Errorf("xclip %s: %v", strings.Join(args, " "), err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("clipboard is larger than %d MB", limit>>20)
+	}
+	return data, nil
+}
+
+func x11ReadClipboard() (clipContent, bool) {
+	raw, err := x11ClipOutput(maxLinuxClipText, "-t", "TARGETS", "-o")
+	if err != nil {
+		return clipContent{}, false
+	}
+	for _, t := range x11ClipTargets(strings.Split(string(raw), "\n")) {
+		switch t {
+		case "x-special/gnome-copied-files":
+			if b, err := x11ClipOutput(maxLinuxClipText, "-t", t, "-o"); err == nil {
+				if paths, err := parseGnomeCopiedFiles(string(b)); err == nil {
+					return clipContent{kind: "files", paths: paths}, true
+				}
+			}
+		case "text/uri-list":
+			if b, err := x11ClipOutput(maxLinuxClipText, "-t", t, "-o"); err == nil {
+				if paths, err := parseURIList(string(b)); err == nil {
+					return clipContent{kind: "files", paths: paths}, true
+				}
+			}
+		case "image/png":
+			if b, err := x11ClipOutput(maxLinuxClipImage, "-t", t, "-o"); err == nil && len(b) > 0 {
+				return clipContent{kind: "png", data: b}, true
+			}
+		case "":
+			if b, err := x11ClipOutput(maxLinuxClipText, "-o"); err == nil && len(b) > 0 {
+				return clipContent{kind: "text", data: b}, true
+			}
+		}
+	}
+	return clipContent{}, false
+}
+
+// parseGnomeCopiedFiles parses x-special/gnome-copied-files ("copy" or
+// "cut" followed by file URIs) into local paths.
+func parseGnomeCopiedFiles(data string) ([]string, error) {
+	first, rest, _ := strings.Cut(data, "\n")
+	switch strings.TrimSpace(first) {
+	case "copy", "cut":
+	default:
+		return nil, fmt.Errorf("not a gnome copied-files list")
+	}
+	return parseURIList(rest)
+}
+
+// parseURIList parses text/uri-list into local file paths, refusing
+// non-file schemes, non-local hosts and lists without any file URI.
+func parseURIList(data string) ([]string, error) {
+	var paths []string
+	for _, line := range strings.Split(data, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		p, err := fileURIPath(line)
+		if err != nil {
+			return nil, err
+		}
+		paths = append(paths, p)
+	}
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("no file URIs")
+	}
+	return paths, nil
+}
+
+func fileURIPath(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "file" || (u.Host != "" && u.Host != "localhost") {
+		return "", fmt.Errorf("not a local file URI: %s", raw)
+	}
+	p := path.Clean(u.Path)
+	if !path.IsAbs(p) || p == "/" || strings.ContainsRune(p, 0) {
+		return "", fmt.Errorf("bad file URI path: %s", raw)
+	}
+	return p, nil
+}
+
+func formatURIList(paths []string) string {
+	var b strings.Builder
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = p
+		}
+		b.WriteString((&url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}).String())
+		b.WriteString("\r\n")
+	}
+	return b.String()
+}
+
+// x11SetClipboard owns the host selection with data as mime. xclip forks
+// once it holds the selection and answers paste requests until another
+// owner takes it; Stderr is an *os.File so Wait reaps only the parent
+// instead of blocking on a pipe the background child inherited.
+func x11SetClipboard(mime string, data []byte) error {
+	cmd := exec.Command("xclip", "-selection", "clipboard", "-t", mime, "-i", "-silent")
+	cmd.Stdin = bytes.NewReader(data)
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// linuxFetchVMFiles unpacks the files on the VM's clipboard into a new
+// folder under b.stage and puts their URIs on the host clipboard, unless
+// they are the ones under key have. It returns what it put there and the
+// files' key, or "" for nothing.
+func linuxFetchVMFiles(b clipBridge, have string) (clipContent, string, error) {
+	s, err := b.openFiles()
+	if err != nil {
+		return clipContent{}, "", err
+	}
+	defer s.Close()
+	r := bufio.NewReader(s)
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return clipContent{}, "", fmt.Errorf("read file list: %w", err)
+	}
+	key := strings.TrimSpace(line)
+	if key == "" || key == have {
+		_, _ = s.Write([]byte("n"))
+		return clipContent{}, "", nil
+	}
+	if _, err := s.Write([]byte("y")); err != nil {
+		return clipContent{}, "", err
+	}
+	if err := os.MkdirAll(b.stage, 0o700); err != nil {
+		return clipContent{}, "", err
+	}
+	dir, err := os.MkdirTemp(b.stage, "")
+	if err != nil {
+		return clipContent{}, "", err
+	}
+	tops, err := extractClipFiles(r, dir, os.Stderr)
+	if err == nil && len(tops) == 0 {
+		err = fmt.Errorf("no files arrived")
+	}
+	if err == nil {
+		err = x11SetClipboard("text/uri-list", []byte(formatURIList(tops)))
+	}
+	if err != nil {
+		os.RemoveAll(dir)
+		return clipContent{}, "", err
+	}
+	if old, err := os.ReadDir(b.stage); err == nil {
+		for _, e := range old {
+			if filepath.Join(b.stage, e.Name()) != dir {
+				os.RemoveAll(filepath.Join(b.stage, e.Name()))
+			}
+		}
+	}
+	return clipContent{kind: "files", paths: tops}, key, nil
 }
 
 func runClipboardBridge(vm string, clientPID int, _ string, b clipBridge) error {
-	_, _, ok := linuxClipTools()
-	if !ok {
-		return fmt.Errorf("install wl-clipboard (Wayland) or xclip (X11) for host-to-guest clipboard")
+	x11, wayland := linuxSession(os.Getenv)
+	if !x11 {
+		if !wayland {
+			return fmt.Errorf("no X11 display (DISPLAY) or Wayland session found for clipboard sync")
+		}
+		fmt.Fprintf(os.Stderr, "pvm: Wayland without XWayland (DISPLAY is unset) blocks reading unfocused clipboards and querying the focused window; clipboard sync with %s is limited to what Xpra brings from the guest\n", vm)
+		return waitForClient(clientPID)
 	}
-	var focused bool
-	var sent [32]byte
+	var missing []string
+	for _, tool := range []string{"xclip", "xdotool"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			missing = append(missing, tool)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("install %s for clipboard sync on X11 (e.g. sudo apt install %s)", strings.Join(missing, " and "), strings.Join(missing, " "))
+	}
+	return runX11ClipboardBridge(vm, clientPID, b)
+}
+
+func waitForClient(pid int) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+// runX11ClipboardBridge follows focus and the host clipboard until the
+// Xpra client exits. Host content goes to the guest when one of the
+// client's windows gains focus; changes while it keeps focus came from
+// the guest through Xpra (or from this bridge) and are not sent back.
+func runX11ClipboardBridge(vm string, clientPID int, b clipBridge) error {
+	alive := time.NewTicker(time.Second)
+	defer alive.Stop()
+	poll := time.NewTicker(300 * time.Millisecond)
+	defer poll.Stop()
+	var focused, haveLast bool
+	var lastSum, fromVM, sent [32]byte
+	fetched := ""
 	for {
+		select {
+		case <-alive.C:
+			if err := syscall.Kill(clientPID, 0); err != nil {
+				return nil
+			}
+			continue
+		case <-poll.C:
+		}
 		if err := syscall.Kill(clientPID, 0); err != nil {
 			return nil
 		}
-		nowFocused := linuxVMFocused(vm)
-		if b.toGuest && nowFocused {
-			var buf bytes.Buffer
-			cmd := exec.Command("xclip", "-selection", "clipboard", "-o")
-			if os.Getenv("WAYLAND_DISPLAY") != "" {
-				cmd = exec.Command("wl-paste", "--no-newline")
+		nowFocused := x11ClientFocused(clientPID)
+		var cur clipContent
+		var curSum [32]byte
+		hasCur := false
+		if nowFocused && (b.toGuest || b.toHost) {
+			if c, ok := x11ReadClipboard(); ok {
+				cur, curSum, hasCur = c, c.sum(), true
 			}
-			cmd.Stdout = &buf
-			if err := cmd.Run(); err == nil && buf.Len() > 0 && buf.Len() <= 1<<20 {
-				c := clipContent{kind: "text", data: append([]byte(nil), buf.Bytes()...)}
-				if sum := c.sum(); sum != sent {
-					if err := b.send(c); err != nil {
-						fmt.Fprintf(os.Stderr, "clipboard to %s: %v\n", vm, err)
-					} else {
-						sent = sum
-					}
+		}
+		changed := focused && nowFocused && hasCur && (!haveLast || curSum != lastSum)
+		if changed {
+			fromVM = curSum
+		}
+		if b.toGuest && nowFocused && hasCur && (!focused || changed) && (!haveLast || curSum != fromVM) {
+			if curSum != sent {
+				if err := b.send(cur); err != nil {
+					fmt.Fprintf(os.Stderr, "clipboard to %s: %v\n", vm, err)
+				} else {
+					sent = curSum
 				}
 			}
 		}
+		if b.toHost && focused && (!nowFocused || changed) {
+			c, key, err := linuxFetchVMFiles(b, fetched)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "files from %s: %v\n", vm, err)
+			} else if key != "" {
+				fetched = key
+				cur, curSum, hasCur = c, c.sum(), true
+				fromVM = curSum
+			} else if changed && cur.kind == "png" && curSum != sent {
+				// xclip keeps serving the guest's image after Xpra exits
+				if err := x11SetClipboard("image/png", cur.data); err != nil {
+					fmt.Fprintf(os.Stderr, "image from %s: %v\n", vm, err)
+				}
+			}
+		}
+		if hasCur {
+			lastSum, haveLast = curSum, true
+		}
 		focused = nowFocused
-		_ = focused
-		time.Sleep(300 * time.Millisecond)
 	}
 }

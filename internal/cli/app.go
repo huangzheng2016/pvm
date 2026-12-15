@@ -652,8 +652,8 @@ const xpraWindowMetadata = "title,icon-title,pid,iconic,size-constraints,class-i
 // while one of the VM's windows is in front, and the bridge also carries
 // files the guest copies.
 // xpraClientEnv is what the Xpra client's environment adds on goos at
-// the window scale.
-func xpraClientEnv(goos string, scale float64) []string {
+// the window scale, with drop enabling file transfer.
+func xpraClientEnv(goos string, scale float64, drop bool) []string {
 	var env []string
 	if goos == "windows" {
 		env = append(env, "XPRA_METADATA_SUPPORTED="+xpraWindowMetadata)
@@ -665,6 +665,11 @@ func xpraClientEnv(goos string, scale float64) []string {
 		// for a dragged selection, and the server paces updates by them.
 		// Bilinear, which other windows get already, took about 30.
 		env = append(env, "XPRA_SCALING_FILTER=bilinear")
+	}
+	if goos == "darwin" && !drop {
+		// without file transfer, the 6.5 macOS menu fails while building
+		// its Server menu on an attribute only file transfer sets
+		env = append(env, "XPRA_SHOW_UPLOAD_MENU=0")
 	}
 	return env
 }
@@ -721,13 +726,8 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 		args = append(args, "--opengl=no")
 	}
 	c := exec.Command(client, args...)
-	if env := xpraClientEnv(runtime.GOOS, att.Scale); len(env) > 0 {
+	if env := xpraClientEnv(runtime.GOOS, att.Scale, att.Drop); len(env) > 0 {
 		c.Env = append(os.Environ(), env...)
-	}
-	if runtime.GOOS == "darwin" && !att.Drop {
-		// without file transfer, the 6.5 macOS menu fails while building
-		// its Server menu on an attribute only file transfer sets
-		c.Env = append(os.Environ(), "XPRA_SHOW_UPLOAD_MENU=0")
 	}
 	logPath := filepath.Join(filepath.Dir(att.PasswordFile), "client.log")
 	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {

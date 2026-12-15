@@ -175,7 +175,7 @@ func CmdDaemon(args []string) int {
 		}
 		return 0
 	case "install":
-		if err := daemon.ServiceInstall(p); err != nil {
+		if err := installDaemon(p, 180*time.Second, 60*time.Second); err != nil {
 			return fatalf("%v", err)
 		}
 		fmt.Println("service installed and started")
@@ -269,6 +269,53 @@ func printDaemonQEMU(st map[string]any) {
 	}
 }
 
+// handoffDaemon asks a running daemon to shut down while marking its VMs
+// for restore, and waits until its socket stops answering so the next
+// daemon does not lose the singleton flock race.
+func handoffDaemon(p *paths.Paths, timeout time.Duration) error {
+	c := daemon.NewClient(p)
+	if !c.Healthy() {
+		return nil
+	}
+	if err := c.Post("/v1/shutdown?restore=1", nil, nil); err != nil {
+		return fmt.Errorf("shutdown: %v", err)
+	}
+	deadline := time.Now().Add(timeout)
+	tick := 0
+	for c.Healthy() {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("old daemon is still running after %s; refusing to start a second one", timeout.Round(time.Second))
+		}
+		tick++
+		if tick%50 == 0 {
+			fmt.Printf("  waiting for old daemon to stop (%ds)\n", tick/5)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return nil
+}
+
+// installDaemon hands off any autospawned daemon before installing the
+// login service, then waits for the service's daemon to answer.
+func installDaemon(p *paths.Paths, handoffTimeout, readyTimeout time.Duration) error {
+	os.Remove(p.DaemonStopMark())
+	if err := handoffDaemon(p, handoffTimeout); err != nil {
+		return err
+	}
+	if err := daemon.ServiceInstall(p); err != nil {
+		return err
+	}
+	c := daemon.NewClient(p)
+	deadline := time.Now().Add(readyTimeout)
+	for time.Now().Before(deadline) {
+		if c.Healthy() && c.Ready() {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return fmt.Errorf("service installed, but the daemon did not become ready within %s; check the service status and %s", readyTimeout.Round(time.Second), p.DaemonLog())
+}
+
 // restartDaemon stops the daemon so that the next one restores its running
 // VMs, starts the next one, and returns the user VMs it will restore.
 func restartDaemon(p *paths.Paths) ([]string, int) {
@@ -280,17 +327,8 @@ func restartDaemon(p *paths.Paths) ([]string, int) {
 		if restore, err = runningUserVMs(c); err != nil {
 			return nil, fatalf("list vms: %v", err)
 		}
-		if err := c.Post("/v1/shutdown?restore=1", nil, nil); err != nil {
-			return nil, fatalf("shutdown: %v", err)
-		}
-		for i := 0; i < 900 && c.Healthy(); i++ {
-			if i > 0 && i%50 == 0 {
-				fmt.Printf("  waiting for old daemon to stop (%ds)\n", i/5)
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		if c.Healthy() {
-			return nil, fatalf("old daemon is still running after 180s; refusing to start a second one")
+		if err := handoffDaemon(p, 180*time.Second); err != nil {
+			return nil, fatalf("%v", err)
 		}
 	}
 	if _, err := daemon.Ensure(p); err != nil {

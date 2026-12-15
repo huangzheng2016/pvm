@@ -688,3 +688,102 @@ func TestAppGPUScriptTigerVNCVersion(t *testing.T) {
 		}
 	}
 }
+
+// The server script installs gnome-keyring and python3-gi when --keyring
+// is not off and either is missing, and stops with an error when it cannot.
+func TestAppKeyringDependencies(t *testing.T) {
+	server := appServerScript("skip", "host", false)
+	for _, want := range []string{
+		`command -v gnome-keyring-daemon`,
+		`python3 -c 'import gi'`,
+		`install -y --no-install-recommends gnome-keyring python3-gi`,
+		`and pvm could not install them`,
+	} {
+		if !strings.Contains(server, want) {
+			t.Errorf("server script lacks %q", want)
+		}
+	}
+	if strings.Contains(appServerScript("skip", "off", false), `if [ "$keyring" != off ] && command -v gnome-keyring-daemon`) {
+		t.Error("server script still skips the keyring silently when gnome-keyring-daemon is missing")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
+	for _, tc := range []struct {
+		name                 string
+		mode                 string
+		haveDaemon, haveGI   bool
+		haveApt, aptSucceeds bool
+		wantCode             int
+		wantApt, wantUnlock  bool
+		wantErr              string
+	}{
+		{name: "off", mode: "off", wantCode: 0},
+		{name: "installed", mode: "host", haveDaemon: true, haveGI: true, wantCode: 0, wantUnlock: true},
+		{name: "installs both", mode: "host", haveApt: true, aptSucceeds: true, wantCode: 0, wantApt: true, wantUnlock: true},
+		{name: "installs missing gi", mode: "host", haveDaemon: true, haveApt: true, aptSucceeds: true, wantCode: 0, wantApt: true, wantUnlock: true},
+		{name: "no apt", mode: "host", haveApt: false, wantCode: 1, wantErr: "needs gnome-keyring and python3-gi"},
+		{name: "apt fails", mode: "host", haveApt: true, aptSucceeds: false, wantCode: 1, wantApt: true, wantErr: "could not install them"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			state := filepath.Join(bin, "state")
+			log := filepath.Join(bin, "log")
+			dFlag, gFlag := "0", "0"
+			if tc.haveDaemon {
+				dFlag = "1"
+				writeScript(t, filepath.Join(bin, "gnome-keyring-daemon"), "exit 0")
+			}
+			if tc.haveGI {
+				gFlag = "1"
+			}
+			os.WriteFile(state, []byte(dFlag+" "+gFlag+"\n"), 0o600)
+			writeScript(t, filepath.Join(bin, "python3"), `if [ "$1" = "-c" ]; then [ "$(cut -d' ' -f2 "`+state+`")" = 1 ]; exit $?; fi
+echo "unlock $2" >> "`+log+`"`)
+			if tc.haveApt {
+				aptBody := `echo "apt $*" >> "` + log + `"`
+				if tc.aptSucceeds {
+					aptBody += `
+for arg in "$@"; do
+  if [ "$arg" = "install" ]; then
+    printf '1 1\n' > "` + state + `"
+    cat > "` + filepath.Join(bin, "gnome-keyring-daemon") + `" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+    chmod 755 "` + filepath.Join(bin, "gnome-keyring-daemon") + `"
+  fi
+done`
+				} else {
+					aptBody += "\nexit 1"
+				}
+				writeScript(t, filepath.Join(bin, "apt-get"), aptBody)
+				writeScript(t, filepath.Join(bin, "sudo"), `while [ "$1" = "-n" ] || [ "$1" = "env" ] || [ "${1#*=}" != "$1" ]; do shift; done; exec "$@"`)
+			}
+			d := t.TempDir()
+			os.WriteFile(filepath.Join(d, "keyring.py"), []byte("# stub\n"), 0o600)
+			cmd := exec.Command(sh, "-c", "set -e\nd="+shellQuote(d)+"\nkeyring="+shellQuote(tc.mode)+"\nkeyring_pw=pw\n"+appKeyringScript())
+			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin")
+			out, err := cmd.CombinedOutput()
+			code := 0
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+			if code != tc.wantCode {
+				t.Fatalf("exit = %d, want %d; output:\n%s", code, tc.wantCode, out)
+			}
+			logged, _ := os.ReadFile(log)
+			gotApt := strings.Contains(string(logged), "apt ")
+			gotUnlock := strings.Contains(string(logged), "unlock ")
+			if gotApt != tc.wantApt || gotUnlock != tc.wantUnlock {
+				t.Errorf("apt=%v (want %v), unlock=%v (want %v); log=%q", gotApt, tc.wantApt, gotUnlock, tc.wantUnlock, logged)
+			}
+			if tc.wantErr != "" && !strings.Contains(string(out), tc.wantErr) {
+				t.Errorf("output %q lacks %q", out, tc.wantErr)
+			}
+		})
+	}
+}

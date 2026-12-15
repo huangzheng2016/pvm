@@ -5,7 +5,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-LICENSE_NAMES = ("LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "COPYING.txt", "NOTICE")
+LICENSE_NAMES = (
+    "LICENSE", "LICENSE.txt", "LICENSE.md", "LICENSE-MIT", "LICENSE-APACHE", "LICENSE.BSD",
+    "LICENCE", "LICENCE.txt", "LICENCE.md", "COPYING", "COPYING.txt", "COPYING.md", "NOTICE",
+)
 
 BUNDLED = [
     (

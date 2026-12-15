@@ -8,7 +8,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"unicode"
 )
 
 // Files copied through the clipboard, either way, go as a tar of folders
@@ -24,9 +26,13 @@ var winReserved = map[string]bool{"CON": true, "PRN": true, "AUX": true, "NUL": 
 	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true, "LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true}
 
 // clipFileName checks a name from the VM's tar and returns it cleaned, or
-// "" when it could leave the folder or is not a valid Windows name.
+// "" when it could leave the folder or is not a valid name on this host.
 func clipFileName(name string) string {
-	if strings.ContainsAny(name, `\:`) {
+	return clipFileNameFor(runtime.GOOS, name)
+}
+
+func clipFileNameFor(goos, name string) string {
+	if goos == "windows" && strings.ContainsAny(name, `\:`) {
 		return ""
 	}
 	p := path.Clean(strings.TrimPrefix(name, "./"))
@@ -34,17 +40,22 @@ func clipFileName(name string) string {
 		return ""
 	}
 	for _, c := range strings.Split(p, "/") {
-		if c == "" || c == "." || c == ".." || strings.ContainsAny(c, `<>"|?*`) || strings.HasSuffix(c, ".") || strings.HasSuffix(c, " ") {
+		if c == "" || c == "." || c == ".." {
 			return ""
 		}
 		for _, r := range c {
-			if r < 32 {
+			if unicode.IsControl(r) {
 				return ""
 			}
 		}
-		stem, _, _ := strings.Cut(c, ".")
-		if winReserved[strings.ToUpper(stem)] {
-			return ""
+		if goos == "windows" {
+			if strings.ContainsAny(c, `<>"|?*`) || strings.HasSuffix(c, ".") || strings.HasSuffix(c, " ") {
+				return ""
+			}
+			stem, _, _ := strings.Cut(c, ".")
+			if winReserved[strings.ToUpper(stem)] {
+				return ""
+			}
 		}
 	}
 	return p

@@ -92,6 +92,15 @@ mkdir -p "$DEST"
 install -m 0755 pvm-exit "$DEST/pvm-exit.new"
 mv -f "$DEST/pvm-exit.new" "$DEST/pvm-exit"
 echo "installed $DEST/pvm-exit ($TAG)"
+if [ "$(id -u)" != 0 ]; then
+  chmod 0755 "$HOME/.local" "$HOME/.local/bin" 2>/dev/null || true
+  case ":$PATH:" in
+    *:"$DEST":*) ;;
+    *)
+      echo "add to PATH for this session: export PATH=\"$DEST:\$PATH\""
+      echo "to add it permanently, run: echo 'export PATH=\"$DEST:\$PATH\"' >> ~/.bashrc  (use ~/.profile instead for login shells)" ;;
+  esac
+fi
 cd /
 # shellcheck disable=SC2086
-exec "$DEST/pvm-exit" $INIT "$@"
+"$DEST/pvm-exit" $INIT "$@"

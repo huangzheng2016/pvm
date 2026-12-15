@@ -2,10 +2,14 @@ package cli
 
 import (
 	"encoding/base64"
+	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseDeployProbe(t *testing.T) {
@@ -110,6 +114,12 @@ func TestDeployScript(t *testing.T) {
 		{"user mode", true, "", false, true, false,
 			[]string{`mkdir -p "$HOME/.local/bin"`, `"$HOME/.local/bin/pvm-exit" init --user`, `*'"service":"active"'*) "$HOME/.local/bin/pvm-exit" init --user ;;`},
 			[]string{"S ", "sudo", "/usr/local/bin"}},
+		{"user mode with system binary on PATH", false, "/usr/local/bin/pvm-exit", false, true, false,
+			[]string{`install -m 0755 '/usr/local/bin/pvm-exit' "$HOME/.local/bin/pvm-exit"`, `"$HOME/.local/bin/pvm-exit" init --user`, `"$HOME/.local/bin/pvm-exit" invite 'dev1'`},
+			[]string{"S ", "sudo", "--packaged", "'/usr/local/bin/pvm-exit' init"}},
+		{"user mode with .deb binary", false, "/usr/bin/pvm-exit", false, true, false,
+			[]string{`"$HOME/.local/bin/pvm-exit" init --user`},
+			[]string{"--packaged", "'/usr/bin/pvm-exit' init"}},
 	}
 	for _, c := range cases {
 		s := deployScript(c.uploaded, c.installed, c.sudo, c.user, c.migrate, "vps.example.com", "dev1")
@@ -128,6 +138,59 @@ func TestDeployScript(t *testing.T) {
 				t.Errorf("%s: sh -n: %v %s", c.name, err, out)
 			}
 		}
+	}
+}
+
+func TestResolvePublicEndpoint(t *testing.T) {
+	old := sshConfigQuery
+	t.Cleanup(func() { sshConfigQuery = old })
+	called := false
+	sshConfigQuery = func(target string, opts []string) (string, error) {
+		called = true
+		if target != "my-vps" || strings.Join(opts, " ") != "-p 2222" {
+			t.Fatalf("ssh -G args: %q %v", target, opts)
+		}
+		return "user root\nhostname vps.example.com\nport 2222\n", nil
+	}
+	if got, err := resolvePublicEndpoint("pub.example.com", "my-vps", []string{"-p", "2222"}); err != nil || got != "pub.example.com" || called {
+		t.Fatalf("explicit endpoint: %q %v called=%v", got, err, called)
+	}
+	if got, err := resolvePublicEndpoint("", "my-vps", []string{"-p", "2222"}); err != nil || got != "vps.example.com" || !called {
+		t.Fatalf("ssh -G endpoint: %q %v", got, err)
+	}
+	if got := parseSSHConfigHostname("HostName \"2001:db8::7\"\n"); got != "2001:db8::7" {
+		t.Fatalf("IPv6 hostname = %q", got)
+	}
+	sshConfigQuery = func(string, []string) (string, error) { return "user root\n", nil }
+	if _, err := resolvePublicEndpoint("", "my-vps", nil); err == nil || !strings.Contains(err.Error(), "--public-endpoint") {
+		t.Fatalf("missing hostname must suggest --public-endpoint: %v", err)
+	}
+	sshConfigQuery = func(string, []string) (string, error) { return "", errors.New("ssh not found") }
+	if _, err := resolvePublicEndpoint("", "my-vps", nil); err == nil || !strings.Contains(err.Error(), "--public-endpoint") {
+		t.Fatalf("ssh -G failure must suggest --public-endpoint: %v", err)
+	}
+}
+
+func TestInviteScriptPrefersUserInstallForNonRoot(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("non-root POSIX shell test")
+	}
+	log := fakeSSH(t, false)
+	home := os.Getenv("HOME")
+	userBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(userBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(userBin, "pvm-exit"), []byte("#!/bin/sh\necho \"user-pvm-exit $*\" >> "+log+"\necho "+testInvite+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := remoteInvite("dev@vps.example.com", nil, inviteScript("laptop", time.Minute, "vps.example.com:18443", "my-exit"))
+	if err != nil || inv != testInvite {
+		t.Fatalf("remoteInvite: %q %v", inv, err)
+	}
+	b, _ := os.ReadFile(log)
+	if !strings.Contains(string(b), "\nuser-pvm-exit invite laptop") || strings.Contains(string(b), "\npvm-exit invite") {
+		t.Fatalf("expected user install without sudo, calls:\n%s", b)
 	}
 }
 

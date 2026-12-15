@@ -85,20 +85,44 @@ func cwdWorkspace(p *paths.Paths) (*workspace.Workspace, string) {
 	if err != nil {
 		return nil, ""
 	}
+	if best, rel := bestWorkspace(all, cwd, func(s string) string { return s }); best != nil {
+		return best, rel
+	}
+	// Symlinked directories (such as /tmp on macOS) differ lexically from
+	// their real paths; resolve both sides when the fast path missed.
+	realCwd, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return nil, ""
+	}
+	return bestWorkspace(all, realCwd, func(s string) string {
+		real, err := filepath.EvalSymlinks(s)
+		if err != nil {
+			return ""
+		}
+		return real
+	})
+}
+
+// bestWorkspace runs the exact-case pass before the case-folding pass so
+// case-sensitive filesystems never confuse Web with web; Windows and
+// default macOS volumes also accept case-insensitive paths when nothing
+// matches exactly.
+func bestWorkspace(all []*workspace.Workspace, cwd string, rootOf func(string) string) (*workspace.Workspace, string) {
 	var best *workspace.Workspace
 	bestRel := ""
 	bestLen := -1
-	// Exact case first so case-sensitive filesystems never confuse Web with
-	// web; Windows and default macOS volumes also accept case-insensitive
-	// paths when nothing matches exactly.
 	for _, fold := range []bool{false, runtime.GOOS != "linux"} {
 		for _, ws := range all {
-			rel, ok := relInside(ws.HostPath, cwd, fold)
+			root := rootOf(ws.HostPath)
+			if root == "" {
+				continue
+			}
+			rel, ok := relInside(root, cwd, fold)
 			if !ok {
 				continue
 			}
-			if len(ws.HostPath) > bestLen {
-				best, bestRel, bestLen = ws, rel, len(ws.HostPath)
+			if len(root) > bestLen {
+				best, bestRel, bestLen = ws, rel, len(root)
 			}
 		}
 		if best != nil || !fold {

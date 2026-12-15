@@ -81,7 +81,12 @@ case "$S/$M" in
 esac
 
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
-mkdir -p "$INSTALL_DIR"
+if [ "$INSTALL_DIR" = "$HOME/.local/bin" ]; then
+  mkdir -p "$HOME/.local/bin"
+  chmod 0755 "$HOME/.local" "$HOME/.local/bin"
+else
+  mkdir -p "$INSTALL_DIR"
+fi
 INSTALL_DIR=$(cd "$INSTALL_DIR" && pwd)
 # Staging on the destination filesystem makes the final rename atomic.
 LOCK_DIR="$INSTALL_DIR/.pvm-install.lock"
@@ -152,7 +157,20 @@ COMMITTED=1
 echo "installed: $INSTALL_DIR/$BIN_NAME"
 case ":$PATH:" in
   *:"$INSTALL_DIR":*) ;;
-  *) echo "add to PATH: export PATH=\"$INSTALL_DIR:\$PATH\"" ;;
+  *)
+    echo "add to PATH for this session: export PATH=\"$INSTALL_DIR:\$PATH\""
+    case "${SHELL:-}" in
+      */zsh)
+        echo "to add it permanently, run: echo 'export PATH=\"$INSTALL_DIR:\$PATH\"' >> ~/.zshrc" ;;
+      */bash)
+        if [ "$S" = Linux ]; then
+          echo "to add it permanently, run: echo 'export PATH=\"$INSTALL_DIR:\$PATH\"' >> ~/.bashrc  (use ~/.profile instead for login shells)"
+        else
+          echo "to add it permanently, run: echo 'export PATH=\"$INSTALL_DIR:\$PATH\"' >> ~/.profile"
+        fi ;;
+      *)
+        echo "to add it permanently, add $INSTALL_DIR to PATH in your shell startup file (e.g. ~/.profile or ~/.zshrc)" ;;
+    esac ;;
 esac
 
 # pvm itself is installed now; a failed QEMU setup leaves it in place.

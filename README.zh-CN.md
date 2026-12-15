@@ -13,7 +13,8 @@
 - **虚拟机里的程序作为宿主机窗口。** `pvm app dev1 -- gedit` 把一个程序作为独立窗口显示在桌面上；它的 cookie、指纹和流量都留在虚拟机里。
 - **把项目目录带进虚拟机。** 挂载目录、两边各保留一份同步，或上传一次再下载结果。
 - **适合脚本和 agent。** `--json` 输出、`pvm capabilities`、`pvm job`，以及只读的 `pvm dashboard`。
-- **Windows 无需管理员权限。** 一个安装包装好 pvm 和 Xpra 客户端；之后由 `pvm qemu install` 设置 QEMU。
+- **覆盖 macOS、Linux 与 Windows 的 PVM Desktop。** 在三个桌面平台上都能用原生窗口管理虚拟机、应用、工作区和出口。
+- **Windows 无需管理员权限。** 一个安装包装好 pvm、PVM Desktop 应用和 Xpra 客户端；之后由 PVM Desktop 或 `pvm qemu install` 设置 QEMU。
 
 ## 路线图
 
@@ -40,20 +41,22 @@ pvm 支持 arm64 的 macOS、amd64 的 Linux 和 amd64 的 Windows。
 
 1. 从 [Releases](../../releases) 下载 `pvm_windows_amd64_setup.exe` 或 `pvm_windows_amd64_setup.msi`。如需先校验：`gh attestation verify pvm_windows_amd64_setup.exe --repo huangzheng2016/pvm`。
 2. 运行安装包，不需要管理员权限。
-3. 打开新的终端运行 `pvm qemu install`。
+3. 从开始菜单打开 **PVM Desktop**，在里面设置 QEMU；或打开新的终端运行 `pvm qemu install`。
 
-两种安装包都会把 `pvm.exe` 放到 `%LOCALAPPDATA%\pvm`，把该目录加入用户 `PATH`，并安装 Xpra 客户端。安装包不带 QEMU，两种来源见 [QEMU](#qemu)。pvm 数据目录是 `%USERPROFILE%\.pvm`，或 `PVM_HOME`。
+两种安装包都会把 `pvm.exe` 和 `pvm-desktop.exe` 放到 `%LOCALAPPDATA%\pvm`，把该目录加入用户 `PATH`，添加开始菜单快捷方式，并安装 Xpra 客户端。安装包不带 QEMU，两种来源见 [QEMU](#qemu)。pvm 数据目录是 `%USERPROFILE%\.pvm`，或 `PVM_HOME`。
 
 - 一台机器只用一种安装包：两者都会拒绝覆盖另一种。要换用另一种，先在“设置 > 应用”里卸载。
+- `pvm upgrade` 只更新 `pvm.exe`。更新 PVM Desktop 需要运行新的安装包。
 - 卸载会保留 `~/.pvm` 下的虚拟机、密钥、配置和 QEMU 构建。构建在 `~/.pvm\runtime\qemu\builds`，不再需要时自行删除。
-- pvm v1.4.0 起不再使用 v1.3.x 及其安装包自带的 QEMU。升级后请用 `pvm qemu install` 设置 QEMU，并用 `pvm qemu gc` 删除旧目录。
+- pvm v1.4.0 起不再使用 v1.3.x 及其安装包自带的 QEMU。升级后请在 PVM Desktop 里或用 `pvm qemu install` 设置 QEMU，并用 `pvm qemu gc` 删除旧目录。
 
 <details>
 <summary>关于 Windows 安装包的更多说明</summary>
 
-- 正在使用的文件无法替换。交互式安装会提示停止 daemon（运行中的虚拟机也会停止）；静默安装（`/S`、`msiexec /qn`）会直接拒绝，请先运行 `pvm daemon stop`。
+- 正在使用的文件无法替换。交互式安装会提示关闭 PVM Desktop 并停止 daemon（运行中的虚拟机也会停止）；静默安装（`/S`、`msiexec /qn`）会直接拒绝，请先关闭 PVM Desktop 并运行 `pvm daemon stop`。
 - 静默安装 MSI：`msiexec /i pvm_windows_amd64_setup.msi /qn`。传入 `PVMHOME=D:\pvm-home` 可指定数据目录，升级和卸载会沿用它。
-- 卸载会移除 pvm、Xpra 客户端和 `PATH` 条目。
+- `.exe` 安装包的最后一页提供“打开 PVM Desktop”；MSI 没有这一页。
+- 卸载会移除 pvm、PVM Desktop 及其快捷方式和“登录时打开”设置、Xpra 客户端和 `PATH` 条目。
 
 已知限制：
 
@@ -178,7 +181,19 @@ pvm workspace pull web
 
 上传会跳过 `.gitignore` 匹配的路径和 `node_modules`，`.pvmignore` 可追加规则。pvm 拒绝共享主目录、文件系统根目录、它自己的数据目录，以及含 `.ssh`、`.aws`、`.env` 等凭据的目录（`pvm mount --allow-sensitive` 可覆盖）。`pvm workspace rm` 从不删除宿主机文件。
 
-**可以省略虚拟机名。** 在工作区目录里，`pvm ssh`、`pvm exec`、`pvm app` 和 `pvm map` 使用该工作区的虚拟机，其中 `pvm ssh` 和 `pvm app` 会从对应目录开始。在别处则使用 `pvm default dev1` 设置的虚拟机，没有设置就用唯一的那台。在终端里，虚拟机没启动时 pvm 会先问你。
+**可以省略虚拟机名。** 在工作区目录里，`pvm ssh`、`pvm exec`、`pvm app` 和 `pvm map` 使用该工作区的虚拟机，其中 `pvm ssh`、`pvm app` 以及非 Windows SFTP 工作区下的 `pvm exec` 会从对应目录开始；macOS 的 `/tmp` 等符号链接也会解析到同一工作区。在别处则使用 `pvm default dev1` 设置的虚拟机，没有设置就用唯一的那台。在终端里，虚拟机没启动时 pvm 会先问你。
+
+### PVM Desktop
+
+覆盖 **macOS**、**Linux** 和 **Windows**（原生后端）的常用操作图形窗口。可安装 `pvm_desktop_darwin_arm64.dmg`（`PVM Desktop.app`，内含同版本 `pvm` 命令行）、`pvm_desktop_linux_amd64.deb` / `.tar.gz` 或 Windows 安装包。
+
+- **应用**：所有虚拟机的图形程序放在一起，有收藏、最近使用和搜索；虚拟机没开会先启动。可一键在桌面或应用菜单（开始菜单、`Applications` 或 `~/.local/share/applications`）创建快捷方式直接打开应用或桌面。
+- **虚拟机**：状态和启动阶段；启动、停止、删除、调整大小；打开终端、应用或文件管理器。每台虚拟机有自己的详情页，包括快照、端口映射、挂载、已装程序和 QEMU 构建。
+- **创建**：新建虚拟机，设置大小、出口、应用设置和预装的应用。
+- **出口**：出口和默认出口；每个出口的连接信息、测试、时区和语言、IP 漂移保护，以及给其他设备用的 WireGuard 配置；导入 Clash 或 Mihomo 配置；编辑路由规则，并查看虚拟机访问某个域名时走哪条路。
+- **工作区**、**QEMU**、**诊断**（`pvm doctor`、`pvm check`、`pvm audit` 和去除敏感信息的诊断包）和**设置**（界面语言、浅色或深色、默认虚拟机、登录时启动和更新提示）。
+
+每个改动都以参数数组运行 `pvm` 命令行，所以应用做不了命令行做不了的事。从访达、程序坞或桌面菜单启动时，它会恢复登录 shell 的 `PATH`，依次在应用同目录、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 和 `PATH` 中查找 `pvm`（可用 `PVM_BINARY` 指定）。窗口使用系统自带的 WebView：macOS 为 WKWebView，Linux 为 WebKitGTK 4.1/4.0，Windows 为 Microsoft Edge WebView2。
 
 ### 按负载调度与登录时启动
 
@@ -244,7 +259,7 @@ SSH 已经验证了 VPS 的身份，所以证书指纹随一次性邀请串一�
 sudo pvm-exit invite laptop        # 输出：pvm exit add my-exit --invite pvmx1:...
 ```
 
-能经 SSH 连到 VPS 的宿主机上，`pvm exit invite my-exit laptop` 会在 VPS 上生成邀请串，并打印给另一台电脑用的 `pvm exit add` 命令；它记得 `pvm exit deploy` 用过的 SSH 地址，否则第一次用 `--ssh root@vps.example.com` 指定；`--ttl` 设置有效期（最长 24 小时）。
+能经 SSH 连到 VPS 的宿主机上，`pvm exit invite my-exit laptop` 会在 VPS 上生成邀请串，并打印给另一台电脑用的 `pvm exit add` 命令；它记得 `pvm exit deploy` 用过的 SSH 地址，否则第一次用 `--ssh root@vps.example.com` 指定；`--ttl` 设置有效期（最长 24 小时）。PVM Desktop 在 pvm-exit 出口页面的"生成邀请"里提供同样的功能。
 
 邀请串只能用一次，15 分钟后过期。它给宿主机发放一个独立的 token，只能注册 peer，不能管理服务器；用 `pvm-exit token ls` 和 `pvm-exit token rm <id>` 查看和吊销；`pvm exit rm` 在本机 token 不再有 peer 时也会吊销它。用 pvm v1.3.x 或更早版本的 `pvm exit-agent install` 部署的 VPS，用 `pvm-exit init --migrate`（或 `pvm exit deploy ... --migrate`）迁移，token、指纹和 peer 都保留。pvm v1.4.0 已没有 `pvm exit-agent`，所以要先迁移这样的 VPS，再升级它上面的 pvm。详见 [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh)。
 
@@ -259,7 +274,7 @@ ufw route allow in on pvmexit1 out on eth0
 
 ## 升级
 
-`pvm upgrade` 校验新版本，检查它能否使用你当前的 QEMU，保存恢复点，替换二进制，重启 daemon，并启动之前在运行的虚拟机。它从不改动 QEMU。`pvm upgrade --rollback` 可回退；加 `--no-backup` 则不保留旧二进制，也就无法回退。
+`pvm upgrade` 校验新版本，检查它能否使用你当前的 QEMU，保存恢复点，替换二进制，重启 daemon，并启动之前在运行的虚拟机。它从不改动 QEMU 或 PVM Desktop。`pvm upgrade --rollback` 可回退；加 `--no-backup` 则不保留旧二进制，也就无法回退。
 
 自动检查更新默认关闭；在 `~/.pvm/config.yaml` 里设置 `update_check: true` 开启。
 
@@ -280,6 +295,7 @@ go test ./...
 ```
 
 - Windows 上先安装 Git for Windows、Go 和 garble，然后在 PowerShell 里运行 `.\script\build.ps1`，它会生成 `pvm.exe`。
+- `./script/build-desktop.sh` 为当前宿主系统（或 `PVM_DESKTOP_TARGET=darwin|linux|windows`）把 PVM Desktop 构建到 `dist/desktop/`，需要 Node.js 24（Linux 另需 GTK/WebKitGTK 开发包）；`script/desktop/package-darwin.sh` 和 `script/desktop/package-linux.sh` 分别组装 DMG 与 `.deb`。`cmd/pvm-desktop` 由 `desktop` build tag 隔离，普通 `go build ./...` 和 `go test ./...` 不需要 Node.js 或图形开发包。
 - 不要在 Windows 上运行全量 `go test ./...`：测试套件按 Unix 编写，许多测试会因无关原因失败。请只运行相关的定向测试（如 `go test ./internal/qemu -run Accel`），全量测试放在 Linux、macOS 或 WSL2 上。
 - 任何构建都不包含 QEMU。CI 会对照 pvm-qemu 的发布和构建证明核对固定的构建。
 

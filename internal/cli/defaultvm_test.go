@@ -317,6 +317,60 @@ func TestResolveVM(t *testing.T) {
 	})
 }
 
+func TestResolveVMSymlinkWorkspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs privileges on Windows")
+	}
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real-proj")
+	if err := os.MkdirAll(filepath.Join(realRoot, "src", "api"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(base, "linked-proj")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("workspace on real path, cwd through symlink", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1", "dev2")
+		saveWorkspace(t, p, "proj", "dev1", realRoot)
+		t.Chdir(filepath.Join(linkRoot, "src", "api"))
+		name, ws, rel, err := resolveVM(c, p, "")
+		if err != nil || name != "dev1" || ws == nil || ws.ID != "proj" || rel != "src/api" {
+			t.Fatalf("got %q %v %q %v", name, ws, rel, err)
+		}
+	})
+	t.Run("workspace on symlink, cwd on real path", func(t *testing.T) {
+		p, c := fakeVMDaemon(t, "dev1", "dev2")
+		saveWorkspace(t, p, "proj", "dev2", linkRoot)
+		t.Chdir(filepath.Join(realRoot, "src"))
+		name, ws, rel, err := resolveVM(c, p, "")
+		if err != nil || name != "dev2" || ws == nil || ws.ID != "proj" || rel != "src" {
+			t.Fatalf("got %q %v %q %v", name, ws, rel, err)
+		}
+	})
+	t.Run("macOS /tmp vs /private/tmp", func(t *testing.T) {
+		if runtime.GOOS != "darwin" {
+			t.Skip("macOS /tmp symlink")
+		}
+		dir, err := os.MkdirTemp("/tmp", "pvm-ws-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p, c := fakeVMDaemon(t, "dev1")
+		saveWorkspace(t, p, "tmpws", "dev1", dir)
+		t.Chdir(filepath.Join("/private"+dir, "sub"))
+		name, ws, rel, err := resolveVM(c, p, "")
+		if err != nil || name != "dev1" || ws == nil || ws.ID != "tmpws" || rel != "sub" {
+			t.Fatalf("got %q %v %q %v", name, ws, rel, err)
+		}
+	})
+}
+
 func TestSplitVMArg(t *testing.T) {
 	_, c := fakeVMDaemon(t, "dev1")
 	for _, tc := range []struct {

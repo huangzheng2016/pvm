@@ -13,6 +13,10 @@ import (
 
 const MaxExtraMounts = 13
 
+// DiskQueues is the boot disk's virtio-blk queue count on every host;
+// snapshots record it because migration needs the same device layout.
+const DiskQueues = 4
+
 type Mount struct {
 	Tag      string
 	HostPath string
@@ -247,14 +251,10 @@ func BuildArgs(t *Toolchain, c *VMConfig) ([]string, error) {
 		"-chardev", chardevSocketArg("ser0", c.SerialSock, c.ConsoleLog),
 		"-serial", "chardev:ser0",
 	)
-	if runtime.GOOS == "windows" {
-		args = append(args,
-			"-drive", fmt.Sprintf("file=%s,format=qcow2,if=none,id=bootdisk,cache=writeback,discard=unmap,detect-zeroes=unmap", keyval(c.DiskPath)),
-			"-device", "virtio-blk-pci,drive=bootdisk,num-queues=4",
-		)
-	} else {
-		args = append(args, "-drive", fmt.Sprintf("file=%s,format=qcow2,if=virtio,cache=writeback,discard=unmap,detect-zeroes=unmap", keyval(c.DiskPath)))
-	}
+	args = append(args,
+		"-drive", fmt.Sprintf("file=%s,format=qcow2,if=none,id=bootdisk,cache=writeback,discard=unmap,detect-zeroes=unmap", keyval(c.DiskPath)),
+		"-device", fmt.Sprintf("virtio-blk-pci,drive=bootdisk,num-queues=%d", DiskQueues),
+	)
 	args = append(args,
 		"-drive", fmt.Sprintf("file=%s,format=raw,if=virtio,readonly=on", keyval(c.SeedPath)),
 		"-object", rngObjectArg(),
