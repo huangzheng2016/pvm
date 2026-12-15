@@ -13,6 +13,7 @@ import (
 )
 
 func TestRouteRollbackDoesNotOverwriteConcurrentAdd(t *testing.T) {
+	needsShell(t)
 	s := newPushTestServer(t)
 	cl, err := s.Clusters.Ensure(1)
 	if err != nil {

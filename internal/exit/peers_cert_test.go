@@ -3,6 +3,7 @@ package exit
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -75,7 +76,8 @@ func TestPeerStoreAllocateAndPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	// Windows has no Unix permission bits
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("peers.json perm = %o, want 600", fi.Mode().Perm())
 	}
 }
@@ -113,7 +115,8 @@ func TestEnsureCertStableAndPinned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	// Windows has no Unix permission bits
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("key perm = %o, want 600", fi.Mode().Perm())
 	}
 }

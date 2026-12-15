@@ -20,6 +20,7 @@ import (
 
 func setupGatewayDeployTest(t *testing.T, content string) (*Server, string, string) {
 	t.Helper()
+	needsShell(t)
 	s := newPushTestServer(t)
 	cl, err := s.Clusters.Ensure(1)
 	if err != nil {
