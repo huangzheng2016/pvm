@@ -229,8 +229,8 @@ jobs:
             go-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-${{ env.GARBLE_VERSION }}-${{ hashFiles('go.sum') }}-
       - run: |
           printf '%s\n' "$UBUNTU_MIRROR" | sudo tee /etc/apt/apt-mirrors.txt
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends iproute2 nftables iputils-ping
+          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 install -y --no-install-recommends iproute2 nftables iputils-ping
       - run: python3 script/ci/netns.py
 
   vulnerabilities:
@@ -369,8 +369,8 @@ jobs:
           fi
           if [ '${{ matrix.out }}' = 'pvm_linux_amd64' ]; then
             printf '%s\n' "$UBUNTU_MIRROR" | sudo tee /etc/apt/apt-mirrors.txt
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends p7zip-full unzip nsis wixl
+            sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 install -y --no-install-recommends p7zip-full unzip nsis wixl
             ./script/windows/fetch-xpra-client.sh "$RUNNER_TEMP/win-xpra"
             ./script/windows/pack-setup.sh pvm.exe "$RUNNER_TEMP/win-xpra" pvm_windows_amd64_setup
             tar -czf pvm_windows_amd64.tar.gz pvm.exe

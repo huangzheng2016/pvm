@@ -338,7 +338,7 @@ func TestPrepareMountSlotsPreflightsAllSlots(t *testing.T) {
 
 func mountRollbackQMP(t *testing.T, reject bool) (*qemu.QMP, <-chan struct{}) {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "pvm-qmp-")
+	dir, err := os.MkdirTemp(shortTemp(), "pvm-qmp-")
 	if err != nil {
 		t.Fatal(err)
 	}
