@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/huangzheng2016/pvm/internal/netutil"
 	"gopkg.in/yaml.v3"
 )
 
@@ -41,7 +42,13 @@ func isLocalServer(host string) bool {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast()
+		// Mihomo dials from the gateway itself, outside the br0 forward
+		// rules; keep subscription nodes off the host LAN, slirp host and
+		// link-local metadata endpoints.
+		if v4 := ip.To4(); v4 != nil {
+			return netutil.IsBlockedEgressIP(v4)
+		}
+		return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsPrivate()
 	}
 	// Reject integer/hex IPv4 spellings like 2130706433 or 0x7f000001.
 	if !strings.Contains(h, ".") && !strings.Contains(h, ":") {

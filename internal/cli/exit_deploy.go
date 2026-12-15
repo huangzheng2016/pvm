@@ -133,6 +133,12 @@ func exitDeploy(args []string) int {
 		fs.Usage()
 		return 2
 	}
+	if !exit.ValidName(name) || exit.Reserved(name) {
+		return fatalf("invalid or reserved exit name %q (letters, digits, '_' or '-', starting with a letter; not direct, noexit or default)", name)
+	}
+	if strings.HasPrefix(*target, "-") || strings.ContainsAny(*target, "\r\n\x00") {
+		return fatalf("invalid --ssh target %q", *target)
+	}
 	if *binary != "" && *tag != "" {
 		return fatalf("pass --binary or --tag, not both")
 	}
@@ -159,7 +165,7 @@ func exitDeploy(args []string) int {
 	}
 
 	fmt.Printf("connecting to %s...\n", *target)
-	sess := exec.Command("ssh", append(append([]string{}, sshOpts...), "-T", *target, "sh -c "+shellQuoteArg(deployBootstrap))...)
+	sess := exec.Command("ssh", append(append([]string{}, sshOpts...), "-T", "--", *target, "sh -c "+shellQuoteArg(deployBootstrap))...)
 	sess.Stderr = os.Stderr
 	stdin, err := sess.StdinPipe()
 	if err != nil {

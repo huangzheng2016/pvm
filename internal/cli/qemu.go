@@ -70,13 +70,13 @@ func CmdQEMU(args []string) int {
 	if err != nil {
 		return usageErr(err)
 	}
-	yes := flags["y"] != "" || hasFlag(flags, "y") || hasFlag(flags, "yes")
+	yes := boolFlag(flags, "y") || boolFlag(flags, "yes")
 	switch sub {
 	case "ls", "list":
 		if err := knownFlags(flags, "json"); err != nil {
 			return usageErr(err)
 		}
-		return qemuList(p, hasFlag(flags, "json"))
+		return qemuList(p, boolFlag(flags, "json"))
 	case "install":
 		if err := knownFlags(flags, "file", "use", "unpinned", "y", "yes"); err != nil || len(pos) > 1 {
 			return usageErr(err)
@@ -85,7 +85,7 @@ func CmdQEMU(args []string) int {
 		if len(pos) == 1 {
 			tag = pos[0]
 		}
-		return qemuInstall(p, tag, flags["file"], hasFlag(flags, "use"), hasFlag(flags, "unpinned"), yes)
+		return qemuInstall(p, tag, flags["file"], boolFlag(flags, "use"), boolFlag(flags, "unpinned"), yes)
 	case "use":
 		if hasFlag(flags, "vm") {
 			if err := knownFlags(flags, "vm", "virgl", "no-virgl"); err != nil || len(pos) > 1 {
@@ -95,7 +95,7 @@ func CmdQEMU(args []string) int {
 			if len(pos) == 1 {
 				build = pos[0]
 			}
-			return qemuUseVM(p, flags["vm"], build, hasFlag(flags, "virgl"), hasFlag(flags, "no-virgl"))
+			return qemuUseVM(p, flags["vm"], build, boolFlag(flags, "virgl"), boolFlag(flags, "no-virgl"))
 		}
 		if err := knownFlags(flags, "y", "yes"); err != nil || len(pos) != 1 {
 			return usageErr(err)
@@ -112,7 +112,7 @@ func CmdQEMU(args []string) int {
 		if len(pos) == 1 {
 			id = pos[0]
 		}
-		return qemuCheck(p, id, hasFlag(flags, "read-only"))
+		return qemuCheck(p, id, boolFlag(flags, "read-only"))
 	case "rm", "remove":
 		if err := knownFlags(flags, "y", "yes"); err != nil || len(pos) != 1 {
 			return usageErr(err)
@@ -130,6 +130,18 @@ func CmdQEMU(args []string) int {
 func hasFlag(flags map[string]string, name string) bool {
 	_, ok := flags[name]
 	return ok
+}
+
+func boolFlag(flags map[string]string, name string) bool {
+	v, ok := flags[name]
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(v) {
+	case "false", "0", "no", "off":
+		return false
+	}
+	return true
 }
 
 func usageErr(err error) int {

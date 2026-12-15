@@ -27,7 +27,7 @@ func Remove(p *paths.Paths, id string, inUse func(dir string) bool, pinned func(
 		}
 		// A default whose files changed can go: that is how it is
 		// reinstalled. Any other default stays until another is picked.
-		if st.Default == id && (b.Source != SourceProject || checkTree(b.Dir) == nil) {
+		if st.Default == id && (b.Source != SourceProject || checkTree(b.Dir, nil, id) == nil) {
 			return fmt.Errorf("%s is the default; pick another first: pvm qemu use <build>|official", id)
 		}
 		if pinned != nil {

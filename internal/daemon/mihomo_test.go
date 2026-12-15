@@ -2,8 +2,11 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,10 +68,24 @@ func newMihomoFixture(t *testing.T) *mihomoFixture {
 		w.Write([]byte(f.body))
 	}))
 	t.Cleanup(srv.Close)
-	// the subscription client takes the default transport
-	old := http.DefaultTransport
-	http.DefaultTransport = srv.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = old })
+	old := downloadSubscription
+	hc := srv.Client()
+	downloadSubscription = func(ctx context.Context, link string) ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("status %s", resp.Status)
+		}
+		return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	}
+	t.Cleanup(func() { downloadSubscription = old })
 	f.link = srv.URL + "/api/v1/client/subscribe?token=YOUR_TOKEN"
 	return f
 }

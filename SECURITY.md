@@ -5,7 +5,7 @@ description: Review pvm's host, guest, image, credential, and network security b
 
 # pvm security: boundaries and verification
 
-`pvm security` prints this guide.
+`pvm security` prints this guide. A Chinese translation is in SECURITY.zh-CN.md in the repository.
 
 pvm provides local QEMU development VMs and configurable network routing. It does not guarantee anonymity, an undetectable VM, a new third-party application identity, or any service's account or risk-control outcome.
 
@@ -59,7 +59,7 @@ The Secret Service keyring of the app display is set per VM with `pvm app config
 
 - `off`, the default for new VMs: pvm leaves the keyring alone. The display has no login to unlock it, so apps that keep secrets there may ask for its password, and how those secrets are protected is up to the keyring the user sets up.
 - `host`: the VM's `login` keyring is encrypted with a random password that pvm keeps on the host, in `keyring.secret` in the VM's app directory under `~/.pvm`, and sends over SSH stdin to unlock the keyring before any app starts. The secrets in the VM, such as Claude Desktop's sign-in, are encrypted at rest. Anyone who can read the host's `~/.pvm` can read the password. While the keyring is unlocked, the VM user and root in the VM can read its secrets. pvm never replaces the password, and never changes a keyring that has a password pvm did not set: `pvm app` then refuses to start apps.
-- Before this setting, pvm kept an unencrypted `login` keyring with an empty password. A VM with no setting that still has it gets the `host` password the next time an app starts, which keeps its secrets.
+- Opting into `host` on a VM whose `login` keyring is still stored unencrypted (an empty password, as a passwordless desktop login creates) encrypts it with the `host` password so its existing secrets are kept. VMs without `--keyring host` are never changed.
 
 `pvm app install` runs an install script as root inside the VM through the guest agent:
 
@@ -115,7 +115,7 @@ Mihomo exits:
 - Mihomo exits (`pvm exit import`) run as an independent GPL-3.0 process inside the gateway VM under a locked-down systemd unit (`DynamicUser=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`) with a root-only config (`/etc/pvm/mihomo/<name>.yaml`, `0600`) and a loopback-only SOCKS5 listener.
 - Subscription credentials are stored `0600` on the host and pushed only to the gateway, never into dev VMs.
 - The node test (`pvm exit test` on a Mihomo exit, and the daemon's check every 30 minutes) writes a test config with the node credentials to the gateway's `/tmp` with mode `0600`; `pvm-gateway` moves it into a private directory, runs a short-lived core as `nobody` with one loopback SOCKS listener per node and a rule that rejects everything else, and deletes the core's files when the test ends. Its requests go to `www.gstatic.com` and `speed.cloudflare.com` through each node, and never carry VM traffic.
-- A subscription link (`pvm exit import --subscription`) holds the provider's token: pvm reads it from stdin or a file, never from its own command line, stores it alone in `~/.pvm/exits/sources/<name>.url` (`0600`), and shows only its host in output, errors and logs. The host downloads it directly over https, at import and on each update, so the provider sees the host's public address; the request names no pvm. An update never switches nodes on its own: a node of the chain that leaves the subscription stays with its old settings until the user picks another, and an update that fails or that the gateway's Mihomo refuses keeps the previous config.
+- A subscription link (`pvm exit import --subscription`) holds the provider's token: pass it on stdin (`-`) or with `--subscription-file` so it stays out of shell history and the process list. pvm stores it alone in `~/.pvm/exits/sources/<name>.url` (`0600`) and shows only its host in output, errors and logs. The host downloads it directly over https, at import and on each update, so the provider sees the host's public address; the request names no pvm. The host only dials subscription servers that resolve to public addresses (refusing loopback, private, link-local and reserved ranges across redirects and DNS lookups), and node entries pointing at private or reserved addresses are filtered on import. An update never switches nodes on its own: a node of the chain that leaves the subscription stays with its old settings until the user picks another, and an update that fails or that the gateway's Mihomo refuses keeps the previous config.
 - If the Mihomo listener is unreachable or the exit violates its `--ip-mode` drift baseline (or resolves to mainland China), `MarkForExit` fails closed and live relay connections are reset.
 
 DNS and IPv6:

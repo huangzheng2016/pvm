@@ -24,6 +24,8 @@ import (
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
+var downloadSubscription = proxyimport.Download
+
 func mihomoSourcePath(home, name string) string {
 	return filepath.Join(home, "exits", "sources", name+".yaml")
 }
@@ -179,11 +181,13 @@ func (s *Server) handleExitImport(w http.ResponseWriter, r *http.Request) {
 	var host string
 	var err error
 	if req.Subscription != "" {
+		// subscription downloads enforce public-IP dialing in proxyimport;
+		// tests substitute downloadSubscription for a loopback fixture.
 		if host, err = proxyimport.CheckLink(req.Subscription); err != nil {
 			writeErr(w, 400, err)
 			return
 		}
-		if raw, err = proxyimport.Download(r.Context(), req.Subscription); err != nil {
+		if raw, err = downloadSubscription(r.Context(), req.Subscription); err != nil {
 			writeErr(w, 502, err)
 			return
 		}
@@ -528,7 +532,7 @@ func (s *Server) refreshSubscription(ctx context.Context, e *exit.Entry) (subscr
 	if err != nil {
 		return res, errCode(409, "the subscription link of exit %s is missing; import it again: pvm exit import %s --subscription -", e.Name, e.Name)
 	}
-	raw, err := proxyimport.Download(ctx, strings.TrimSpace(string(link)))
+	raw, err := downloadSubscription(ctx, strings.TrimSpace(string(link)))
 	if err != nil {
 		return res, errCode(502, "%v", err)
 	}

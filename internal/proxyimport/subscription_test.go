@@ -71,6 +71,16 @@ func TestDownload(t *testing.T) {
 	}
 }
 
+func TestDialPublicSubscriptionRefusesPrivateTargets(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:443", "169.254.169.254:443", "10.0.2.2:443", "192.168.1.1:443", "[::1]:443", "localhost:443"} {
+		conn, err := dialPublicSubscription(context.Background(), "tcp", addr)
+		if err == nil {
+			conn.Close()
+			t.Fatalf("dialed private target %s", addr)
+		}
+	}
+}
+
 func nodes(names ...string) *Source {
 	src := &Source{Name: "sub"}
 	for _, n := range names {

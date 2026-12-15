@@ -843,6 +843,11 @@ func cmdUninstall(args []string) int {
 		return fail("removing the system service needs root (sudo pvm-exit uninstall)")
 	}
 	if _, err := os.Stat(unitPath); err != nil {
+		if mode == ModeSystem {
+			if _, pkgErr := os.Stat(PackagedUnitPath); pkgErr == nil {
+				return uninstallPackaged(d)
+			}
+		}
 		return fail("%s not found: nothing to uninstall", unitPath)
 	}
 	if err := run("systemctl", append(sctl, "disable", "--now", unitName)...); err != nil {
@@ -855,6 +860,22 @@ func cmdUninstall(args []string) int {
 		return fail("%v", err)
 	}
 	fmt.Printf("service removed; config %s and state %s were kept (they hold the admin token, certificate and peers)\n", d.Config, d.State)
+	return 0
+}
+
+// uninstallPackaged disables a .deb-installed service without deleting the
+// dpkg-owned unit file under /usr/lib/systemd/system.
+func uninstallPackaged(d Dirs) int {
+	if err := run("systemctl", "disable", "--now", unitName); err != nil {
+		return fail("%v", err)
+	}
+	if err := os.Remove(PackagedNATDropIn); err != nil && !os.IsNotExist(err) {
+		return fail("%v", err)
+	}
+	if err := run("systemctl", "daemon-reload"); err != nil {
+		return fail("%v", err)
+	}
+	fmt.Printf("service disabled; config %s and state %s were kept. The package owns %s: remove it with `sudo apt remove pvm-exit`\n", d.Config, d.State, PackagedUnitPath)
 	return 0
 }
 

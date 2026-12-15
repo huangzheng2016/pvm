@@ -248,15 +248,40 @@ func TestVerifyTree(t *testing.T) {
 func TestCheckTreeNoticesChanges(t *testing.T) {
 	tree := t.TempDir()
 	writeTree(t, tree, testTag)
-	if err := checkTree(tree); err != nil {
+	if err := checkTree(tree, nil, testTag); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(tree, "VERSION")
 	os.WriteFile(path, []byte("tampered\n"), 0o644)
 	future := time.Now().Add(time.Hour)
 	os.Chtimes(path, future, future)
-	if err := checkTree(tree); err == nil {
+	if err := checkTree(tree, nil, testTag); err == nil {
 		t.Fatal("a changed file passed the cached check")
+	}
+
+	origTree := t.TempDir()
+	writeTree(t, origTree, testTag)
+	origSum, err := treeSum(origTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := &Pins{Builds: map[string]PinBuild{testTag: {Hosts: map[string]PinHost{HostKey(): {TreeSHA256: origSum}}}}}
+	pinned := t.TempDir()
+	writeTree(t, pinned, testTag)
+	if err := checkTree(pinned, pins, testTag); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(pinned, "VERSION"), []byte("tampered\n"), 0o644)
+	sumsRaw, _ := os.ReadFile(filepath.Join(pinned, "SHA256SUMS"))
+	lines := strings.Split(strings.TrimSpace(string(sumsRaw)), "\n")
+	for i, ln := range lines {
+		if strings.HasSuffix(ln, "  VERSION") {
+			lines[i] = hexSum([]byte("tampered\n")) + "  VERSION"
+		}
+	}
+	os.WriteFile(filepath.Join(pinned, "SHA256SUMS"), []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+	if err := checkTree(pinned, pins, testTag); err == nil || !strings.Contains(err.Error(), "does not match this pvm's pin") {
+		t.Fatalf("rewritten SHA256SUMS passed pin check: %v", err)
 	}
 }
 

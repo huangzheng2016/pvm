@@ -968,7 +968,7 @@ func (s *Server) ensureAppServer(ctx context.Context, spec *vm.Spec, st *appStat
 	}
 	keyring, keyringPassword := st.Keyring, ""
 	if keyring == "" {
-		keyring = "auto"
+		keyring = "off"
 	}
 	if keyring != "off" {
 		if _, keyringPassword, err = s.appKeyringSecret(spec.Name); err != nil {
@@ -978,17 +978,6 @@ func (s *Server) ensureAppServer(ctx context.Context, spec *vm.Spec, st *appStat
 	out, err := s.guestRunInputCtx(ctx, spec, appServerScript(st.audioSilence(), keyring, spec.Virgl), appServerInput(secret, keyringPassword))
 	if err != nil {
 		return fmt.Errorf("start xpra server in %s: %v%s", spec.Name, err, indentOutput(out))
-	}
-	// the caller holds the app lock
-	if keyring == "auto" {
-		st.Keyring = "off"
-		if hasLine(out, "PVM_KEYRING=host") {
-			st.Keyring = "host"
-			log.Printf("app %s: moved the keyring pvm made to host", spec.Name)
-		}
-		if err := s.saveAppState(spec.Name, st); err != nil {
-			return err
-		}
 	}
 	return nil
 }

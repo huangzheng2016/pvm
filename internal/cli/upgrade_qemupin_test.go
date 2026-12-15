@@ -57,4 +57,13 @@ func TestRollbackRefusesQEMUPins(t *testing.T) {
 	if err := checkRollbackQEMUPins("v1.4.0"); err != nil {
 		t.Fatalf("v1.4.0 knows perfvm: %v", err)
 	}
+	if err := os.WriteFile(p.ConfigFile(), []byte("power: off\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRollbackQEMUPins("v1.3.2"); err == nil || !strings.Contains(err.Error(), "power in config.yaml") {
+		t.Fatalf("power in config.yaml must refuse a rollback to v1.3.2: %v", err)
+	}
+	if err := checkRollbackQEMUPins("v1.4.0"); err != nil {
+		t.Fatalf("v1.4.0 knows power: %v", err)
+	}
 }

@@ -11,12 +11,9 @@
 #
 # host: the "login" keyring is encrypted with the password from the host
 # and unlocked here, before any app starts. One that is missing is
-# created; pvm's earlier one, stored unencrypted with an empty password,
-# gets the password, which keeps its contents. A keyring with another
-# password is left alone, and this exits 3.
-# auto: the VM has no setting yet. pvm's earlier keyring moves to host as
-# above, and this prints PVM_KEYRING=host; with none, it prints
-# PVM_KEYRING=off and touches nothing.
+# created; an existing unencrypted one (empty password) gets the password,
+# which keeps its contents. A keyring with another password is left alone,
+# and this exits 3. VMs without --keyring host never run this script.
 import os
 import sys
 
@@ -34,11 +31,7 @@ def plain():
 
 
 mode = sys.argv[1]
-if mode == "auto":
-    if not plain():
-        print("PVM_KEYRING=off")
-        sys.exit(0)
-elif mode != "host":
+if mode != "host":
     sys.exit("pvm: unknown keyring mode %s" % mode)
 
 password = sys.stdin.read().strip().encode()
@@ -100,5 +93,3 @@ except GLib.Error:
     raise
 if locked():
     sys.exit(3)
-if mode == "auto":
-    print("PVM_KEYRING=host")

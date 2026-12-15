@@ -121,6 +121,9 @@ func VerifyTree(dir string) (treeStats, error) {
 		}
 		return nil, fmt.Errorf("%s differs from SHA256SUMS%s", bad[0], more)
 	}
+	if fi, err := os.Stat(filepath.Join(dir, "SHA256SUMS")); err == nil {
+		stats["SHA256SUMS"] = statSig{fi.Size(), fi.ModTime()}
+	}
 	return stats, nil
 }
 
@@ -165,7 +168,9 @@ var verified = struct {
 }{trees: map[string]treeStats{}}
 
 // checkTree verifies dir fully once per process and after any change.
-func checkTree(dir string) error {
+// When the build is pinned in pvmqemu.json, its SHA256SUMS must also match
+// the pinned digest so rewriting both a binary and SHA256SUMS is refused.
+func checkTree(dir string, pins *Pins, id string) error {
 	verified.Lock()
 	stats := verified.trees[dir]
 	verified.Unlock()
@@ -173,6 +178,15 @@ func checkTree(dir string) error {
 		return nil
 	}
 	stats, err := VerifyTree(dir)
+	if err == nil && pins != nil {
+		if pin, ok := pins.Host(id); ok {
+			if ts, sumErr := treeSum(dir); sumErr != nil {
+				err = sumErr
+			} else if ts != pin.TreeSHA256 {
+				err = fmt.Errorf("SHA256SUMS does not match this pvm's pin for %s", id)
+			}
+		}
+	}
 	verified.Lock()
 	defer verified.Unlock()
 	if err != nil {

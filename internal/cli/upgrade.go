@@ -178,7 +178,8 @@ func CmdUpgrade(args []string) int {
 	if err := validateUpgradeBinary(bin, tag); err != nil {
 		return fatalf("validate release: %v", err)
 	}
-	if err := checkStagedQEMU(bin, tag); err != nil {
+	qemuReady, err := checkStagedQEMU(bin, tag)
+	if err != nil {
 		return fatalf("%v", err)
 	}
 	data, err := os.ReadFile(bin)
@@ -216,6 +217,13 @@ func CmdUpgrade(args []string) int {
 	}
 	if !daemonRunning {
 		fmt.Printf("upgraded to %s; daemon was not running%s\n", tag, hint)
+		return 0
+	}
+	if !qemuReady {
+		if rc := restartDaemonOnly(); rc != 0 {
+			return fatalf("upgraded to %s but daemon restart failed; set up QEMU (pvm qemu install --use or pvm qemu use official), then run pvm daemon restart%s", tag, hint)
+		}
+		fmt.Printf("upgraded to %s; daemon restarted. No QEMU build is set up yet, so %d running VM(s) were not started. Choose one, then restore them: pvm qemu install --use (or pvm qemu use official) && pvm daemon restart%s\n", tag, len(running), hint)
 		return 0
 	}
 	if err := restoreUpgradeVMs(running, restartDaemonOnly, func(name string) int { return CmdStart([]string{name}) }); err != nil {
@@ -517,6 +525,9 @@ func checkRollbackQEMUPins(version string) error {
 	if cfg.PerfVM != "" {
 		return fmt.Errorf("%s does not know perfvm in config.yaml; remove that line first", version)
 	}
+	if cfg.Power != "" {
+		return fmt.Errorf("%s does not know power in config.yaml; run `pvm power auto` (on Windows) or remove that line first", version)
+	}
 	return nil
 }
 
@@ -663,14 +674,15 @@ func tagBelow(tag string, min [3]int) bool {
 
 // checkStagedQEMU asks the new pvm whether it accepts the current default
 // QEMU before anything is replaced, so an upgrade whose checks reject the
-// build stops with nothing changed. Exit 3 (no QEMU set up yet) is only a
-// hint; anything else but 0 aborts.
-func checkStagedQEMU(bin, tag string) error {
+// build stops with nothing changed. Exit 3 (no QEMU set up yet) returns
+// ready=false so the caller can guide setup instead of failing VM starts;
+// anything else but 0 aborts.
+func checkStagedQEMU(bin, tag string) (bool, error) {
 	// Under the WSL2 backend the QEMU that matters is the one inside WSL.
 	if runtime.GOOS == "windows" {
 		if p, err := paths.Default(); err == nil {
 			if backend, err := ResolveWindowsBackend(p); err == nil && backend == "wsl" {
-				return nil
+				return true, nil
 			}
 		}
 	}
@@ -680,18 +692,18 @@ func checkStagedQEMU(bin, tag string) error {
 	cmd.Env = append(os.Environ(), "PVM_BACKEND=native")
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
-		return fmt.Errorf("pvm %s did not finish checking the current QEMU in 60 s; nothing was changed", tag)
+		return false, fmt.Errorf("pvm %s did not finish checking the current QEMU in 60 s; nothing was changed", tag)
 	}
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
 		noteRecommendedQEMU(bin, tag)
-		return nil
+		return true, nil
 	case errors.As(err, &exit) && exit.ExitCode() == 3:
-		fmt.Printf("note: no QEMU is set up yet; after the upgrade run pvm qemu install\n")
-		return nil
+		fmt.Printf("note: no QEMU is set up in qemu.json yet; after the upgrade run pvm qemu install --use (or pvm qemu use official) before starting VMs\n")
+		return false, nil
 	}
-	return fmt.Errorf("pvm %s does not accept the current default QEMU: %s; install a build it accepts first (pvm qemu ls), then upgrade; nothing was changed", tag, strings.TrimSpace(string(out)))
+	return false, fmt.Errorf("pvm %s does not accept the current default QEMU: %s; install a build it accepts first (pvm qemu ls), then upgrade; nothing was changed", tag, strings.TrimSpace(string(out)))
 }
 
 // noteRecommendedQEMU says when the new pvm recommends another project

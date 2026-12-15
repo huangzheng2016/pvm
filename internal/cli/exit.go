@@ -148,6 +148,9 @@ func exitAdd(args []string) int {
 		fs.Usage()
 		return 2
 	}
+	if !exit.ValidName(name) || exit.Reserved(name) {
+		return fatalf("invalid or reserved exit name %q (letters, digits, '_' or '-', starting with a letter; not direct, noexit or default)", name)
+	}
 	if *transport != "auto" && *transport != "udp" && *transport != "tcp" {
 		return fatalf("transport must be auto, udp or tcp")
 	}
@@ -541,11 +544,13 @@ func exitRm(args []string) int {
 		c := exit.NewClient(e.Server, e.Token, e.Fingerprint)
 		if err := c.DeletePeer(ctx, e.TunnelIP); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: revoke on server failed (continuing): %v\n", err)
-		} else if revoked, _, err := c.RevokeSelf(ctx); err != nil && !strings.Contains(err.Error(), "404 Not Found") {
+		} else if revoked, reason, err := c.RevokeSelf(ctx); err != nil && !strings.Contains(err.Error(), "404 Not Found") {
 			// a server without the route predates per-host tokens
 			fmt.Fprintf(os.Stderr, "warning: the peer was removed but this host's token was not revoked (%v); revoke it on the VPS with `sudo pvm-exit token rm <id>`\n", err)
 		} else if revoked {
 			fmt.Println("revoked this host's token on the server")
+		} else if err == nil {
+			fmt.Fprintf(os.Stderr, "warning: this host's peer was removed, but its token was not revoked on the server (%s; the gateway or another peer may still use it). Check with `sudo pvm-exit token ls` and revoke with `sudo pvm-exit token rm <id>` when no longer needed\n", reason)
 		}
 	}
 	if err := exit.RemoveEntry(dir, args[0]); err != nil {

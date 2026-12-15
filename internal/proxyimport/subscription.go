@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/huangzheng2016/pvm/internal/netutil"
 )
 
 // A subscription link carries the provider's token, so it appears in no
@@ -23,7 +26,8 @@ const maxConfig = 8 << 20
 const userAgent = "clash.meta"
 
 var subscriptionClient = &http.Client{
-	Timeout: time.Minute,
+	Timeout:   time.Minute,
+	Transport: &http.Transport{DialContext: dialPublicSubscription, Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
@@ -33,6 +37,47 @@ var subscriptionClient = &http.Client{
 		}
 		return nil
 	},
+}
+
+// dialPublicSubscription resolves the subscription host itself and dials a
+// verified public IP, so neither a crafted link, a redirect nor DNS
+// rebinding can make the host query loopback, LAN or metadata endpoints.
+func dialPublicSubscription(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if isLocalServer(host) {
+		return nil, errors.New("subscription host is a private or reserved address")
+	}
+	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	var public []net.IP
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			if netutil.IsBlockedEgressIP(ip) {
+				continue
+			}
+		} else if ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsPrivate() {
+			continue
+		}
+		public = append(public, ip)
+	}
+	if len(public) == 0 {
+		return nil, errors.New("subscription host resolves only to private or reserved addresses")
+	}
+	var lastErr error
+	for _, ip := range public {
+		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 // CheckLink refuses what is not one https link and returns its host, the

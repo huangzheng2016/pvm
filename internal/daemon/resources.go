@@ -166,12 +166,21 @@ func (s *Server) watchBalloon(spec *vm.Spec, seq uint64) {
 			if target == applied {
 				continue
 			}
+			// QEMU serves one QMP client at a time; share the VM lock with
+			// power scheduling and lifecycle operations, skipping this tick
+			// if the VM is busy.
+			lock := qemu.LockVM(spec.Name)
+			if !lock.TryLock() {
+				continue
+			}
 			q, err := qemu.DialQMP(s.P.QMPSock(spec.Name))
 			if err != nil {
+				lock.Unlock()
 				continue
 			}
 			err = q.SetBalloonTarget(target)
 			q.Close()
+			lock.Unlock()
 			if err != nil {
 				log.Printf("vm %s: balloon target %s MiB failed: %v", spec.Name, strconv.FormatUint(target>>20, 10), err)
 				continue

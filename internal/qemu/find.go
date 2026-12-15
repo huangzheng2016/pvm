@@ -114,7 +114,7 @@ func ResolveBuild(p *paths.Paths, st *State, id string) (*Toolchain, error) {
 		if reason := pins.RevokedReason(b.ID); reason != "" {
 			return nil, &UnusableError{Msg: fmt.Sprintf("%s was withdrawn by this pvm release (%s); install the recommended build: pvm qemu install --use", b.ID, reason)}
 		}
-		if err := checkTree(b.Dir); err != nil {
+		if err := checkTree(b.Dir, pins, b.ID); err != nil {
 			return nil, &UnusableError{Msg: fmt.Sprintf("%s failed its check: %v; reinstall: pvm qemu rm %s -y && pvm qemu install %s --use", b.ID, err, b.ID, b.ID)}
 		}
 	} else {
@@ -214,6 +214,11 @@ func Verify(p *paths.Paths, id string) error {
 		}
 		if _, err := VerifyTree(b.Dir); err != nil {
 			return &UnusableError{Msg: fmt.Sprintf("%s failed its check: %v; reinstall: pvm qemu rm %s -y && pvm qemu install %s --use", b.ID, err, b.ID, b.ID)}
+		}
+		if pin, ok := pins.Host(b.ID); ok {
+			if ts, err := treeSum(b.Dir); err != nil || ts != pin.TreeSHA256 {
+				return &UnusableError{Msg: fmt.Sprintf("%s: its SHA256SUMS does not match this pvm's pin; reinstall: pvm qemu rm %s -y && pvm qemu install %s --use", b.ID, b.ID, b.ID)}
+			}
 		}
 	} else if sha, err := fileSHA256(b.SystemExec); err != nil {
 		return &UnusableError{Msg: fmt.Sprintf("%s: %v", ChannelLabel(b.Channel), err)}

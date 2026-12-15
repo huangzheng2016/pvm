@@ -26,12 +26,20 @@ func TestParseClashSanitizesAndBuildsChain(t *testing.T) {
     type: socks5
     server: 127.0.0.1
     port: 7890
+  - name: lan-bad
+    type: socks5
+    server: 192.168.1.1
+    port: 7890
+  - name: slirp-bad
+    type: socks5
+    server: 10.0.2.2
+    port: 7890
 `
 	src, err := Parse("sub", []byte(yamlInput))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(src.Proxies) != 2 || len(src.Skipped) != 1 {
+	if len(src.Proxies) != 2 || len(src.Skipped) != 3 {
 		t.Fatalf("proxies=%d skipped=%v", len(src.Proxies), src.Skipped)
 	}
 	if _, ok := src.Proxies[0]["interface-name"]; ok {

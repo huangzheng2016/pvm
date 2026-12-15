@@ -274,7 +274,7 @@ func runClipboardBridge(vm string, clientPID int, clientDir string, b clipBridge
 		if changed && focused && nowFocused {
 			fromVM = st.Count
 		}
-		if b.toGuest && nowFocused && !focused && st.Count != fromVM {
+		if b.toGuest && nowFocused && (!focused || changed) && st.Count != fromVM {
 			if cur, err := darwinClipboardState(); err != nil {
 				fmt.Fprintf(os.Stderr, "clipboard to %s: %v\n", vm, err)
 			} else if c, ok := darwinReadClipboard(cur.Types); ok {

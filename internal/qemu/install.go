@@ -96,7 +96,7 @@ func Install(ctx context.Context, p *paths.Paths, o InstallOptions) (*InstallRes
 	if st, err := LoadState(p); err != nil {
 		return nil, err
 	} else if b := st.Find(tag); b != nil {
-		if err := checkTree(b.Dir); err == nil {
+		if err := checkTree(b.Dir, pins, tag); err == nil {
 			res := &InstallResult{Build: *b, AlreadyInstalled: true}
 			if o.Use || st.Default == "" {
 				err := UpdateState(p, func(s *State) error { s.Default = tag; return nil })

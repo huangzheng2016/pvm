@@ -151,7 +151,7 @@ pvm app stop dev1 --all
 - **Keyring**: `--keyring host` encrypts the VM's login keyring with a password kept on the host, so apps such as Claude Desktop stay signed in. The default, `off`, leaves it to the VM.
 - **Catalog**: `pvm app catalog` lists Claude Code, Codex CLI, Claude Desktop and Firefox. `pvm app install` runs a built-in script in the VM; downloads leave through the VM's exit.
 
-Changes made with `pvm app config` apply to open windows at once. See [docs/design/app.md](https://github.com/BitterOrange/pvm/blob/4e14241/docs/design/app.md).
+Changes made with `pvm app config` apply to open windows at once.
 
 ### Desktop
 
@@ -176,9 +176,9 @@ pvm ssh 'npm install && npm test'
 pvm workspace pull web
 ```
 
-Uploads skip `.gitignore` matches and `node_modules`; `.pvmignore` adds rules. pvm refuses to share your home folder, a file system root, its own data folder, or folders with credentials such as `.ssh`, `.aws` or `.env` (`pvm mount --allow-sensitive` overrides this). `pvm workspace rm` never deletes host files. See [docs/design/workspace.md](https://github.com/BitterOrange/pvm/blob/4e14241/docs/design/workspace.md).
+Uploads skip `.gitignore` matches and `node_modules`; `.pvmignore` adds rules. pvm refuses to share your home folder, a file system root, its own data folder, or folders with credentials such as `.ssh`, `.aws` or `.env` (`pvm mount --allow-sensitive` overrides this). `pvm workspace rm` never deletes host files.
 
-**The VM name can be left out.** Inside a workspace folder, `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the workspace's VM and start in the matching folder. Elsewhere they use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
+**The VM name can be left out.** Inside a workspace folder, `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the workspace's VM, and `pvm ssh` and `pvm app` start in the matching folder. Elsewhere they use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
 
 ### Power and starting at sign-in
 
@@ -201,7 +201,7 @@ Data:    dev VM -> gateway VM -> WireGuard tunnel -> exit on VPS, Cloudflare WAR
 
 pvm runs QEMU only from the build you select with `pvm qemu`, by absolute path. It never searches `PATH` and never switches builds on its own. There are two sources:
 
-- **Project build**: built from QEMU's signed source by [pvm-qemu](https://github.com/huangzheng2016/pvm-qemu), with the complete source in each release. pvm installs it only when its SHA-256 matches a digest pinned in the pvm release. These are not official QEMU releases.
+- **Project build**: built from QEMU's signed source by [pvm-qemu](https://github.com/BitterOrange/pvm-qemu), with the complete source in each release. pvm installs it only when its SHA-256 matches a digest pinned in the pvm release. These are not official QEMU releases.
 - **Official build**: your platform's own QEMU: Homebrew on macOS, your distribution's packages on Linux (8.2 or newer), or MSYS2 UCRT64 on Windows.
 
 ```bash
@@ -266,7 +266,7 @@ Update checks are off by default; set `update_check: true` in `~/.pvm/config.yam
 ## Documentation
 
 - [SKILL.md](SKILL.md): the full manual for people and agents; `pvm skill` prints it.
-- [SECURITY.md](SECURITY.md): trust boundaries, credentials, images, QEMU and network checks; `pvm security` prints it.
+- [SECURITY.md](SECURITY.md) ([简体中文](SECURITY.zh-CN.md)): trust boundaries, credentials, images, QEMU and network checks; `pvm security` prints the English version.
 - [AGENTS.md](AGENTS.md): repository map, build and test workflow, and development rules.
 
 ## Development

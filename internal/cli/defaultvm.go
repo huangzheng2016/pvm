@@ -2,8 +2,10 @@ package cli
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -44,7 +46,7 @@ func resolveVM(c *daemon.Client, p *paths.Paths, explicit string) (name string, 
 	}
 	var names []string
 	for _, in := range infos {
-		if in.Spec.Role != "gateway" {
+		if in.Spec.Role != "gateway" && !strings.HasPrefix(in.Spec.Name, "bake-") {
 			names = append(names, in.Spec.Name)
 		}
 	}
@@ -86,23 +88,30 @@ func cwdWorkspace(p *paths.Paths) (*workspace.Workspace, string) {
 	var best *workspace.Workspace
 	bestRel := ""
 	bestLen := -1
-	for _, ws := range all {
-		rel, ok := relInside(ws.HostPath, cwd)
-		if !ok {
-			continue
+	// Exact case first so case-sensitive filesystems never confuse Web with
+	// web; Windows and default macOS volumes also accept case-insensitive
+	// paths when nothing matches exactly.
+	for _, fold := range []bool{false, runtime.GOOS != "linux"} {
+		for _, ws := range all {
+			rel, ok := relInside(ws.HostPath, cwd, fold)
+			if !ok {
+				continue
+			}
+			if len(ws.HostPath) > bestLen {
+				best, bestRel, bestLen = ws, rel, len(ws.HostPath)
+			}
 		}
-		if len(ws.HostPath) > bestLen {
-			best, bestRel, bestLen = ws, rel, len(ws.HostPath)
+		if best != nil || !fold {
+			break
 		}
 	}
 	return best, bestRel
 }
 
 // relInside reports whether p is root or below it and returns the
-// relative path using p's own spelling, so a case-insensitive match on
-// Windows keeps the directory names the user typed. The root itself is
-// "".
-func relInside(root, p string) (string, bool) {
+// relative path using p's own spelling. With fold, a case-insensitive
+// match keeps the directory names the user typed. The root itself is "".
+func relInside(root, p string, fold bool) (string, bool) {
 	root = filepath.Clean(root)
 	p = filepath.Clean(p)
 	if root == p {
@@ -111,7 +120,12 @@ func relInside(root, p string) (string, bool) {
 	if p == string(filepath.Separator) || len(p) <= len(root) {
 		return "", false
 	}
-	if !strings.EqualFold(p[:len(root)], root) {
+	prefix := p[:len(root)]
+	if fold {
+		if !strings.EqualFold(prefix, root) {
+			return "", false
+		}
+	} else if prefix != root {
 		return "", false
 	}
 	sep := p[len(root)]
@@ -126,7 +140,7 @@ func relInside(root, p string) (string, bool) {
 // tree, and guessing would point the command at the wrong one.
 func checkVMMatch(c *daemon.Client, ws *workspace.Workspace) error {
 	var info vmInfoView
-	if err := c.Get("/v1/vms/"+ws.VM, &info); err != nil {
+	if err := c.Get("/v1/vms/"+url.PathEscape(ws.VM), &info); err != nil {
 		return fmt.Errorf("workspace %s belongs to vm %s, which the daemon does not know: %v\nrecreate it or remove the workspace (`pvm workspace rm %s -y`)", ws.ID, ws.VM, err, ws.ID)
 	}
 	return nil

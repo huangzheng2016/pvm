@@ -31,7 +31,7 @@ func TestRelInside(t *testing.T) {
 		{filepath.Join(sep + "src"), "", false},
 		{sep, "", false},
 	} {
-		got, ok := relInside(root, tc.p)
+		got, ok := relInside(root, tc.p, true)
 		if ok != tc.ok || got != tc.want {
 			t.Errorf("relInside(%q, %q) = %q, %v; want %q, %v", root, tc.p, got, ok, tc.want, tc.ok)
 		}
@@ -39,9 +39,14 @@ func TestRelInside(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		// drive letters and folder names compare case-insensitively, and
 		// the result keeps the cwd's spelling
-		got, ok := relInside(`C:\Src\Web`, `c:\src\web\Api\v1`)
+		got, ok := relInside(`C:\Src\Web`, `c:\src\web\Api\v1`, true)
 		if !ok || got != "Api/v1" {
 			t.Errorf("windows case: %q, %v", got, ok)
+		}
+	} else {
+		upper := filepath.Join(sep+"src", "Web", "api")
+		if _, ok := relInside(root, upper, false); ok {
+			t.Error("case-sensitive match must not confuse Web with web")
 		}
 	}
 }
@@ -110,7 +115,11 @@ func fakeVMDaemonWith(t *testing.T, extra func(http.ResponseWriter, *http.Reques
 		if r.URL.Path == "/v1/vms" {
 			items := []string{view("pvm-gw1", "gateway")}
 			for _, n := range vms {
-				items = append(items, view(n, "user"))
+				role := "user"
+				if strings.HasPrefix(n, "bake-") {
+					role = ""
+				}
+				items = append(items, view(n, role))
 			}
 			fmt.Fprintf(w, "[%s]", strings.Join(items, ","))
 			return
@@ -212,11 +221,32 @@ func TestResolveVM(t *testing.T) {
 		}
 	})
 	t.Run("only user vm", func(t *testing.T) {
-		p, c := fakeVMDaemon(t, "dev1")
+		p, c := fakeVMDaemon(t, "dev1", "bake-ubuntu")
 		t.Chdir(t.TempDir())
 		name, ws, _, err := resolveVM(c, p, "")
 		if err != nil || name != "dev1" || ws != nil {
-			t.Fatalf("got %q %v %v", name, ws, err)
+			t.Fatalf("leftover bake VM must be ignored: got %q %v %v", name, ws, err)
+		}
+	})
+	t.Run("exact case workspace wins over folded", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("NTFS is case-insensitive")
+		}
+		p, c := fakeVMDaemon(t, "dev1", "dev2")
+		base := t.TempDir()
+		lower := filepath.Join(base, "web")
+		upper := filepath.Join(base, "Web")
+		if err := os.MkdirAll(lower, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(upper, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		saveWorkspace(t, p, "a-lower", "dev1", lower)
+		saveWorkspace(t, p, "b-upper", "dev2", upper)
+		t.Chdir(upper)
+		if name, _, _, err := resolveVM(c, p, ""); err != nil || name != "dev2" {
+			t.Fatalf("exact-case workspace: got %q, %v", name, err)
 		}
 	})
 	t.Run("default vm", func(t *testing.T) {
