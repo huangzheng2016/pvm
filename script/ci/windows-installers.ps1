@@ -63,10 +63,18 @@ function Uninstalled() {
   for ($i = 0; $i -lt 120 -and ((Test-Path $Key) -or (Test-Path $Pvm)); $i++) { Start-Sleep 1 }
   Check 'program removed' (-not (Test-Path $Pvm))
   Check 'uninstall entry removed' (-not (Test-Path $Key))
+  if ($CheckExplorerMenu) {
+    Check 'Explorer menu removed' ((-not (Test-Path 'HKCU:\Software\Classes\Directory\shell\pvm.workspace')) -and (-not (Test-Path 'HKCU:\Software\Classes\Directory\Background\shell\pvm.workspace')))
+    Check 'Explorer menu pref removed' ($null -eq (Get-ItemProperty -Path 'HKCU:\Software\pvm' -Name 'ExplorerMenu' -ErrorAction Ignore).ExplorerMenu)
+  }
 }
+$CheckExplorerMenu = [version](($Version.TrimStart('v') -split '-')[0]) -gt [version]'2.0.0'
 function Program($hm) {
   Check 'pvm, PVM Desktop and Xpra installed' (Installed)
   if (-not (Installed)) { return }
+  if ($CheckExplorerMenu) {
+    Check 'Explorer context menu registered' ((Test-Path 'HKCU:\Software\Classes\Directory\shell\pvm.workspace\command') -and (Test-Path 'HKCU:\Software\Classes\Directory\Background\shell\pvm.workspace\command'))
+  }
   Check "pvm version is $Version" ((Pvm $hm @('version') 30).Text -like "$Version*")
   $env:PVM_HOME = $hm
   $skillOut = & $Pvm skill | Out-String
@@ -97,6 +105,13 @@ Check 'QEMU build kept' (Test-Path "$h\$Build")
 Write-Host '== MSI: install over the same data, uninstall'
 Check 'msi exit 0' ((Msi '/i' "$New\pvm_windows_amd64_setup.msi" $h) -eq 0)
 Program $h
+if ($CheckExplorerMenu) {
+  New-Item -Path 'HKCU:\Software\pvm' -Force | Out-Null
+  Set-ItemProperty -Path 'HKCU:\Software\pvm' -Name 'ExplorerMenu' -Value '0'
+  Remove-Item 'HKCU:\Software\Classes\Directory\shell\pvm.workspace','HKCU:\Software\Classes\Directory\Background\shell\pvm.workspace' -Recurse -Force -ErrorAction Ignore
+  Check 'msi reinstall exit 0' ((Msi '/i' "$New\pvm_windows_amd64_setup.msi" $h) -eq 0)
+  Check 'Explorer menu stays off across MSI reinstall' ((-not (Test-Path 'HKCU:\Software\Classes\Directory\shell\pvm.workspace')) -and (-not (Test-Path 'HKCU:\Software\Classes\Directory\Background\shell\pvm.workspace')))
+}
 Check 'qemu check passes with the kept build' ((Pvm $h @('qemu', 'check', '--default') 300).Code -eq 0)
 Check 'msi uninstall exit 0' ((Msi '/x' "$New\pvm_windows_amd64_setup.msi" $null) -eq 0)
 Uninstalled

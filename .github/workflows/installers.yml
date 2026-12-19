@@ -38,10 +38,11 @@ env:
 
 jobs:
   release:
+    name: Release · Resolve Tag
     # after Build and Release only for a tag it published
     if: >-
       github.event_name != 'workflow_run' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
       startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ubuntu-24.04
     outputs:
@@ -68,6 +69,7 @@ jobs:
           echo "checking $tag"
 
   install-sh:
+    name: ${{ matrix.label }} · Install Script
     needs: release
     if: needs.release.outputs.tag != ''
     runs-on: ${{ matrix.os }}
@@ -75,7 +77,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - os: ubuntu-24.04
+            label: Linux
+          - os: macos-15
+            label: macOS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,11 +103,15 @@ jobs:
           "$pvm" qemu check --default
 
   windows:
+    name: Windows · NSIS and MSI Installers
     needs: release
     if: needs.release.outputs.tag != ''
     runs-on: windows-2025
     timeout-minutes: 40
     steps:
+      - name: Preserve LF line endings
+        shell: bash
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
