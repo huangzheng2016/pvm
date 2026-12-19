@@ -1,8 +1,8 @@
-# pvm
+# Personal Virtual Machine
 
 English | [简体中文](README.zh-CN.md)
 
-Personal QEMU dev VMs in a single binary: create an isolated Linux development machine with one command and route all of its traffic through your own VPS.
+pvm (Personal Virtual Machine) runs isolated QEMU VMs whose traffic leaves only through the exit you choose, and that go offline when that exit is down. One binary creates a Linux development machine with one command and routes all of its traffic through your own VPS.
 
 ## Highlights
 
@@ -15,23 +15,6 @@ Personal QEMU dev VMs in a single binary: create an isolated Linux development m
 - **Made for scripts and agents.** `--json` output, `pvm capabilities`, `pvm job` and a read-only `pvm dashboard`.
 - **PVM Desktop on macOS, Linux and Windows.** Manage VMs, apps, workspaces and exits from a native window on all three desktop platforms.
 - **Windows without administrator rights.** One installer brings pvm, the PVM Desktop app and the Xpra client; PVM Desktop or `pvm qemu install` then sets up QEMU.
-
-## Roadmap
-
-Shipped:
-
-- [x] Per-user Windows installers (v1.1.6)
-- [x] Workspaces: `mount`, `sync` and `copy` (v1.1.7)
-- [x] Firefox and sshfs in golden images (v1.1.7)
-- [x] `pvm app`: VM programs and web pages as host windows (v1.2.0)
-- [x] The `pvm.stream` channel and a faster `pvm desktop` (v1.2.0)
-- [x] UDP and UDP exits on native Windows (v1.2.0)
-- [x] Xpra client in the Windows installers (v1.2.0)
-- [x] `pvm diag` redacted diagnostic bundles, bounded log rotation, mount credential guards and host-LAN isolation on direct routes
-- [x] `--json` output, `pvm capabilities`, `pvm job`, persisted readiness with auto-restore on daemon restart/reboot, and `pvm dashboard`
-- [x] `pvm check`, exit drift baselines, optional 90s admission leases, DoH failover, physical-NIC binding, and Mihomo subscription/chain exits
-- [x] `pvm exit-agent install|uninstall`, default image/VM (`pvm default`, `pvm image default`), offer to start stopped VMs, `pvm ssh-config`, and TCP port maps over `pvm.stream`
-- [x] Host-to-guest clipboard for `pvm app` on macOS and Linux, more reliable input-method typing, QMP dynamic memory balloon, resumable golden bakes, and relocatable `PVM_HOME` backing paths
 
 ## Installation
 
@@ -48,7 +31,7 @@ Both installers put `pvm.exe` and `pvm-desktop.exe` in `%LOCALAPPDATA%\pvm`, add
 - Stay with the installer type you started with; each refuses to run over the other. To switch, uninstall in Settings > Apps first.
 - `pvm upgrade` updates only `pvm.exe`. Run the new installer to update PVM Desktop.
 - Uninstalling keeps your VMs, keys, configuration and QEMU builds under `~/.pvm`. The builds are in `~/.pvm\runtime\qemu\builds`; delete them yourself if you no longer need them.
-- pvm v2.0.0 and later no longer use the QEMU that v1.3.x and its installers bundled. After an upgrade, set QEMU up in PVM Desktop or with `pvm qemu install`, and remove the old folder with `pvm qemu gc`.
+- pvm v1.5.0 and later no longer take over the QEMU that v1.4.0 placed. If `pvm qemu ls` shows no build after an upgrade, set QEMU up again in PVM Desktop or with `pvm qemu install`, and remove the old folder with `pvm qemu gc`.
 
 <details>
 <summary>More about the Windows installers</summary>
@@ -84,7 +67,7 @@ Install GitHub CLI (`gh`), then:
 curl -fsSL https://raw.githubusercontent.com/huangzheng2016/pvm/master/scripts/install.sh | sh
 ```
 
-The script installs `pvm` to `~/.local/bin` (`INSTALL_DIR` changes it). It checks the checksum and the GitHub build attestation before replacing anything, and keeps the previous version. The attestation lookups are anonymous; when a shared address has used up GitHub's hourly limit for them, set `GH_TOKEN` to a GitHub token. Then it sets up QEMU as `PVM_QEMU` says: `project` (the default) runs `pvm qemu install -y`, `official` runs `pvm qemu use official -y` with the QEMU you installed from Homebrew or your distribution, and `none` only prints those commands. If QEMU setup fails, pvm stays installed and the script exits non-zero. It installs v2.0.0 and later; for an older `TAG`, it prints the URL of that version's own script.
+The script installs `pvm` to `~/.local/bin` (`INSTALL_DIR` changes it). It checks the checksum and the GitHub build attestation before replacing anything, and keeps the previous version. The attestation lookups are anonymous; when a shared address has used up GitHub's hourly limit for them, set `GH_TOKEN` to a GitHub token. Then it sets up QEMU as `PVM_QEMU` says: `project` (the default) runs `pvm qemu install -y`, `official` runs `pvm qemu use official -y` with the QEMU you installed from Homebrew or your distribution, and `none` only prints those commands. If QEMU setup fails, pvm stays installed and the script exits non-zero. It installs v1.4.0 and later; for an older `TAG`, it prints the URL of that version's own script.
 
 ### Quickstart
 
@@ -99,7 +82,7 @@ pvm exit add-warp my-warp
 pvm route dev1 --via my-warp
 ```
 
-`pvm list` shows each VM as `stopped`, `starting` (with its stage), `ready` or `failed`. `pvm image default ubuntu:26.04` lets later creates leave out `--image`.
+`pvm list` shows each VM as `stopped`, `starting` (with its stage), `ready` or `failed`. `pvm image default ubuntu:26.04` lets later creates leave out `--image`; `pvm image list`, `pvm image rm`, and `pvm image prune` inspect and reclaim cached base and golden images while refusing to delete images still backing a VM.
 
 ## Features
 
@@ -112,18 +95,21 @@ pvm exit add my-exit --server vps.example.com:18443 --token YOUR_TOKEN   # your 
 pvm exit add-warp my-warp                                                # Cloudflare WARP, nothing to deploy
 pvm exit import my-sub --file clash.yaml --select NODE                   # a Clash/Mihomo/Surge node
 pvm exit import my-sub --subscription - --select NODE < link.txt         # from a subscription link, updated daily
-pvm exit test my-sub                                                     # each node: reachable, latency, bandwidth
+pvm exit test my-sub                                                     # each node: TCP latency + UDP (add --speed for bandwidth)
 pvm exit set my-sub --chain RELAY,NODE                                   # switch node or chain
 pvm route dev1 --via my-exit
 pvm route default --via my-exit                       # every VM without its own route
 pvm route dev1 --via noexit                           # no external network; SSH and maps stay up
 pvm route dev1 --via default                          # follow the cluster default again
-pvm route add direct --domain-suffix example.com      # split routing
-pvm route add proxy --domain-suffix example.net --via noexit   # block a domain for every VM
+pvm route group create work-rules                     # named split-rule group (unmatched traffic is blocked)
+pvm route group add work-rules direct --domain-suffix example.com
+pvm route group add work-rules proxy --domain-suffix example.net --via noexit
+pvm route group add work-rules proxy --any --via my-exit
+pvm route dev1 --via work-rules                       # attach to one VM (or `pvm route default --via work-rules` for VMs following default)
 pvm route ls
 ```
 
-`direct`, `noexit` and `default` are route names, not exits, and no exit can take them. Only explicit `direct` and `internal` rules bypass the exit. Direct-routed VMs cannot reach the host LAN unless a rule allows it. To run your own exit, see [Deploy an exit on a VPS](#deploy-an-exit-on-a-vps).
+`direct`, `noexit` and `default` are route names, not exits, and no exit can take them. Split routing uses named rule groups; setting `pvm route default --via <group>` applies that rule group only to VMs following the cluster default, and any traffic unmatched by a rule group's rules is blocked. Only explicit `direct` and `internal` rules bypass the exit. Direct-routed VMs cannot reach the host LAN unless a rule allows it. To run your own exit, see [Deploy an exit on a VPS](#deploy-an-exit-on-a-vps).
 
 ### Checks and automation
 
@@ -142,7 +128,9 @@ pvm route ls
 pvm app dev1 -- gedit
 pvm app dev1 https://mail.example.com --kiosk
 pvm app config dev1 --clipboard both --drop on --audio both
+pvm app source sync
 pvm app install dev1 claude-code codex claude-desktop
+pvm app upgrade dev1 --all
 pvm app ls
 pvm app stop dev1 --all
 ```
@@ -152,15 +140,17 @@ pvm app stop dev1 --all
 - **Sound** plays on the host; `--audio both` also lends the VM the microphone.
 - **Speed**: `--render-cpus N` limits the renderers of Chromium and Electron apps (2 by default), `--gpu gl` has them draw on the VM's virgl GPU, with less CPU but fewer frames reaching the host (the default, `off`, draws in software), and `--scale 1.25|1.5|2` draws fewer pixels in the VM. `--motion reduce|full|system` sets whether apps animate: reduce drops sliding and zooming, system follows the host's own setting, and the default reduces on the slower compatible CPU of Windows and follows the host on a PerfVM.
 - **Keyring**: `--keyring host` encrypts the VM's login keyring with a password kept on the host, so apps such as Claude Desktop stay signed in. The default, `off`, leaves it to the VM.
-- **Catalog**: `pvm app catalog` lists Claude Code, Codex CLI, Claude Desktop and Firefox. `pvm app install` runs a built-in script in the VM; downloads leave through the VM's exit.
+- **Notifications**: `--notifications on` forwards guest desktop notifications to the host OS notification center, prefixed with `[<vm>]` (default `off`).
+- **Passkeys**: `--passkeys host` exposes a per-VM virtual FIDO2/WebAuthn authenticator backed by an encrypted vault on the host, requiring host OS verification (Windows Hello, Touch ID, or confirmation dialog) on every registration and sign-in. Default is `off`.
+- **Catalog & plugins**: `firefox`, `gedit`, and `thunar` are built into `pvm`; vendor apps (`claude-code`, `claude-desktop`, `codex`, and third-party plugins) are distributed as signed `.pvmapp` plugins from subscribed index sources (`official` by default, verified with OpenSSH `SSHSIG` ECDSA P-384 + SHA-256). Manage sources and plugins with `pvm app source` / `pvm app plugin`, install with `pvm app install`, and explicitly upgrade inside a VM with `pvm app upgrade`; all guest package downloads leave strictly through the VM's exit. See [docs/plugin-spec/v1.md](docs/plugin-spec/v1.md).
 
-Changes made with `pvm app config` apply to open windows at once.
+Changes made with `pvm app config` apply to open windows at once. See [docs/design/app.md](docs/design/app.md).
 
 ### Desktop
 
-`pvm desktop dev1` opens the VM's XFCE desktop in a browser tab through noVNC, on a loopback URL. `--public` listens on all interfaces and still requires the VNC password.
+`pvm desktop dev1` opens the VM's XFCE desktop in one window on the host through Xpra (the default; `--modern` is accepted as an alias), with the VM's `pvm app config` settings for the clipboard, file drops and sound, and the host input method. Resizing the window resizes the desktop; run from inside a workspace, it also opens the file manager on the workspace folder.
 
-`pvm desktop dev1 --modern` opens the same desktop in one window on the host, through Xpra like `pvm app`, with the VM's `pvm app config` settings for the clipboard, file drops and sound, and the host input method. Resizing the window resizes the desktop. It is opt-in for now; `--legacy` names the noVNC page, which is the default while `--modern` remains opt-in. `pvm desktop dev1 --stop` stops either.
+`pvm desktop dev1 --legacy` opens the same desktop in a browser tab through noVNC on a loopback URL (`--open` opens the browser; `--public` listens on all interfaces and still requires the VNC password). `pvm desktop dev1 --stop` stops either.
 
 Snap apps, such as Ubuntu's Firefox, cannot start in either desktop; trying shows a dialog that names the `pvm app` command to use instead.
 
@@ -179,7 +169,7 @@ pvm ssh 'npm install && npm test'
 pvm workspace pull web
 ```
 
-Uploads skip `.gitignore` matches and `node_modules`; `.pvmignore` adds rules. pvm refuses to share your home folder, a file system root, its own data folder, or folders with credentials such as `.ssh`, `.aws` or `.env` (`pvm mount --allow-sensitive` overrides this). `pvm workspace rm` never deletes host files.
+Uploads skip `.gitignore` matches and `node_modules`; `.pvmignore` adds rules. pvm refuses to share your home folder, a file system root, its own data folder, or folders with credentials such as `.ssh`, `.aws` or `.env` (`pvm mount --allow-sensitive` overrides this). `pvm workspace rm` never deletes host files. See [docs/design/workspace.md](docs/design/workspace.md).
 
 **The VM name can be left out.** Inside a workspace folder, `pvm ssh`, `pvm exec`, `pvm app` and `pvm map` use the workspace's VM, and `pvm ssh`, `pvm app` and (outside Windows SFTP workspaces) `pvm exec` start in the matching folder. Symbolic links such as `/tmp` on macOS resolve to the same workspace. Elsewhere they use the VM set with `pvm default dev1`, else the only VM. At a terminal, pvm asks before starting a stopped VM.
 
@@ -193,7 +183,7 @@ A native desktop window for the common tasks on **macOS**, **Linux** and **Windo
 - **Exits**: the exits and the default exit; per exit its connection, a test, time zone and locale, IP drift protection and a WireGuard config for another device; import a Clash or Mihomo config; edit the routing rules and see where a VM's traffic to a domain goes.
 - **Workspaces**, **QEMU**, **Diagnostics** (`pvm doctor`, `pvm check`, `pvm audit` and a redacted diagnostic zip) and **Settings** (language, light or dark, default VM, start at login, and the update notice).
 
-Every change runs the `pvm` CLI with an argument array, so the app can do nothing the CLI cannot. When launched from the Finder, Dock or a desktop menu it recovers your login shell's `PATH`, then finds `pvm` next to the app bundle, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or on `PATH` (`PVM_BINARY` overrides). It uses the system's webview: WKWebView on macOS, WebKitGTK 4.1/4.0 on Linux, and Microsoft Edge WebView2 on Windows.
+Every change runs the `pvm` CLI with an argument array, so the app can do nothing the CLI cannot. When launched from the Finder, Dock or a desktop menu it recovers your login shell's `PATH`, then finds `pvm` next to the app bundle, in `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin` or on `PATH` (`PVM_BINARY` overrides). It uses the system's webview: WKWebView on macOS, WebKitGTK 4.1/4.0 on Linux, and Microsoft Edge WebView2 on Windows. See [docs/design/gui.md](docs/design/gui.md).
 
 ### Power and starting at sign-in
 
@@ -261,7 +251,7 @@ sudo pvm-exit invite laptop        # prints: pvm exit add my-exit --invite pvmx1
 
 From a host that reaches the VPS over SSH, `pvm exit invite my-exit laptop` makes the invite there and prints the `pvm exit add` line for the other computer; it remembers the SSH destination of `pvm exit deploy`, or takes `--ssh root@vps.example.com` once, and `--ttl` sets how long the invite lasts (at most 24h). PVM Desktop has the same as "Create an invite" on a pvm-exit's page.
 
-An invite works once and expires after 15 minutes. It gives the host its own token, which can register peers but not manage the server; `pvm-exit token ls` and `pvm-exit token rm <id>` list and revoke them, and `pvm exit rm` revokes the host's own token once it has no peer left. A VPS deployed with `pvm exit-agent install` by pvm v1.3.x or earlier moves over with `pvm-exit init --migrate` (or `pvm exit deploy ... --migrate`), keeping its token, fingerprint and peers. pvm v2.0.0 no longer has `pvm exit-agent`, so migrate such a VPS before upgrading the pvm on it. [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh) has the details.
+An invite works once and expires after 15 minutes. It gives the host its own token, which can register peers but not manage the server; `pvm-exit token ls` and `pvm-exit token rm <id>` list and revoke them, and `pvm exit rm` revokes the host's own token once it has no peer left. A VPS deployed with `pvm exit-agent install` by pvm v1.4.x or earlier moves over with `pvm-exit init --migrate` (or `pvm exit deploy ... --migrate`), keeping its token, fingerprint and peers. pvm v1.5.0 no longer has `pvm exit-agent`, so migrate such a VPS before upgrading the pvm on it. [SKILL.md](SKILL.md#standard-flow-deploy-an-exit-over-ssh) has the details.
 
 The VPS firewall must accept TCP 18443 (control), UDP 18443 (WireGuard over UDP) and TCP 18444 (WireGuard over TCP), and must forward traffic from the `pvmexit0` and `pvmexit1` devices. ufw's default `deny (routed)` blocks that forwarding; allow it, with `eth0` replaced by the internet-facing interface:
 
@@ -279,6 +269,22 @@ For a phone or laptop with a standard WireGuard client, `pvm exit client-config 
 `pvm upgrade` verifies the release, checks that the new version accepts your QEMU, saves a recovery point, replaces the binary, restarts the daemon and starts the VMs that were running. It never changes QEMU or PVM Desktop. `pvm upgrade --rollback` goes back; `--no-backup` keeps no copy of the old binary to go back to.
 
 Update checks are off by default; set `update_check: true` in `~/.pvm/config.yaml` to turn them on.
+
+## Roadmap
+
+High priority:
+
+- `pvm app`: faster window encoding (`scroll` motion vectors, dropping `webp`, native `rgb32`, wider `lz4` lossless threshold, AVX2 video subregions, composited scrolling, `ivshmem` shared memory)
+- WHPX cold-start speed on battery and balanced power plans (2-vCPU gateway with fewer pre-created PCIe root ports, minimal gateway userspace, leaner guest boot services)
+
+Next:
+
+- PVM Desktop: a tray icon
+- `pvm desktop --modern`, the desktop as a host window, by default (1.6.x)
+- `pvm app` on WSL2
+- PerfVM on WHPX: a long soak on an AMD host
+
+Details and candidates are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Documentation
 

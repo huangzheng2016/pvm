@@ -8,12 +8,12 @@ import (
 	"github.com/huangzheng2016/pvm/internal/cli"
 )
 
-const usage = `pvm %s — personal virtual machines
+const usage = `pvm %s — Personal Virtual Machine: isolated VMs that reach the network only through the exit you choose
 
 usage: pvm <command> [args]
 
 vm:
-  create        create (and start) a vm
+  create        create (and start) a vm (--detach | --list | --attach <vm> | --resume <vm> | --cancel <vm> [--delete])
   clone         clone a stopped vm: pvm clone dev1 dev2 [--inherit-ports] [--no-start] [--no-wait]
   list|ls       list vms; STATUS is stopped, starting (<stage>), ready or failed (gateways: running)
   start|stop    start/stop a vm (start waits for provisioning; --no-wait returns early; stop needs the name)
@@ -28,13 +28,13 @@ vm:
   exec          run a command via the guest agent (no network needed): pvm exec [--yes] [dev1] cmd...
   logs          stream a vm console: pvm logs [dev1] [--follow] [--tail N]
   desktop       open the vm's xfce desktop: pvm desktop [dev1] [--legacy|--modern] [--open] [--stop] [--size WxH] [--public] [--yes]
-                (--legacy, the default: a noVNC page; --modern: an xpra window with the vm's app settings)
+                (default / --modern: an xpra window with the vm's app settings; --legacy: a noVNC page in a browser)
   app           show one vm app as a host window (xpra): pvm app [dev1] -- gedit | pvm app [dev1] https://example.com
                 [--name ID] [--kiosk] [--no-attach] [--yes]; pvm app ls [vm] | stop [dev1] <id>|--all | attach [dev1]
-                pvm app config [dev1] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both] [--motion default|system|reduce|full]
-                [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--audio-silence skip|send] [--render-cpus N]
+                pvm app config [dev1] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--notifications on|off] [--audio off|out|both] [--motion default|system|reduce|full]
+                [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--passkeys off|host] [--audio-silence skip|send] [--render-cpus N]
                 inside a workspace a command starts in the matching directory
-                pvm app catalog | pvm app install [dev1] <id>... [--yes]: install built-in catalog apps in the vm
+                pvm app catalog | install | upgrade | uninstall | source | plugin: manage built-in and pluginized catalog apps
   default       show or set the default vm: pvm default [<vm>|--clear]; pvm image default [<distro:version>|--clear]
   autostart     vms that start when the daemon starts at login: pvm autostart [<vm> on|off]
   power         schedule vms by load (windows): pvm power [auto|off]; idle vms run in eco on efficiency
@@ -71,11 +71,12 @@ workspace:
 
 network:
   map           map ports: pvm map [dev1] 8080:80 [--udp] | ls | rm <port> [--udp]
-  route         vm default route: pvm route dev1 --via my-exit|direct|noexit|default (noexit: no external egress; default: follow the cluster default)
-                split rules: pvm route add direct|proxy|internal [--domain-suffix|--domain-prefix|--domain-keyword|--cidr] <v> [--via <exit|noexit>] [--dns <srv>]
-                inspect: pvm route ls | pvm route explain dev1 example.com | pvm route rm <index>
+  route         vm default route: pvm route dev1 --via my-exit|exit-group|rule-group|direct|noexit|default (noexit: no external egress; default: follow the cluster default)
+                split-rule groups: pvm route group create <g> | add <g> direct|proxy|internal ... | move <g> <from> <to> | remove-rule <g> <i> | rm <g>
+                inspect: pvm route ls | pvm route explain dev1 example.com | pvm route legacy clear -y
   dns           inspect fake-ip mappings: pvm dns ls
-  exit          manage exit nodes: add (--transport auto=probe&pick fastest) | add-warp | set | ls | rm | test [--speed]
+  exit          manage exit nodes: add (--transport auto=probe&pick fastest) | add-warp | set | ls | rm | test [--only P,...] [--speed]
+                exit groups (ordered failover): pvm exit group ls | set <group> <exit1> <exit2>... | rm <group>
                 add cloudflare warp: pvm exit add-warp my-warp
                 set up a vps over ssh and add it: pvm exit deploy my-exit --ssh root@vps.example.com [--user-mode]
                 join an exit with an invite: pvm exit add my-exit --invite <pvmx1:...|->
@@ -86,7 +87,9 @@ image:
   image fetch   download a base image (ubuntu:26.04, debian:13)
   image build   bake a golden image (docker + firefox + xfce desktop preinstalled; ubuntu/debian only)
                 flags: --keep-vm --fresh --cpus N --mem MB --disk GB
-  image list    list base and golden images
+  image list    list base and golden images with size, recipe state and dependent VMs
+  image rm      remove golden or base images not used by any VM: <distro:version> [vN] [--base] [-y]
+  image prune   reclaim unreferenced old golden versions and orphan image files [--dry-run] [-y]
   image default show, set or clear the image pvm create uses without --image: [<distro:version>|--clear]
 
 qemu:
@@ -107,14 +110,14 @@ other:
   version       print version
   skill         print the embedded pvm skill doc (install into agent skills)
   security      print the embedded security boundaries and verification guide
-  upgrade       self-upgrade and restart the daemon: pvm upgrade [--check] [--to <tag>] [--no-restart] [--no-backup] [-y] | pvm upgrade --rollback [-y]
+  upgrade       self-upgrade and restart the daemon: pvm upgrade [--check] [--to <tag>] [--no-restart] [--no-backup] [-y] | pvm upgrade --desktop [--installer exe|msi|dmg|deb|tar.gz] [--to <tag>] [--check] [-y] | pvm upgrade --rollback [-y]
 
 common choices:
   images        ubuntu:26.04 | ubuntu:24.04 | debian:13 | debian:12
   transports    udp (default, wireguard) | tcp (wireguard over tcp; pvm exits only)
   providers     pvm-exit | cloudflare warp (udp only)
   nat backends  auto | nft | iptables | userspace (no root; icmp via ping socket)
-  route via     direct | noexit | <exit-name>  (for example: my-exit)
+  route via     direct | noexit | <exit-name> | <exit-group> | <rule-group>  (for example: my-exit)
   backend       auto | native | wsl (windows only; PVM_BACKEND or config.yaml backend)
 
 create options:
@@ -132,6 +135,17 @@ create options:
   --smbios-spoof  spoof dmi as a dell optiplex desktop
   --share MODE  private (default), global, or none
   --qemu BUILD  pin the vm to a QEMU build: a pvm-qemu tag or official (default: follow the default build)
+  --clipboard M app clipboard sharing: off, to-guest, to-host, or both
+  --drop M      app file drag-and-drop into ~/Downloads: off or on
+  --notifications M app desktop notifications forwarded to host: on or off
+  --audio M     app audio: out (speakers), both (speakers + mic), or off
+  --keyring M   app login keyring: off or host (auto-unlocked from host password)
+  --passkeys M  app virtual FIDO2 passkey device: off or host (host-verified vault)
+  -y, --yes     skip interactive functional settings prompts and accept defaults
+  --exit VIA    route the VM and creation downloads through an exit, exit group, rule group, direct, or noexit
+  --app ID      catalog app or plugin id to install once the VM is ready (repeatable or comma-separated)
+  --base        create from the plain base image (skip golden, no auto-bake)
+  --detach      start creation in the daemon background pipeline and return immediately
   --no-start    create disk and metadata without starting the vm
   --no-wait     return before cloud-init finishes
 
@@ -175,6 +189,7 @@ func main() {
 	switch os.Args[1] {
 	case "audit", "capabilities", "diag", "doctor", "route", "upgrade", "version", "--version", "-v", "skill", "security", "exit-agent", "agent", "gateway", "qemu", "__snapshot-pipe-out", "__snapshot-pipe-in", "__probe-rtt":
 	default:
+		cli.MaybeNotifyOldDesktop()
 		cli.MaybeNotifyOldSnapshots()
 		cli.MaybeNotifyUpgrade()
 	}
@@ -252,7 +267,7 @@ func main() {
 		code = cli.CmdAutostart(args)
 	case "power":
 		code = cli.CmdPower(args)
-	case "default":
+	case "default", "default-vm":
 		code = cli.CmdDefault(args)
 	case "doctor":
 		code = cli.CmdDoctor(args)

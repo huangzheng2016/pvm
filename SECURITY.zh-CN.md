@@ -61,6 +61,8 @@ PVM Desktop（macOS、Linux 和 Windows 上的 `pvm-desktop`）是同一个 daem
 
 - **剪贴板**：Xpra 客户端即使在自己的窗口都没有焦点时也会发送宿主机剪贴板，所以 pvm 从不让 Xpra 把宿主机内容带进虚拟机。宿主机内容只经 pvm 自己的桥进入，只在该虚拟机的某个窗口位于前台时进入，且从不发送密码管理器标记为 `ExcludeClipboardContentFromMonitorProcessing` 的内容。除非虚拟机的策略允许，daemon 会拒绝剪贴板数据流。
 - **拖放**：开启拖放时，拖到虚拟机窗口上的文件会上传到虚拟机，但不会在里面被打开；虚拟机发给宿主机的文件需要用户在宿主机对话框里确认。关闭拖放时，客户端在两个方向上都拒绝文件传输。
+- **通知**：`--notifications on`（默认 `off`）经由 `pvm.stream` 将虚拟机内的 `org.freedesktop.Notifications` 转发到宿主机系统通知中心。宿主机侧会移除客户机传入的标记、图标与动作按钮，截断标题与正文，限制突发频率，并强制加上 `[<vm>]` 前缀以防冒充宿主机系统提示。除非虚拟机策略允许，daemon 会拒绝通知数据流。
+- **通行密钥**：`--passkeys host`（默认 `off`）在虚拟机内暴露一个由宿主机加密凭据库驱动的虚拟 CTAP2 FIDO2 设备（`/dev/uhid` -> `/dev/hidraw*`，仅虚拟机用户可读写），凭据库以 AES-256-GCM 加密保存在宿主机 `~/.pvm/vms/<vm>/app/passkeys.enc`（密钥位于 `passkeys.secret`，AAD 绑定虚拟机名）。私钥永不进入虚拟机，宿主机自身的通行密钥与其他虚拟机的凭据库也永不互通。每次创建凭据与登录签名都必须经过宿主机系统验证（Windows Hello、macOS Touch ID / 密码或 Linux 确认弹窗），且明确展示 `[<vm>]`、依赖方域名和账号。损坏的密钥或凭据库文件会直接报错拒绝使用，绝不静默覆盖。
 
 应用显示环境的 Secret Service 密钥环用 `pvm app config <vm> --keyring off|host` 按虚拟机设置：
 
@@ -68,11 +70,12 @@ PVM Desktop（macOS、Linux 和 Windows 上的 `pvm-desktop`）是同一个 daem
 - `host`：虚拟机的 `login` 密钥环用 pvm 保存在宿主机上的随机密码加密（`~/.pvm` 下该虚拟机 app 目录中的 `keyring.secret`），在任何应用启动前经 SSH stdin 发送以解锁密钥环。虚拟机里的机密（比如 Claude Desktop 的登录信息）在磁盘上是加密的。能读取宿主机 `~/.pvm` 的人能读到这个密码。密钥环解锁期间，虚拟机用户和虚拟机内的 root 能读取其中的机密。pvm 从不更换这个密码，也从不改动带有非 pvm 设置的密码的密钥环：这种情况下 `pvm app` 会拒绝启动应用。
 - 在已有未加密 `login` 密钥环（空密码，如无密码桌面登录所创建）的虚拟机上显式启用 `host` 时，会用 `host` 密码将它加密，从而保留其中已有的机密。未启用 `--keyring host` 的虚拟机不会被改动。
 
-`pvm app install` 通过客户机 agent 在虚拟机内以 root 运行安装脚本：
+`pvm app install` 和 `pvm app upgrade` 通过客户机 agent 在虚拟机内以 root 运行目录和应用插件脚本：
 
-- 脚本内置在 pvm 二进制里，`pvm app catalog` 列出的每个应用一份。daemon 只接受目录里的 id，不接受调用方提供的脚本、路径或 URL。
-- 所有下载都在虚拟机内进行，经虚拟机的路由和出口出网，受与其他流量相同的 kill-switch 约束；宿主机 daemon 不下载任何东西。
-- Claude Code 和 Claude Desktop 来自 Anthropic 的 APT 仓库，签名密钥指纹与固定值不符时脚本会拒绝。Codex 没有签名仓库：它的安装程序经 HTTPS 从厂商获取，并以虚拟机用户身份运行，因此这项安装依赖 TLS 和安装程序自己的校验和检查。
+- 内置应用（`firefox`、`gedit`、`thunar`）编译在 `pvm` 二进制中；厂商和第三方应用（`claude-code`、`claude-desktop`、`codex` 及社区插件）以 `.pvmapp` 插件包形式存放在宿主机 `~/.pvm/apps/`（规范见 `docs/plugin-spec/v1.zh-CN.md`）。
+- 远程插件源索引（`index.json` + `index.json.sig`）与独立 `.pvmapp` 包均在纯 Go 中使用 OpenSSH `SSHSIG`（默认 `ecdsa-sha2-nistp384`，同时接受 `ecdsa-sha2-nistp521` 和 `ssh-ed25519`，拒绝 `ssh-rsa`/`ssh-dss`）与逐包 SHA-256 校验。默认官方源 `official` 在 `pvm` 中固定其 ECDSA P-384 公钥（`SHA256:Z3HUI0D1YUwiVvCMDedn80FjovmbhvsYJMXRfNpEGc4`）。安装未签名的本地包必须显式传入 `--allow-unsigned`，覆盖内置应用或来自其他来源的同名插件必须显式传入 `--override`。
+- 宿主机侧的 `pvm app source sync` 和 `pvm app plugin install` 仅获取轻量的 `.pvmapp` 配方元数据与脚本；所有实际的应用软件包下载均在虚拟机内进行，经虚拟机的路由和出口出网，受与其他流量相同的 fail-closed kill-switch 约束。
+- 宿主机配方同步不会静默修改已有虚拟机；虚拟机内软件升级仅在用户显式执行 `pvm app upgrade` 时运行。官方 Anthropic 插件（`claude-code`、`claude-desktop`）在各自插件脚本中固定了 Anthropic APT 密钥指纹；`codex` 经 HTTPS 获取 OpenAI 安装脚本并以虚拟机用户身份运行。
 
 ## 共享文件与缓存一致性
 
@@ -107,10 +110,10 @@ pvm 拒绝共享的内容：
 
 - 选了出口时，未匹配规则的 IPv4 流量应走该隧道。隧道失败时，这些流量必须保持断网，而不是改为直连出网，也不是改走集群默认出口等其他出口：每个出口的路由表都以 blackhole 兜底，隧道断开、重连或重建期间流量被丢弃，不会交给下一条路由规则。WireGuard 握手成功本身并不能证明 DNS、TCP、UDP 或 ICMP 转发正常。
 - `noexit` 以及指向未登记出口的路由，会在网关上阻断该虚拟机的全部外部出网（上行网络和所有隧道）；它的 DNS 查询，包括命中规则的域名，都返回 SERVFAIL，不会到达任何解析器。集群内的名字、集群内流量、SSH 和端口映射保持可用。
-- `--via noexit` 的代理规则只阻断它匹配的目标，对所有虚拟机生效：连接匹配域名的请求在网关上被拒绝（该域名仍分配 fake-IP，但从不真正解析），发往匹配网段的流量被丢弃。规则生效前 guest 已解析过的域名会沿用缓存里的真实地址，直到缓存过期；要让域名屏蔽立即完整生效，需在 guest 里执行 `resolvectl flush-caches`，并重启自带 DNS 缓存的程序。
+- 规则组中 `--via noexit` 的代理规则会对使用该规则组（或跟随 `pvm route default --via <group>`，此时规则组内未命中的流量也会被末尾的 `noexit` 拦截）的虚拟机阻断其匹配目标：连接匹配域名的请求在网关上被拒绝（该域名仍分配 fake-IP，但从不真正解析），发往匹配网段的流量被丢弃。规则生效前 guest 已解析过的域名会沿用缓存里的真实地址，直到缓存过期；要让域名屏蔽立即完整生效，需在 guest 里执行 `resolvectl flush-caches`，并重启自带 DNS 缓存的程序。
 - 显式的 `direct`、`internal` 和绕过规则是例外。即使虚拟机有默认出口，它们也可能让流量和 DNS 经宿主机上行网络发出。在把一台虚拟机视为“只走出口”之前，先检查完整的规则集。
 - 直连出网（包括三层转发的直连虚拟机，以及按直连规则走的 fake-ip TCP/UDP/ICMP 中继）会丢弃私有（RFC1918）、回环、链路本地、CGNAT、基准测试和组播/保留地址，包括 slirp 的宿主机回环（`10.0.2.2`），除非有显式的 `internal` 域名规则或 `direct --cidr` 规则放行。解析到私有地址的普通直连域名规则不会隐式放行局域网访问。
-- 发往出口的流量在网关上也做同样的丢弃，不依赖出口本身：链路本地/元数据地址和其他非公网地址不会进入出口隧道。例外是出口服务器自己的隧道内地址（用于探测），以及显式 `pvm route add proxy --cidr <subnet> --via <exit>` 规则发往该出口的网段，后者还需出口服务器在配置里用 `domain_allow_cidr` 放行。
+- 发往出口的流量在网关上也做同样的丢弃，不依赖出口本身：链路本地/元数据地址和其他非公网地址不会进入出口隧道。例外是出口服务器自己的隧道内地址（用于探测），以及显式 `pvm route group add <group> proxy --cidr <subnet> --via <exit>` 规则（绑定到虚拟机或集群默认线路）发往该出口的网段，后者还需出口服务器在配置里用 `domain_allow_cidr` 放行。
 
 准入与暂停：
 

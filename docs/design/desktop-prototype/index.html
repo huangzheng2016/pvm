@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PVM Desktop 改版原型</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="proto-bar" id="protoBar"></header>
+<div class="desktop" id="desktop">
+  <div class="desk-icons" id="deskIcons" role="listbox" aria-label="桌面"></div>
+  <section class="win" id="win" aria-label="PVM Desktop">
+    <div class="titlebar" id="titlebar"></div>
+    <div class="win-body">
+      <nav class="side" id="side" aria-label="主导航"></nav>
+      <main class="main" id="main" tabindex="-1"><div id="view"></div></main>
+      <aside class="drawer" id="drawer" hidden aria-labelledby="drawerTitle"></aside>
+      <div class="launcher" id="launcher" hidden role="dialog" aria-modal="false" aria-label="应用菜单"></div>
+      <div class="toasts" id="toasts"></div>
+    </div>
+  </section>
+  <div id="appWins"></div>
+</div>
+<div class="lcards" id="lcards" aria-live="polite"></div>
+<div class="popup startmenu" id="startMenu" hidden role="dialog" aria-label="开始"></div>
+<footer class="taskbar" id="taskbar"></footer>
+<div id="menus"></div>
+<dialog class="dlg" id="dlg" aria-labelledby="dlgTitle"></dialog>
+<div class="sr-only" id="live" aria-live="polite"></div>
+<script src="core.js"></script>
+<script src="steps.js"></script>
+<script src="views.js"></script>
+<script src="desk.js"></script>
+<script src="dialogs.js"></script>
+<script src="main.js"></script>
+<script src="wizard.js"></script>
+</body>
+</html>

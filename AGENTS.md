@@ -57,13 +57,14 @@
 - Go 使用 1.27；只构建宿主原生架构（darwin/arm64、linux/amd64、windows/amd64 host，其中 Windows 支持 WSL2 桥接与原生 WHPX/QEMU 双模式）。Linux amd64/arm64 release 二进制用于对应 VPS，不做跨架构 host 模拟。
 - 完整构建使用 Go 1.27.5 和 garble v0.18.0：`go install mvdan.cc/garble@v0.18.0`；CI 固定这两个版本。
 - `./script/build.sh` 从 `./cmd/agent` 构建专用 guest，使用 garble `-tiny`、固定 seed、`-trimpath`、`-buildvcs=false` 和空 build ID，再构建 gateway、assetpack 和带 `embedassets` 的 host 二进制。根目录 `./pvm` 是构建产物，不是源码，验证后必须删除。
-- `./script/build-desktop.sh` 构建 `pvm-desktop.exe`，需要 Node.js 24（npm）：先在 `cmd/pvm-desktop/frontend` 执行 `npm ci && npm run build`，再交叉编译；`go build/vet/test ./...` 不需要先构建前端。根目录 `./pvm-desktop.exe` 同样是构建产物。
+- `./script/build-desktop.sh` 构建当前平台（或通过 `PVM_DESKTOP_TARGET=darwin|linux|windows` 指定目标）的 PVM Desktop 到 `dist/desktop/`，需要 Node.js 24（npm，Linux 上还需 GTK/WebKitGTK 开发头文件）：先在 `cmd/pvm-desktop/frontend` 执行 `npm ci && npm run build`，再编译；`go build/vet/test ./...` 不需要先构建前端或 GUI 头文件。根目录 `./pvm-desktop.exe` 和 `dist/` 同样是构建产物。
 - 常规提交和发布默认通过 `go test ./...`、`go vet ./...`、`sh -n scripts/install.sh` 和必要构建，不把全仓 `go test -race` 作为门槛。
 - 不要在 Windows 宿主上运行全仓 `go test ./...`：测试套件按 Unix 编写（文件权限位、`/tmp` 等路径、symlink、`ip`/`gh`/`bash` 等工具），在 Windows 上大量失败且与改动无关；`internal/cli` 测试还会反复拉起自身进程，留下大量 `cli.test.exe` 拖慢机器。Windows 上只运行与改动相关的定向测试（`go test ./internal/<pkg> -run '<Name>'`），全仓测试以 Linux/macOS（CI 或 WSL2）为准。
 - 修改并发或状态路径时，仍须完成相关包的定向测试和必要行为验证；仅在专项任务或用户明确要求时，对相关包运行 `go test -race`。
 - 功能改动必须验证真实行为：CLI 帮助和参数、伪终端 SSH、create/start/readiness、失败回滚、挂载、端口和出口链路。只做编译或 import 检查不算完成；不能验证的项目要在交付说明中列明。
 - 修改 QEMU 选择、门槛、探测、CPU 参数或快照绑定时，至少用一个项目构建和一个官方构建验证 create、start、readiness、快照创建与恢复，以及隧道断开时 VM 断网。
 - 修改文档示例、CLI 文本或嵌入文档时，同时检查源码、`README.md` 及其中文版 `README.zh-CN.md`（两者内容保持同步）、`SKILL.md`、`SECURITY.md` 及其中文版 `SECURITY.zh-CN.md`（同步；只有英文版 embed）和构建后 `pvm skill`/`pvm security` 的输出，避免文档与实现漂移。
+- 发布说明写在 `docs/release-notes/vX.Y.Z.md`（英文）和 `vX.Y.Z.zh-CN.md`（简体中文），两者内容保持同步，文件第一行分别为 `English | [简体中文](vX.Y.Z.zh-CN.md)` 和 `[English](vX.Y.Z.md) | 简体中文`。打正式版 tag 前两者都要合入；GitHub Release 正文用英文文件，把第一行的中文链接换成指向 master 上该文件的绝对地址。
 
 ## Hard Constraints
 
