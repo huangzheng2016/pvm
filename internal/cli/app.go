@@ -31,6 +31,10 @@ const appUsage = `[<vm>] <url> [--name ID] [--kiosk] [--no-attach] [--yes]
        pvm app ls [<vm>]
        pvm app catalog
        pvm app install [<vm>] <id>... [--yes]
+       pvm app upgrade [<vm>] [<id>... | --all] [-y|--yes] [--json]
+       pvm app uninstall [<vm>] <id>... [-y|--yes] [--json]
+       pvm app source ls | add <name> <url> --key <key-or-file> | rm <name> | sync [<name>]
+       pvm app plugin ls | install <id|file|url> [--key <key-or-file>] [--allow-unsigned] [--override] | rm <id> | keygen | pack | sign | verify
        pvm app stop [<vm>] [<id> | --all]
        pvm app attach [<vm>] [--yes]
        pvm app config [<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--notifications on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--passkeys off|host] [--motion default|system|reduce|full]`
@@ -132,8 +136,14 @@ func CmdApp(args []string) int {
 		return 0
 	case "install":
 		return cmdAppInstall(p, args[1:])
+	case "upgrade":
+		return cmdAppUpgrade(p, args[1:])
 	case "uninstall":
 		return cmdAppUninstall(p, args[1:])
+	case "source":
+		return cmdAppSource(p, args[1:])
+	case "plugin":
+		return cmdAppPlugin(p, args[1:])
 	case "stop":
 		fs := newFlagSet("app stop", "[<vm>] [<id> | --all]")
 		all := fs.Bool("all", false, "stop every app in the vm")
@@ -988,7 +998,32 @@ func cmdAppInstall(p *paths.Paths, args []string) int {
 	}
 	vmName, list, err := splitInstallArgs(fs.Args(), catalog)
 	if err != nil {
-		return failErr(err)
+		// Fall back to VM receipts when a host plugin was removed after installing into a VM.
+		rawArgs := fs.Args()
+		candidateVM := ""
+		candidateIDs := rawArgs
+		if len(rawArgs) > 1 && !slices.ContainsFunc(catalog, func(a catalogApp) bool { return a.ID == rawArgs[0] }) {
+			candidateVM, candidateIDs = rawArgs[0], rawArgs[1:]
+		}
+		resolvedVM, _, _, rerr := resolveVM(c, p, candidateVM)
+		if rerr != nil {
+			return failErr(err)
+		}
+		var installed []apps.VMAppInfo
+		if gerr := c.Get("/v1/vms/"+resolvedVM+"/apps/installed", &installed); gerr != nil {
+			return failErr(err)
+		}
+		for _, inst := range installed {
+			if !slices.ContainsFunc(catalog, func(a catalogApp) bool { return a.ID == inst.ID }) {
+				catalog = append(catalog, catalogApp{ID: inst.ID, Name: inst.Name, Window: inst.Window})
+			}
+		}
+		vmName, list, err = splitInstallArgs(fs.Args(), catalog)
+		if err != nil {
+			_ = candidateIDs
+			return failErr(err)
+		}
+		vmName = resolvedVM
 	}
 	if vmName, _, _, err = resolveVM(c, p, vmName); err != nil {
 		return failErr(err)
@@ -1248,7 +1283,32 @@ func cmdAppUninstall(p *paths.Paths, args []string) int {
 	}
 	vmName, list, err := splitInstallArgs(fs.Args(), catalog)
 	if err != nil {
-		return failErr(err)
+		// Fall back to VM receipts when a host plugin was removed after installing into a VM.
+		rawArgs := fs.Args()
+		candidateVM := ""
+		candidateIDs := rawArgs
+		if len(rawArgs) > 1 && !slices.ContainsFunc(catalog, func(a catalogApp) bool { return a.ID == rawArgs[0] }) {
+			candidateVM, candidateIDs = rawArgs[0], rawArgs[1:]
+		}
+		resolvedVM, _, _, rerr := resolveVM(c, p, candidateVM)
+		if rerr != nil {
+			return failErr(err)
+		}
+		var installed []apps.VMAppInfo
+		if gerr := c.Get("/v1/vms/"+resolvedVM+"/apps/installed", &installed); gerr != nil {
+			return failErr(err)
+		}
+		for _, inst := range installed {
+			if !slices.ContainsFunc(catalog, func(a catalogApp) bool { return a.ID == inst.ID }) {
+				catalog = append(catalog, catalogApp{ID: inst.ID, Name: inst.Name, Window: inst.Window})
+			}
+		}
+		vmName, list, err = splitInstallArgs(fs.Args(), catalog)
+		if err != nil {
+			_ = candidateIDs
+			return failErr(err)
+		}
+		vmName = resolvedVM
 	}
 	if vmName, _, _, err = resolveVM(c, p, vmName); err != nil {
 		return failErr(err)

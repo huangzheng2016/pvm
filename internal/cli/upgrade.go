@@ -71,15 +71,28 @@ func latestReleaseTag(client *http.Client) (string, error) {
 }
 
 func CmdUpgrade(args []string) int {
-	fs := newFlagSet("upgrade", "[--check] [--to <tag>] [--rollback] [--no-restart] [--no-backup] [-y]")
+	args = scanJSONFlag(args)
+	fs := newFlagSet("upgrade", "[--check] [--to <tag>] [--rollback] [--no-restart] [--no-backup] [--desktop [--installer exe|msi|dmg|deb|tar.gz] [--out <path>]] [-y] [--json]")
 	rollback := fs.Bool("rollback", false, "restore the saved binary and previously running VMs")
 	check := fs.Bool("check", false, "only report current vs latest version")
 	to := fs.String("to", "", "upgrade to a specific tag")
 	noRestart := fs.Bool("no-restart", false, "replace the binary without restarting the daemon")
 	noBackup := fs.Bool("no-backup", false, "keep no copy of the current binary to roll back to")
+	desktopMode := fs.Bool("desktop", false, "check or download the verified PVM Desktop installer for this platform")
+	installer := fs.String("installer", "", "with --desktop: exe | msi | dmg | deb | tar.gz (default: auto-detect)")
+	outPath := fs.String("out", "", "with --desktop: save the verified installer to this path")
 	yes := fs.Bool("y", false, "skip confirmation")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *desktopMode {
+		if fs.NArg() != 0 || *rollback || *noRestart || *noBackup {
+			return fatalf("incompatible upgrade arguments")
+		}
+		return cmdUpgradeDesktop(*check, *to, *installer, *outPath, *yes)
+	}
+	if *installer != "" || *outPath != "" {
+		return fatalf("--installer and --out require --desktop")
 	}
 	if fs.NArg() != 0 || (*rollback && (*check || *to != "" || *noBackup)) || (*check && (*noRestart || *noBackup)) {
 		return fatalf("incompatible upgrade arguments")
@@ -114,6 +127,9 @@ func CmdUpgrade(args []string) int {
 		tag, err = latestReleaseTag(client)
 		if err != nil {
 			return fatalf("query latest release: %v", err)
+		}
+		if p, perr := paths.Default(); perr == nil {
+			saveUpgradeCheckCache(p, tag)
 		}
 	}
 	if !releaseTagPattern.MatchString(tag) {

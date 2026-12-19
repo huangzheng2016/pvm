@@ -66,10 +66,13 @@ func (r *idleReader) Read(p []byte) (int, error) {
 
 // download fetches url into dest, resuming dest+".part" with HTTP Range,
 // retrying three times, and refusing more than size bytes.
-func download(ctx context.Context, rawURL, dest string, size int64, progress func(done, total int64)) error {
-	client, err := downloadClient()
-	if err != nil {
-		return err
+func download(ctx context.Context, client *http.Client, rawURL, dest string, size int64, progress func(done, total int64)) error {
+	if client == nil {
+		var err error
+		client, err = downloadClient()
+		if err != nil {
+			return err
+		}
 	}
 	part := dest + ".part"
 	var lastErr error

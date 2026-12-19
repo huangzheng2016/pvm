@@ -1,0 +1,6 @@
+name: gedit
+description: GNOME's plain text editor; pvm's golden images already have it
+homepage: https://gedit-text-editor.org/
+source: official
+window: true
+start: gedit

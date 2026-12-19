@@ -258,7 +258,8 @@ func (c *Client) GetStreamContext(ctx context.Context, path string) (*http.Respo
 		return nil, err
 	}
 	c.setAuthHeader(req)
-	resp, err := c.http.Do(req)
+	streamClient := &http.Client{Transport: c.http.Transport}
+	resp, err := streamClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -267,6 +268,33 @@ func (c *Client) GetStreamContext(ctx context.Context, path string) (*http.Respo
 		return nil, decodeResp(resp, nil)
 	}
 	return resp, nil
+}
+
+// Events subscribes to GET /v1/events until ctx is cancelled or the stream
+// closes, calling onEvent for each state-change event.
+func (c *Client) Events(ctx context.Context, onEvent func()) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://d/v1/events", nil)
+	if err != nil {
+		return err
+	}
+	c.setAuthHeader(req)
+	streamClient := &http.Client{Transport: c.http.Transport}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return decodeResp(resp, nil)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		var ev stateEvent
+		if json.Unmarshal(sc.Bytes(), &ev) == nil && ev.Type == "state" && onEvent != nil {
+			onEvent()
+		}
+	}
+	return sc.Err()
 }
 
 func (c *Client) getCtx(ctx context.Context, path string, out any) error {
@@ -284,14 +312,18 @@ func (c *Client) getCtx(ctx context.Context, path string, out any) error {
 }
 
 func (c *Client) Post(path string, body, out any) error {
-	return c.send("POST", path, body, out)
+	return c.sendContext(context.Background(), "POST", path, body, out)
+}
+
+func (c *Client) PostContext(ctx context.Context, path string, body, out any) error {
+	return c.sendContext(ctx, "POST", path, body, out)
 }
 
 func (c *Client) Put(path string, body, out any) error {
-	return c.send("PUT", path, body, out)
+	return c.sendContext(context.Background(), "PUT", path, body, out)
 }
 
-func (c *Client) send(method, path string, body, out any) error {
+func (c *Client) sendContext(ctx context.Context, method, path string, body, out any) error {
 	var rdr io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -300,7 +332,7 @@ func (c *Client) send(method, path string, body, out any) error {
 		}
 		rdr = bytes.NewReader(data)
 	}
-	req, err := http.NewRequest(method, "http://d"+path, rdr)
+	req, err := http.NewRequestWithContext(ctx, method, "http://d"+path, rdr)
 	if err != nil {
 		return err
 	}

@@ -111,6 +111,7 @@ func (s *Server) deleteOrphanMember(w http.ResponseWriter, name string, cl *clus
 	s.mu.Lock()
 	delete(s.vms, name)
 	s.mu.Unlock()
+	s.discardStoppedCreateRecord(name)
 	if cleanupErr != nil {
 		writeErr(w, 500, fmt.Errorf("leftover membership deleted, but gateway cleanup is incomplete: %w; run `pvm daemon restart` to reconcile gateway state", cleanupErr))
 		return

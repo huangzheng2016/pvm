@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"testing"
 
 	"github.com/pkg/sftp"
@@ -316,8 +315,9 @@ func TestServeOpenAppendCreate(t *testing.T) {
 func TestRecoveredFailsTheRequest(t *testing.T) {
 	err := func() (err error) {
 		defer recovered(&err)
-		var p *int
-		return errors.New(strconv.Itoa(*p))
+		// Software panic avoids a hardware fault on Windows AMX runners, where
+		// the kernel XSTATE exception frame exceeds a fresh 8 KB goroutine stack.
+		panic("boom")
 	}()
 	if !errors.Is(err, sftp.ErrSSHFxFailure) {
 		t.Fatalf("err = %v, want ErrSSHFxFailure", err)

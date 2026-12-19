@@ -32,6 +32,7 @@ echo "[pvm:step] install"
 if [ "$ID" = ubuntu ]; then
   # the content snaps Firefox needs, which snapd does not retry
   snap_content firefox
+  snap connect firefox:u2f-devices 2>/dev/null || true
   # /usr/bin/firefox calls xdg-settings; without it Firefox still starts,
   # after a "not found" line
   if ! command -v xdg-settings >/dev/null; then

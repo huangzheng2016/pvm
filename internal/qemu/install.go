@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,9 +31,10 @@ type InstallOptions struct {
 	File     string // install this archive instead of downloading it
 	Use      bool   // make it the default even when one is set
 	Unpinned bool   // allow a tag this pvm does not pin, checked with gh
-	Progress func(done, total int64)
-	Log      func(string)
-	Tracker  *progress.Tracker
+	Progress   func(done, total int64)
+	Log        func(string)
+	Tracker    *progress.Tracker
+	HTTPClient *http.Client // optional custom HTTP client (e.g. routed via hostegress)
 }
 
 // InstallResult says what Install did.
@@ -145,7 +147,7 @@ func Install(ctx context.Context, p *paths.Paths, o InstallOptions) (*InstallRes
 				}
 			}
 		}
-		if err := download(ctx, url, archive, pin.Size, dlProgress); err != nil {
+		if err := download(ctx, o.HTTPClient, url, archive, pin.Size, dlProgress); err != nil {
 			return nil, err
 		}
 		if o.Tracker != nil {

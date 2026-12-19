@@ -18,7 +18,6 @@ import (
 
 	"github.com/huangzheng2016/pvm/internal/daemon"
 	"github.com/huangzheng2016/pvm/internal/image"
-	"github.com/huangzheng2016/pvm/internal/native"
 	"github.com/huangzheng2016/pvm/internal/paths"
 	"github.com/huangzheng2016/pvm/internal/progress"
 	"github.com/huangzheng2016/pvm/internal/qemu"
@@ -142,17 +141,20 @@ func CmdImage(args []string) int {
 			{ID: "download", Label: "Base image download"},
 		}, nil, renderer.Emit)
 		tr.Start("download", ref.FileName())
-		baseSet := false
+		var baseTotal int64 = -1
+		var lastDone int64 = -1
 		path, err := image.FetchWithProgress(ref, p.Images, io.Discard, func(done, total int64, cached bool) {
 			if cached {
 				tr.Done("download", fmt.Sprintf("cached (%d MiB)", total>>20), false)
 				return
 			}
-			if !baseSet {
-				baseSet = true
+			if baseTotal < 0 || (baseTotal == 0 && total > 0) || done < lastDone {
+				baseTotal = total
+				lastDone = done
 				tr.SetByteBase("download", done, total, ref.FileName())
 				return
 			}
+			lastDone = done
 			tr.UpdateBytes("download", done, total, ref.FileName())
 		}, *force)
 		if err != nil {
@@ -267,7 +269,7 @@ func createStepSpecs(noStart bool) []progress.StepSpec {
 	return specs
 }
 
-func formatCreateRetryCmd(name, spec, user string, cpus, mem, disk int, noStart, noWait, bare bool, tz, locale, gitEmail, gitName, share string, smbiosSpoof bool, qemuBuild string, virgl bool) string {
+func formatCreateRetryCmd(name, spec, user string, cpus, mem, disk int, noStart, noWait, bare bool, tz, locale, gitEmail, gitName, share string, smbiosSpoof bool, qemuBuild string, virgl bool, clipboard, drop, notifications, audio, keyring, passkeys string) string {
 	parts := []string{"pvm", "create", "--name", name, "--image", spec, "--user", user}
 	if cpus > 0 {
 		parts = append(parts, "--cpus", strconv.Itoa(cpus))
@@ -311,6 +313,24 @@ func formatCreateRetryCmd(name, spec, user string, cpus, mem, disk int, noStart,
 	if virgl {
 		parts = append(parts, "--virgl")
 	}
+	if clipboard != "" {
+		parts = append(parts, "--clipboard", clipboard)
+	}
+	if drop != "" {
+		parts = append(parts, "--drop", drop)
+	}
+	if notifications != "" {
+		parts = append(parts, "--notifications", notifications)
+	}
+	if audio != "" {
+		parts = append(parts, "--audio", audio)
+	}
+	if keyring != "" {
+		parts = append(parts, "--keyring", keyring)
+	}
+	if passkeys != "" {
+		parts = append(parts, "--passkeys", passkeys)
+	}
 	for i, a := range parts {
 		if strings.ContainsAny(a, " \t") {
 			parts[i] = strconv.Quote(a)
@@ -344,7 +364,7 @@ func printCreateRecoveryHint(w io.Writer, name, retryCmd, code, recovery string,
 
 func CmdCreate(args []string) int {
 	args = scanJSONFlag(args)
-	fs := newFlagSet("create", "--image ubuntu:26.04 | --distro ubuntu --version 26.04 --name dev1 [--user U] [--cpus 2] [--mem 4096] [--disk 20] [--qemu <tag>|official] [--virgl] [--no-start] [--json]")
+	fs := newFlagSet("create", "--image ubuntu:26.04 | --distro ubuntu --version 26.04 --name dev1 [--user U] [--cpus 2] [--mem 4096] [--disk 20] [--exit <via>] [--app <id>...] [--qemu <tag>|official] [--virgl] [--no-start] [--detach] [--resume] [--attach] [--cancel] [--list] [--json]")
 	imageSpec := fs.String("image", "", "image spec, e.g. ubuntu:26.04 or debian:13")
 	distro := fs.String("distro", "", "distro alias for --image (e.g. debian)")
 	version := fs.String("version", "", "version alias for --image (e.g. 13)")
@@ -355,6 +375,12 @@ func CmdCreate(args []string) int {
 	disk := fs.Int("disk", 0, "disk GB")
 	noStart := fs.Bool("no-start", false, "create but do not start")
 	noWait := fs.Bool("no-wait", false, "return immediately after boot instead of following provisioning")
+	detach := fs.Bool("detach", false, "start creation in the daemon background pipeline and return immediately")
+	attach := fs.Bool("attach", false, "attach to a running daemon creation pipeline (Ctrl+C detaches without cancelling)")
+	resume := fs.Bool("resume", false, "resume an interrupted or failed daemon creation pipeline")
+	cancel := fs.Bool("cancel", false, "cancel a running daemon creation pipeline or discard a saved checkpoint")
+	deleteOnCancel := fs.Bool("delete", false, "with --cancel, also delete the partially created VM")
+	listJobs := fs.Bool("list", false, "list active, interrupted, and failed daemon creation pipelines")
 	bare := fs.Bool("base", false, "create from the plain base image (skip golden, no auto-bake)")
 	tz := fs.String("tz", "", "guest timezone (IANA, e.g. America/Los_Angeles; default UTC)")
 	locale := fs.String("locale", "", "guest locale (default en_US.UTF-8)")
@@ -364,6 +390,23 @@ func CmdCreate(args []string) int {
 	smbiosSpoof := fs.Bool("smbios-spoof", false, "present commodity PC hardware in DMI instead of QEMU defaults")
 	qemuBuild := fs.String("qemu", "", "pin the VM to a QEMU build: a pvm-qemu tag or official (default: follow the default build)")
 	virgl := fs.Bool("virgl", false, "give the VM a virgl GPU, which renders OpenGL on the host's GPU (a QEMU build with virgl; no RAM snapshots)")
+	exitVia := fs.String("exit", "", "exit, exit group, rule group, direct, noexit, or default")
+	var appIDs stringListFlag
+	fs.Var(&appIDs, "app", "catalog app id to install once the VM is ready (repeatable or comma-separated)")
+	fs.Var(&appIDs, "apps", "comma-separated catalog app ids to install once the VM is ready")
+	clipboard := fs.String("clipboard", "", "app clipboard sharing: off, to-guest, to-host or both")
+	drop := fs.String("drop", "", "app file drag-and-drop into ~/Downloads: off or on")
+	notifications := fs.String("notifications", "", "app notifications forwarded to host OS: off or on")
+	audio := fs.String("audio", "", "app audio: out (speakers), both (speakers + host mic) or off")
+	audioSilence := fs.String("audio-silence", "", "app audio silence: skip or send")
+	renderCPUs := fs.String("render-cpus", "", "vCPUs for Chromium renderers (0 for no limit)")
+	scale := fs.String("scale", "", "host window scale: 1, 1.25, 1.5 or 2")
+	keyring := fs.String("keyring", "", "app login keyring: off or host (unlocked automatically from host password)")
+	passkeys := fs.String("passkeys", "", "app passkeys (WebAuthn / FIDO2): off or host (per-VM host vault with host verification)")
+	gpu := fs.String("gpu", "", "app GPU mode: off or gl")
+	motion := fs.String("motion", "", "app motion mode: default, system, reduce or full")
+	yes := fs.Bool("y", false, "skip interactive functional settings prompts and accept defaults")
+	yesLong := fs.Bool("yes", false, "skip interactive functional settings prompts and accept defaults")
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return 2
@@ -374,6 +417,52 @@ func CmdCreate(args []string) int {
 		fs.Usage()
 		return 2
 	}
+
+	p, err := mustPaths()
+	if err != nil {
+		return failErr(err)
+	}
+	if *listJobs {
+		c, err := ensureDaemon(p)
+		if err != nil {
+			return failErr(err)
+		}
+		return cmdCreateList(c)
+	}
+	if *deleteOnCancel && !*cancel {
+		return fatalf("--delete is only valid with --cancel")
+	}
+	if *cancel {
+		if *name == "" {
+			return fatalf("usage: pvm create --cancel <name> [--delete]")
+		}
+		c, err := ensureDaemon(p)
+		if err != nil {
+			return failErr(err)
+		}
+		return cmdCreateCancel(c, *name, *deleteOnCancel)
+	}
+	if *attach {
+		if *name == "" {
+			return fatalf("usage: pvm create --attach <name>")
+		}
+		c, err := ensureDaemon(p)
+		if err != nil {
+			return failErr(err)
+		}
+		return cmdCreateAttach(c, *name)
+	}
+	if *resume {
+		if *name == "" {
+			return fatalf("usage: pvm create --resume <name> [--detach] [--no-wait]")
+		}
+		c, err := ensureDaemon(p)
+		if err != nil {
+			return failErr(err)
+		}
+		return cmdCreateResume(c, *name, *detach, *noWait)
+	}
+
 	spec, err := resolveImageSpec(*imageSpec, *distro, *version)
 	if err != nil {
 		return failErr(err)
@@ -388,24 +477,30 @@ func CmdCreate(args []string) int {
 	if err := vm.ValidateName(*name); err != nil {
 		return failErr(err)
 	}
+	if err := validateCreateAppConfig(*clipboard, *drop, *notifications, *audio, *keyring, *passkeys); err != nil {
+		return failErr(err)
+	}
+	if err := validateExtendedCreateAppConfig(*audioSilence, *renderCPUs, *scale, *gpu, *motion); err != nil {
+		return failErr(err)
+	}
 	if *user == "" {
 		if !stdinIsTTY() {
 			return failErr(errors.New("--user is required when stdin is not interactive"))
 		}
 		*user = promptUsername()
 	}
-
-	p, err := mustPaths()
-	if err != nil {
-		return failErr(err)
+	skipPrompt := *yes || *yesLong || *detach
+	if stdinIsTTY() && !jsonOutput && !skipPrompt && *clipboard == "" && *drop == "" && *notifications == "" && *audio == "" && *keyring == "" && *passkeys == "" {
+		*clipboard, *drop, *notifications, *audio, *keyring, *passkeys = promptCreateAppSettings(os.Stdin, os.Stdout)
 	}
+
 	if spec == "" {
 		spec, err = resolveDefaultImage(p)
 		if err != nil {
 			return failErr(err)
 		}
 	}
-	retryCmd := formatCreateRetryCmd(*name, spec, *user, *cpus, *mem, *disk, *noStart, *noWait, *bare, *tz, *locale, *gitEmail, *gitName, *share, *smbiosSpoof, *qemuBuild, *virgl)
+	retryCmd := formatCreateRetryCmd(*name, spec, *user, *cpus, *mem, *disk, *noStart, *noWait, *bare, *tz, *locale, *gitEmail, *gitName, *share, *smbiosSpoof, *qemuBuild, *virgl, *clipboard, *drop, *notifications, *audio, *keyring, *passkeys)
 	renderer := NewProgressRenderer("Create "+*name, jsonOutput)
 	hist := progress.NewHistory(p.StepTimes(), p.StepTimesLock())
 	tr := progress.NewTracker("create", *name, createStepSpecs(*noStart), hist, renderer.Emit)
@@ -438,10 +533,6 @@ func CmdCreate(args []string) int {
 		return 1
 	}
 
-	// Pre-validate before potentially spending minutes downloading or baking an image.
-	if _, err := os.Lstat(p.VMDir(*name)); err == nil {
-		return failCreate("image", "already_exists", fmt.Sprintf("vm %q already exists", *name), "", false)
-	}
 	if *tz != "" {
 		if err := vm.ValidateTZ(*tz); err != nil {
 			return failCreate("image", "invalid_input", err.Error(), "", false)
@@ -455,8 +546,7 @@ func CmdCreate(args []string) int {
 	if err := vm.ValidateSpec(&vm.Spec{User: *user, GitEmail: *gitEmail, GitName: *gitName}, nil); err != nil {
 		return failCreate("image", "invalid_input", err.Error(), "", false)
 	}
-	ref, err := image.Resolve(spec)
-	if err != nil {
+	if _, err := image.Resolve(spec); err != nil {
 		return failCreate("image", "invalid_input", err.Error(), "", false)
 	}
 
@@ -483,74 +573,12 @@ func CmdCreate(args []string) int {
 	}
 	*share = shareMode
 
-	tr.Start("image", spec)
-	imgDistro, imgVersion, _ := strings.Cut(spec, ":")
-	var golden *image.GoldenEntry
-	if !*bare && imgDistro != "" {
-		golden, err = image.LatestGolden(p.Images, imgDistro, imgVersion)
-		if err != nil {
-			return failCreate("image", "image_error", "golden catalog: "+err.Error(), "", false)
-		}
-	}
-	switch {
-	case *bare:
-		stem := strings.ReplaceAll(spec, ":", "-") + "-" + native.Arch + ".qcow2"
-		if fi, err := os.Stat(p.Images + "/" + stem); err == nil {
-			tr.Done("image", fmt.Sprintf("cached base (%d MiB)", fi.Size()>>20), false)
-		} else {
-			baseSet := false
-			if _, err := image.FetchWithProgress(ref, p.Images, io.Discard, func(done, total int64, cached bool) {
-				if cached {
-					tr.Done("image", fmt.Sprintf("cached base (%d MiB)", total>>20), false)
-					return
-				}
-				if !baseSet {
-					baseSet = true
-					tr.SetByteBase("image", done, total, ref.FileName())
-					return
-				}
-				tr.UpdateBytes("image", done, total, ref.FileName())
-			}); err != nil {
-				return failCreate("image", "image_fetch_failed", "fetch base image: "+err.Error(), "", false)
-			}
-			tr.Done("image", "downloaded "+ref.FileName(), false)
-		}
-	case golden != nil:
-		detail := fmt.Sprintf("cached %s golden v%d", spec, golden.Version)
-		if fi, err := os.Stat(p.Images + "/golden/" + golden.File); err == nil {
-			detail = fmt.Sprintf("cached %s golden v%d (%.1f GB)", spec, golden.Version, float64(fi.Size())/1e9)
-		}
-		tr.Done("image", detail, false)
-	default:
-		tc, err := resolveQEMU(p)
-		if err != nil {
-			return failCreate("image", "qemu_unavailable", err.Error(), "", false)
-		}
-		accel := qemu.Detect(tc, runtime.GOOS)
-		warnTCGAccel(accel)
-		tr.Detail("image", "baking "+spec+" (one-time)")
-		tr.SetNested("image", image.BakeStepSpecs(ref.Distro))
-		entry, err := image.Bake(&image.BakeOptions{
-			Spec: spec, P: p, TC: tc, Accel: accel,
-			Out: os.Stderr, FetchBase: true, Tracker: tr, StepPrefix: "image",
-			BuildCPUs: 4, BuildMem: 6144, BuildDisk: 25,
-			Proxy: image.ProxyConfigFromEnv(),
-		})
-		if err != nil {
-			failedStep := tr.ActiveStep()
-			if failedStep == "" {
-				failedStep = "image"
-			}
-			return failCreate(failedStep, "bake_failed", "golden bake failed: "+err.Error(), "", false)
-		}
-		tr.Done("image", fmt.Sprintf("baked %s golden v%d", spec, entry.Version), false)
-	}
-
 	c, err := ensureDaemon(p)
 	if err != nil {
-		return failCreate("disk", "daemon_unavailable", err.Error(), "", false)
+		return failCreate("image", "daemon_unavailable", err.Error(), "", false)
 	}
 	warnTCG(c)
+
 	body := map[string]any{
 		"name": *name, "image": spec, "user": *user,
 		"cpus": *cpus, "mem_mb": *mem, "disk_gb": *disk,
@@ -580,14 +608,18 @@ func CmdCreate(args []string) int {
 	if *virgl {
 		body["virgl"] = true
 	}
-
-	start := time.Now()
-	endpoint := "/v1/vms?events=1"
-	if *noWait {
-		endpoint += "&wait=0"
+	if *exitVia != "" {
+		body["exit"] = *exitVia
 	}
-	resp, err := c.PostStream(endpoint, body)
-	if err != nil {
+	if appCfg := fullCreateAppConfigBody(*clipboard, *drop, *notifications, *audio, *audioSilence, *renderCPUs, *scale, *keyring, *passkeys, *gpu, *motion); len(appCfg) > 0 {
+		body["app_config"] = appCfg
+	}
+	if len(appIDs) > 0 {
+		body["apps"] = []string(appIDs)
+	}
+
+	var rec createJobView
+	if err := c.Post("/v1/create-jobs", body, &rec); err != nil {
 		vmCreated := false
 		code := "create_failed"
 		recovery := ""
@@ -601,79 +633,157 @@ func CmdCreate(args []string) int {
 			}
 			recovery = ae.Recovery
 		}
-		return failCreate("disk", code, err.Error(), recovery, vmCreated)
+		return failCreate("image", code, err.Error(), recovery, vmCreated)
 	}
-	defer resp.Body.Close()
-
-	dec := json.NewDecoder(resp.Body)
-	var finalEv *progress.Event
-	for {
-		var ev progress.Event
-		if err := dec.Decode(&ev); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			// Check daemon to determine whether VM exists if stream broke mid-way.
-			var checkInfo vmInfoView
-			vmCreated := c.Get("/v1/vms/"+*name, &checkInfo) == nil
-			return failCreate(tr.ActiveStep(), "stream_error", err.Error(), "restart", vmCreated)
-		}
-		switch ev.Type {
-		case progress.EventProgress:
-			if ev.JobID != "" {
-				tr.SetJobID(ev.JobID)
-			}
-			tr.MergeSteps(ev.Steps, ev.StepID)
-		case progress.EventLog:
-			tr.Log(ev.StepID, ev.Line)
-		case progress.EventError:
-			if len(ev.Steps) > 0 {
-				tr.MergeSteps(ev.Steps, ev.StepID)
-			}
-			vmCreated := false
-			code := "create_failed"
-			msg := "create failed"
-			recovery := ""
-			stepID := ev.StepID
-			if ev.Error != nil {
-				if ev.Error.VMCreated != nil {
-					vmCreated = *ev.Error.VMCreated
-				}
-				if ev.Error.Code != "" {
-					code = ev.Error.Code
-				}
-				if ev.Error.Message != "" {
-					msg = ev.Error.Message
-				}
-				recovery = ev.Error.Recovery
-				if ev.Error.FailedStep != "" {
-					stepID = ev.Error.FailedStep
-				}
-			}
-			return failCreate(stepID, code, msg, recovery, vmCreated)
-		case progress.EventResult:
-			if len(ev.Steps) > 0 {
-				tr.MergeSteps(ev.Steps, ev.StepID)
-			}
-			cp := ev
-			finalEv = &cp
-		}
-	}
-
-	if finalEv != nil {
-		tr.Complete(finalEv.Status, finalEv.Data)
-		if !jsonOutput {
-			if *noStart {
-				fmt.Printf("created %s (not started, --no-start)\n", *name)
-			} else if *noWait {
-				fmt.Printf("created %s; provisioning in background (watch: pvm logs %s --follow)\n", *name, *name)
-			} else {
-				fmt.Printf("ready in %.0fs; ssh: pvm ssh %s\n", time.Since(start).Seconds(), *name)
-			}
-		}
+	if *detach {
+		emitCreateAccepted(*name, rec)
 		return 0
 	}
-	return failCreate(tr.ActiveStep(), "create_failed", "daemon closed create stream without result", "restart", c.Get("/v1/vms/"+*name, &vmInfoView{}) == nil)
+	return followCreatePipeline(c, *name, rec.JobID, *noStart, *noWait, true, retryCmd)
+}
+
+func validateCreateAppConfig(clipboard, drop, notifications, audio, keyring, passkeys string) error {
+	switch clipboard {
+	case "", "off", "to-guest", "to-host", "both":
+	default:
+		return fmt.Errorf("invalid --clipboard %q (want off, to-guest, to-host or both)", clipboard)
+	}
+	switch drop {
+	case "", "off", "on":
+	default:
+		return fmt.Errorf("invalid --drop %q (want off or on)", drop)
+	}
+	switch notifications {
+	case "", "off", "on":
+	default:
+		return fmt.Errorf("invalid --notifications %q (want off or on)", notifications)
+	}
+	switch audio {
+	case "", "off", "out", "both":
+	default:
+		return fmt.Errorf("invalid --audio %q (want off, out or both)", audio)
+	}
+	switch keyring {
+	case "", "off", "host":
+	default:
+		return fmt.Errorf("invalid --keyring %q (want off or host)", keyring)
+	}
+	switch passkeys {
+	case "", "off", "host":
+	default:
+		return fmt.Errorf("invalid --passkeys %q (want off or host)", passkeys)
+	}
+	return nil
+}
+
+func createAppConfigBody(clipboard, drop, notifications, audio, keyring, passkeys string) map[string]any {
+	body := map[string]any{}
+	if clipboard != "" && clipboard != "off" {
+		body["clipboard"] = clipboard
+	}
+	if drop == "on" {
+		body["drop"] = true
+	}
+	if notifications == "on" {
+		body["notifications"] = true
+	}
+	if audio != "" && audio != "out" {
+		body["audio"] = audio
+	}
+	if keyring != "" && keyring != "off" {
+		body["keyring"] = keyring
+	}
+	if passkeys != "" && passkeys != "off" {
+		body["passkeys"] = passkeys
+	}
+	return body
+}
+
+// promptCreateAppSettings interactively asks for common VM app settings
+// (clipboard, file drop, notifications, audio, keyring, passkeys) with explanations and recommendations.
+func promptCreateAppSettings(in io.Reader, out io.Writer) (clipboard, drop, notifications, audio, keyring, passkeys string) {
+	r := bufio.NewReader(in)
+	ask := func(prompt string) string {
+		fmt.Fprint(out, prompt)
+		line, _ := r.ReadString('\n')
+		return strings.ToLower(strings.TrimSpace(line))
+	}
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "Functional settings (can be changed later with `pvm app config`):")
+	fmt.Fprintln(out, "  [1] Recommended desktop  clipboard=both, drop=on, notifications=on, audio=out, keyring=host, passkeys=host")
+	fmt.Fprintln(out, "      (copy/paste, drag-and-drop to ~/Downloads, host notifications, VM speakers only, auto-unlocked keyring, per-VM passkeys)")
+	fmt.Fprintln(out, "  [2] Strict isolation     clipboard=off, drop=off, notifications=off, audio=out, keyring=off, passkeys=off  (CLI default)")
+	fmt.Fprintln(out, "      (no shared clipboard, file drop, notifications, microphone, host-stored keyring, or passkeys)")
+	fmt.Fprintln(out, "  [3] Customize each setting")
+	choice := ask("Choose preset [1/2/3, Enter=2]: ")
+	switch choice {
+	case "1":
+		return "both", "on", "on", "out", "host", "host"
+	case "", "2":
+		return "", "", "", "", "", ""
+	}
+
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "1) Clipboard sharing between host and VM windows:")
+	fmt.Fprintln(out, "   off (isolated) | to-guest (paste into VM only) | to-host | both (recommended for daily use)")
+	switch v := ask("   Clipboard [off/to-guest/to-host/both, Enter=both]: "); v {
+	case "":
+		clipboard = "both"
+	case "off", "to-guest", "to-host", "both":
+		clipboard = v
+	default:
+		clipboard = "off"
+	}
+
+	fmt.Fprintln(out, "2) File drag-and-drop into VM windows (uploads into ~/Downloads):")
+	fmt.Fprintln(out, "   on (recommended for daily use) | off (isolated)")
+	switch v := ask("   File drop [on/off, Enter=on]: "); v {
+	case "", "y", "yes", "on":
+		drop = "on"
+	default:
+		drop = "off"
+	}
+
+	fmt.Fprintln(out, "3) App notifications on the host (prefixed with [<vm>]):")
+	fmt.Fprintln(out, "   on (recommended for daily use) | off (isolated)")
+	switch v := ask("   Notifications [on/off, Enter=on]: "); v {
+	case "", "y", "yes", "on":
+		notifications = "on"
+	default:
+		notifications = "off"
+	}
+
+	fmt.Fprintln(out, "4) Audio forwarding:")
+	fmt.Fprintln(out, "   out (VM speakers only, recommended) | both (also exposes host mic to VM) | off (muted)")
+	switch v := ask("   Audio [out/both/off, Enter=out]: "); v {
+	case "":
+		audio = "out"
+	case "out", "both", "off":
+		audio = v
+	default:
+		audio = "out"
+	}
+
+	fmt.Fprintln(out, "5) Login keyring for GUI apps (e.g. Claude Desktop, browsers):")
+	fmt.Fprintln(out, "   host (password kept on host & auto-unlocked so apps stay signed in; recommended)")
+	fmt.Fprintln(out, "   off  (left to the VM; apps may prompt for keyring password or sign out after reboot)")
+	switch v := ask("   Keyring [host/off, Enter=host]: "); v {
+	case "", "y", "yes", "host":
+		keyring = "host"
+	default:
+		keyring = "off"
+	}
+
+	fmt.Fprintln(out, "6) Passkeys (WebAuthn / FIDO2 sign-in in guest browsers, isolated per VM on host):")
+	fmt.Fprintln(out, "   host (per-VM encrypted vault on host with host verification on every use; recommended)")
+	fmt.Fprintln(out, "   off  (no virtual passkey device exposed to the VM)")
+	switch v := ask("   Passkeys [host/off, Enter=host]: "); v {
+	case "", "y", "yes", "host":
+		passkeys = "host"
+	default:
+		passkeys = "off"
+	}
+	return clipboard, drop, notifications, audio, keyring, passkeys
 }
 
 func promptUsername() string {
@@ -720,6 +830,9 @@ func CmdList(args []string) int {
 	var failed, slow []string
 	now := time.Now()
 	for _, in := range infos {
+		if in.Spec.Role == "bake" {
+			continue
+		}
 		status, hint := vmState(in)
 		if hint != "" {
 			failed = append(failed, fmt.Sprintf("%s failed: %s", in.Spec.Name, hint))

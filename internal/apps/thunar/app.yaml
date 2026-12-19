@@ -1,0 +1,6 @@
+name: Thunar
+description: Xfce's graphical file manager; pvm's golden images already have it
+homepage: https://docs.xfce.org/xfce/thunar/start
+source: official
+window: true
+start: thunar

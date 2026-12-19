@@ -110,8 +110,8 @@ func TestUpgradeNoBackup(t *testing.T) {
 	}
 }
 
-func TestUpgradeRejectsPreV2Tag(t *testing.T) {
-	for _, tag := range []string{"v1.3.2", "v1.6.0"} {
+func TestUpgradeRejectsPreV14Tag(t *testing.T) {
+	for _, tag := range []string{"v1.3.2", "v1.3.6"} {
 		var code int
 		errOut := captureStderr(t, func() {
 			code, _ = captureStdout(t, func() int { return CmdUpgrade([]string{"--check", "--to", tag}) })

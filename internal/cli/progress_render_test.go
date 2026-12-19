@@ -60,7 +60,7 @@ func TestProgressRendererPlainShowsStepsAndLogsOnFailure(t *testing.T) {
 }
 
 func TestCreateRecoveryHintDecidesFromVMCreatedAndRecovery(t *testing.T) {
-	retryCmd := formatCreateRetryCmd("dev1", "ubuntu:26.04", "dev", 4, 4096, 30, false, false, false, "", "", "", "", "private", false, "", false)
+	retryCmd := formatCreateRetryCmd("dev1", "ubuntu:26.04", "dev", 4, 4096, 30, false, false, false, "", "", "", "", "private", false, "", false, "", "", "", "", "", "")
 	if !strings.Contains(retryCmd, "pvm create --name dev1 --image ubuntu:26.04 --user dev --cpus 4 --mem 4096 --disk 30") {
 		t.Fatalf("retryCmd = %q", retryCmd)
 	}

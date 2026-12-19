@@ -15,18 +15,24 @@ func TestCatalog(t *testing.T) {
 	for _, a := range List() {
 		ids = append(ids, a.ID)
 		got, ok := Get(a.ID)
-		if !ok || got != a {
+		if !ok || got.ID != a.ID || got.Name != a.Name || got.Start != a.Start || got.Origin != OriginBuiltin {
 			t.Fatalf("Get(%q) = %+v, %v", a.ID, got, ok)
 		}
 	}
-	if want := []string{"claude-code", "claude-desktop", "codex", "firefox"}; !slices.Equal(ids, want) {
+	if want := []string{"firefox", "gedit", "thunar"}; !slices.Equal(ids, want) {
 		t.Fatalf("catalog ids = %v, want %v", ids, want)
 	}
 	if _, ok := Get("nope"); ok {
 		t.Fatal("Get of an unknown id succeeded")
 	}
-	if a, _ := Get("claude-desktop"); !a.Window || a.Start != "claude-desktop" || a.Source != "official" {
-		t.Fatalf("claude-desktop = %+v", a)
+	if a, _ := Get("firefox"); !a.Window || a.Start != "firefox" || a.Source != "official" {
+		t.Fatalf("firefox = %+v", a)
+	}
+	if a, _ := Get("gedit"); !a.Window || a.Start != "gedit" || a.UpgradeScript == "" {
+		t.Fatalf("gedit = %+v", a)
+	}
+	if a, _ := Get("thunar"); !a.Window || a.Start != "thunar" || a.UpgradeScript == "" {
+		t.Fatalf("thunar = %+v", a)
 	}
 }
 
@@ -51,10 +57,15 @@ func TestScripts(t *testing.T) {
 			if runtime.GOOS == "windows" {
 				t.Skip("needs bash")
 			}
-			cmd := exec.Command("bash", "-n")
-			cmd.Stdin = strings.NewReader(a.Script)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("bash -n: %v\n%s", err, out)
+			for _, sc := range []string{a.Script, a.UninstallScript, a.UpgradeScript} {
+				if sc == "" {
+					continue
+				}
+				cmd := exec.Command("bash", "-n")
+				cmd.Stdin = strings.NewReader(sc)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("bash -n: %v\n%s", err, out)
+				}
 			}
 		})
 	}
@@ -64,10 +75,11 @@ func TestLoadValidation(t *testing.T) {
 	const good = "name: Dev\ndescription: d\nhomepage: https://example.com\nsource: official\nwindow: true\nstart: dev\n"
 	fsys := func(id, yaml, script string) fstest.MapFS {
 		return fstest.MapFS{
-			"prologue.sh":       {Data: []byte("set -e\n")},
-			id + "/app.yaml":    {Data: []byte(yaml)},
-			id + "/install.sh":  {Data: []byte(script)},
-			"unrelated-file.md": {Data: []byte("x")},
+			"prologue.sh":        {Data: []byte("set -e\n")},
+			id + "/app.yaml":     {Data: []byte(yaml)},
+			id + "/install.sh":   {Data: []byte(script)},
+			id + "/uninstall.sh": {Data: []byte("true\n")},
+			"unrelated-file.md":  {Data: []byte("x")},
 		}
 	}
 	list, err := load(fsys("dev", good, "true\n"))

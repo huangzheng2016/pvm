@@ -119,6 +119,14 @@ type Server struct {
 	stepHistOnce sync.Once
 	stepHist     *progress.History
 
+	createMu       sync.Mutex
+	createInitOnce sync.Once
+	createRecords  map[string]*CreateJobRecord
+	createActive   map[string]*activeCreatePipeline
+	daemonCtx      context.Context
+	bakeImage      func(opts *image.BakeOptions) (*image.GoldenEntry, error)
+	fetchBaseImage func(ctx context.Context, ref *image.Ref, dir string, onBytes func(done, total int64, cached bool)) (string, error)
+
 	preserveDesiredOnShutdown atomic.Bool
 
 	watchMu  sync.Mutex // guards watchSeq
@@ -129,10 +137,11 @@ type Server struct {
 
 	// syncForwards replaces syncGatewayForwardsQMP in tests.
 	syncForwards func(clusterID int) error
-	// applyWait replaces waitGatewayApplied in tests without a gateway agent.
-	applyWait func(ctx context.Context, gw *vm.Spec, sum string) error
+
 	eventsOnce sync.Once
 	events     *eventHub
+	// applyWait replaces waitGatewayApplied in tests without a gateway agent.
+	applyWait func(ctx context.Context, gw *vm.Spec, sum string) error
 	// Optional hooks for unit-testing parallel cold-boot ordering without QEMU.
 	ensureLinkFn    func(ctx context.Context, cl *cluster.Cluster, vmName string) error
 	finishClusterFn func(ctx context.Context, cl *cluster.Cluster) error
@@ -425,7 +434,17 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("PUT /v1/vms/{name}/apps/config", s.handleAppConfig)
 	mux.HandleFunc("POST /v1/vms/{name}/apps/prepare", s.handleAppPrepare)
 	mux.HandleFunc("GET /v1/apps/catalog", s.handleAppCatalog)
+	mux.HandleFunc("GET /v1/apps/sources", s.handleAppSourceList)
+	mux.HandleFunc("POST /v1/apps/sources", s.handleAppSourceAdd)
+	mux.HandleFunc("DELETE /v1/apps/sources/{name}", s.handleAppSourceRemove)
+	mux.HandleFunc("POST /v1/apps/sources/sync", s.handleAppSourceSync)
+	mux.HandleFunc("GET /v1/apps/plugins", s.handleAppPluginList)
+	mux.HandleFunc("POST /v1/apps/plugins/install", s.handleAppPluginInstall)
+	mux.HandleFunc("DELETE /v1/apps/plugins/{id}", s.handleAppPluginRemove)
+	mux.HandleFunc("GET /v1/vms/{name}/apps/installed", s.handleVMInstalledApps)
 	mux.HandleFunc("POST /v1/vms/{name}/apps/install", s.handleAppInstall)
+	mux.HandleFunc("POST /v1/vms/{name}/apps/upgrade", s.handleAppUpgrade)
+	mux.HandleFunc("POST /v1/vms/{name}/apps/uninstall", s.handleAppUninstall)
 	mux.HandleFunc("GET /v1/vms/{name}/console", s.handleConsole)
 	mux.HandleFunc("GET /v1/vms/{name}/stream", s.handleStream)
 	mux.HandleFunc("GET /v1/vms/{name}/audit", s.handleVMAudit)
@@ -442,12 +461,18 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /v1/jobs", s.handleJobList)
 	mux.HandleFunc("GET /v1/jobs/{id}", s.handleJobGet)
 	mux.HandleFunc("GET /v1/jobs/{id}/events", s.handleJobEvents)
+	mux.HandleFunc("GET /v1/create-jobs", s.handleCreateJobList)
+	mux.HandleFunc("POST /v1/create-jobs", s.handleCreateJobStart)
+	mux.HandleFunc("GET /v1/create-jobs/{name}", s.handleCreateJobGet)
+	mux.HandleFunc("POST /v1/create-jobs/{name}/resume", s.handleCreateJobResume)
+	mux.HandleFunc("POST /v1/create-jobs/{name}/cancel", s.handleCreateJobCancel)
 	mux.HandleFunc("GET /v1/dns", s.handleDNSList)
 	mux.HandleFunc("GET /v1/workspaces/{id}/mount", s.handleWorkspaceMountGet)
 	mux.HandleFunc("POST /v1/workspaces/{id}/mount", s.handleWorkspaceMountStart)
 	mux.HandleFunc("DELETE /v1/workspaces/{id}/mount", s.handleWorkspaceMountStop)
+	mux.HandleFunc("GET /v1/events", s.handleEvents)
 	mux.HandleFunc("POST /v1/shutdown", s.handleShutdown)
-	return mux
+	return s.stateNotifyMiddleware(mux)
 }
 
 func (s *Server) jsonOK(v any) http.HandlerFunc {
@@ -722,6 +747,10 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if !errors.Is(err, os.ErrNotExist) {
 		s.writeCreateErr(w, 500, req.Name, true, fmt.Errorf("inspect target VM directory: %w", err))
+		return
+	}
+	if s.hasCreateJob(req.Name) {
+		s.writeCreateErr(w, 409, req.Name, true, fmt.Errorf("vm %q has an unfinished creation; resume or cancel it first", req.Name))
 		return
 	}
 	if req.ShareMode == "" {
@@ -1665,8 +1694,119 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"stopped": spec.Name})
 }
 
+func (s *Server) deleteVMForCancel(name string) (bool, error) {
+	spec, err := s.getSpec(name)
+	if errors.Is(err, errVMNotFound) {
+		if cl := s.orphanMemberCluster(name); cl != nil {
+			s.cancelAgentInstall(name)
+			lock := qemu.LockVM(name)
+			lock.Lock()
+			defer lock.Unlock()
+			if _, lerr := vm.Load(s.P, name); !errors.Is(lerr, os.ErrNotExist) {
+				return false, fmt.Errorf("vm %q changed during delete; retry", name)
+			}
+			in := &qemu.Instance{StatePath: filepath.Join(s.P.VMDir(name), "run.json")}
+			if st, rerr := in.Running(); rerr != nil || st != nil {
+				return false, fmt.Errorf("vm %q has no vm.json but its QEMU may still be running (%s); stop that process, then retry", name, in.StatePath)
+			}
+			s.resetStages(name)
+			lockCtx, lockCancel := mapLockCtx()
+			defer lockCancel()
+			if lerr := s.mapMu.Lock(lockCtx); lerr != nil {
+				return false, fmt.Errorf("map lock: %v", lerr)
+			}
+			defer s.mapMu.Unlock()
+			if cerr := s.closeVMResources(name, cl); cerr != nil {
+				return false, fmt.Errorf("remove cluster state: %w", cerr)
+			}
+			var cleanupErr error
+			if s.isGatewayRunning(cl.ID) {
+				cleanupErr = errors.Join(s.removeLink(cl, name), s.pushBounded(cl.ID))
+			}
+			if derr := vm.Delete(s.P, name); derr != nil {
+				return false, derr
+			}
+			s.mu.Lock()
+			delete(s.vms, name)
+			s.mu.Unlock()
+			return true, cleanupErr
+		}
+		if _, statErr := os.Lstat(s.P.VMDir(name)); errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		} else if statErr != nil {
+			return false, statErr
+		}
+		// Partial VM directory without vm.json or cluster membership.
+		lock := qemu.LockVM(name)
+		lock.Lock()
+		defer lock.Unlock()
+		in := &qemu.Instance{StatePath: filepath.Join(s.P.VMDir(name), "run.json")}
+		if st, rerr := in.Running(); rerr != nil || st != nil {
+			return false, fmt.Errorf("vm %q has no vm.json but its QEMU may still be running (%s)", name, in.StatePath)
+		}
+		if derr := vm.Delete(s.P, name); derr != nil {
+			return false, derr
+		}
+		s.resetStages(name)
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	s.cancelAgentInstall(spec.Name)
+	lock := qemu.LockVM(name)
+	lock.Lock()
+	defer lock.Unlock()
+	spec, err = vm.Load(s.P, spec.Name)
+	if err != nil {
+		return false, err
+	}
+	s.closeAppClients(spec)
+	if err := s.instance(spec).Stop(); err != nil {
+		return false, fmt.Errorf("cannot stop %s safely (%v); not deleting", name, err)
+	}
+	s.stopDesktopForward(name)
+	s.stopDesktopXpraForward(name)
+	s.stopAppForward(name)
+	s.invalidateAgent(name)
+	s.resetStages(name)
+	var cl *cluster.Cluster
+	if spec.Role != "gateway" && spec.ClusterID > 0 {
+		cl = s.Clusters.Get(spec.ClusterID)
+	}
+	lockCtx, lockCancel := mapLockCtx()
+	defer lockCancel()
+	if err := s.mapMu.Lock(lockCtx); err != nil {
+		return false, fmt.Errorf("map lock: %v; the vm is untouched", err)
+	}
+	defer s.mapMu.Unlock()
+	if err := s.closeVMResources(name, cl); err != nil {
+		return false, fmt.Errorf("remove cluster state: %w; VM files retained", err)
+	}
+	var cleanupErr error
+	if cl != nil && s.isGatewayRunning(cl.ID) {
+		cleanupErr = errors.Join(s.removeLink(cl, name), s.pushBounded(cl.ID))
+	}
+	if err := vm.Delete(s.P, name); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	delete(s.vms, name)
+	s.mu.Unlock()
+	s.resetStages(name)
+	s.discardStoppedCreateRecord(name)
+	if cleanupErr != nil {
+		return true, fmt.Errorf("VM files and membership deleted, but gateway cleanup is incomplete: %w; run `pvm daemon restart` to reconcile gateway state", cleanupErr)
+	}
+	return true, nil
+}
+
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	if s.isCreatePipelineActive(name) {
+		writeErr(w, 409, fmt.Errorf("create job %q is currently running; cancel it first with `pvm create --cancel %s --delete`", name, name))
+		return
+	}
 	spec, err := s.getSpec(name)
 	if errors.Is(err, errVMNotFound) {
 		if cl := s.orphanMemberCluster(name); cl != nil {
@@ -1713,7 +1853,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var cleanupErr error
-	if cl != nil {
+	if cl != nil && s.isGatewayRunning(cl.ID) {
 		cleanupErr = errors.Join(s.removeLink(cl, name), s.pushBounded(cl.ID))
 	}
 	if err := vm.Delete(s.P, name); err != nil {
@@ -1724,6 +1864,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	delete(s.vms, name)
 	s.mu.Unlock()
 	s.resetStages(name)
+	s.discardStoppedCreateRecord(name)
 	if cleanupErr != nil {
 		writeErr(w, 500, fmt.Errorf("VM files and membership deleted, but gateway cleanup is incomplete: %w; run `pvm daemon restart` to reconcile gateway state", cleanupErr))
 		return
@@ -2087,6 +2228,8 @@ func Run(p *paths.Paths, srv *Server) error {
 
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	defer cancelServe()
+	srv.daemonCtx = serveCtx
+	srv.initCreatePipelines()
 	httpSrv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, BaseContext: func(net.Listener) context.Context { return serveCtx }}
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
@@ -2127,6 +2270,7 @@ func Run(p *paths.Paths, srv *Server) error {
 	}
 
 	cancelServe()
+	srv.waitCreatePipelines(10 * time.Second)
 	<-wsMountsDone
 	log.Println("daemon shutting down: stopping VMs")
 	srv.StopAllVMs()

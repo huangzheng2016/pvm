@@ -284,6 +284,7 @@ func (s *Server) installAgentGenerationWithProgress(ctx context.Context, spec *v
 					tr.Start("ready", "ready")
 				}
 				s.ensureControlWatcher(fresh)
+				s.syncPasskeyBridge(fresh)
 				return nil
 			})
 		}

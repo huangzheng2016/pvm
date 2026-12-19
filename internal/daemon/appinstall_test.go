@@ -49,7 +49,7 @@ func TestAppCatalogRoute(t *testing.T) {
 }
 
 func TestCatalogAppFor(t *testing.T) {
-	for prog, want := range map[string]string{"claude-desktop": "claude-desktop", "/usr/bin/claude": "claude-code", "codex": "codex", "firefox": "firefox", "gedit": ""} {
+	for prog, want := range map[string]string{"firefox": "firefox", "/usr/bin/gedit": "gedit", "thunar": "thunar", "claude-desktop": "", "codex": ""} {
 		if id, ok := catalogAppFor(prog); id != want || ok != (want != "") {
 			t.Errorf("catalogAppFor(%q) = %q, %v; want %q", prog, id, ok, want)
 		}

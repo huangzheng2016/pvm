@@ -21,7 +21,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/huangzheng2016/pvm/internal/apps"
 	"github.com/huangzheng2016/pvm/internal/fsutil"
 	"github.com/huangzheng2016/pvm/internal/hostdpi"
 	"github.com/huangzheng2016/pvm/internal/image"
@@ -1245,7 +1244,7 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 			if kind == "url" {
 				prog = []string{"firefox"}
 			}
-			if id, ok := catalogAppFor(prog[0]); ok {
+			if id, ok := s.catalogAppFor(prog[0]); ok {
 				writeErr(w, 400, fmt.Errorf("%s is not installed in %s; install it with `pvm app install %s %s`", prog[0], spec.Name, spec.Name, id))
 				return
 			}
@@ -1376,7 +1375,7 @@ func (s *Server) listApps(ctx context.Context, spec *vm.Spec) ([]appView, []stri
 	up := err == nil && run != nil
 	changed := false
 	if up {
-		if out, err := s.guestRunCtx(ctx, spec, catalogProbe(apps.List())); err == nil {
+		if out, err := s.guestRunCtx(ctx, spec, catalogProbe(s.listCatalogApps())); err == nil {
 			if found := catalogFound(out); !slices.Equal(found, st.Installed) {
 				st.Installed, changed = found, true
 			}

@@ -11,14 +11,16 @@ import (
 	"runtime"
 	"strings"
 	"text/tabwriter"
+	"time"
 
+	"github.com/huangzheng2016/pvm/internal/hostegress"
 	"github.com/huangzheng2016/pvm/internal/paths"
 	"github.com/huangzheng2016/pvm/internal/progress"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
-const qemuUsage = "[ls [--json]] | install [<tag>] [--file <archive>] [--use] [--unpinned] [-y] [--json] | use <tag>|official [-y] | use [<tag>|official|default] --vm <vm> [--virgl|--no-virgl] | check [<tag>|official|--default] [--read-only] | rm <tag>|official [-y] | gc [-y]"
+const qemuUsage = "[ls [--json]] | install [<tag>] [--file <archive>] [--via <exit|group|direct>] [--use] [--unpinned] [-y] [--json] | use <tag>|official [-y] | use [<tag>|official|default] --vm <vm> [--virgl|--no-virgl] | check [<tag>|official|--default] [--read-only] | rm <tag>|official [-y] | gc [-y]"
 
 // splitArgs separates flags from positional arguments in any order.
 func splitArgs(args []string, withValue map[string]bool) (pos []string, flags map[string]string, err error) {
@@ -68,7 +70,7 @@ func CmdQEMU(args []string) int {
 		args = []string{"ls"}
 	}
 	sub, rest := args[0], args[1:]
-	pos, flags, err := splitArgs(rest, map[string]bool{"file": true, "vm": true})
+	pos, flags, err := splitArgs(rest, map[string]bool{"file": true, "vm": true, "via": true})
 	if err != nil {
 		return usageErr(err)
 	}
@@ -80,7 +82,7 @@ func CmdQEMU(args []string) int {
 		}
 		return qemuList(p, boolFlag(flags, "json"))
 	case "install":
-		if err := knownFlags(flags, "file", "use", "unpinned", "y", "yes", "json"); err != nil || len(pos) > 1 {
+		if err := knownFlags(flags, "file", "via", "use", "unpinned", "y", "yes", "json"); err != nil || len(pos) > 1 {
 			return usageErr(err)
 		}
 		jsonOutput = boolFlag(flags, "json")
@@ -88,7 +90,7 @@ func CmdQEMU(args []string) int {
 		if len(pos) == 1 {
 			tag = pos[0]
 		}
-		return qemuInstall(p, tag, flags["file"], boolFlag(flags, "use"), boolFlag(flags, "unpinned"), yes)
+		return qemuInstall(p, tag, flags["file"], flags["via"], boolFlag(flags, "use"), boolFlag(flags, "unpinned"), yes)
 	case "use":
 		if hasFlag(flags, "vm") {
 			if err := knownFlags(flags, "vm", "virgl", "no-virgl"); err != nil || len(pos) > 1 {
@@ -313,7 +315,7 @@ func dirSizeMB(dir string) int64 {
 	return n >> 20
 }
 
-func qemuInstall(p *paths.Paths, tag, file string, use, unpinned, yes bool) int {
+func qemuInstall(p *paths.Paths, tag, file, via string, use, unpinned, yes bool) int {
 	if !yes {
 		if !stdinIsTTY() {
 			return failErr(errors.New("pvm qemu install needs -y when not run at a terminal"))
@@ -344,13 +346,27 @@ func qemuInstall(p *paths.Paths, tag, file string, use, unpinned, yes bool) int 
 	hist := progress.NewHistory(p.StepTimes(), p.StepTimesLock())
 	tr := progress.NewTracker("qemu_install", target, qemu.InstallStepSpecs(), hist, renderer.Emit)
 
-	res, err := qemu.Install(ctx, p, qemu.InstallOptions{
+	opts := qemu.InstallOptions{
 		Tag: tag, File: file, Use: use, Unpinned: unpinned,
 		Tracker: tr,
 		Log: func(s string) {
 			tr.Log(tr.ActiveStep(), s)
 		},
-	})
+	}
+	if strings.TrimSpace(via) != "" && file == "" {
+		router, rerr := hostegress.Open(ctx, p, strings.TrimSpace(via))
+		if rerr != nil {
+			tr.Fail(tr.ActiveStep(), progress.ErrInfo{
+				Code:    "qemu_install_failed",
+				Message: fmt.Sprintf("open exit %q: %v", via, rerr),
+			})
+			return 1
+		}
+		defer router.Close()
+		opts.HTTPClient = router.HTTPClient(30 * time.Second)
+	}
+
+	res, err := qemu.Install(ctx, p, opts)
 	if err != nil {
 		tr.Fail(tr.ActiveStep(), progress.ErrInfo{
 			Code:    "qemu_install_failed",

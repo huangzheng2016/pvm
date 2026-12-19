@@ -88,6 +88,19 @@ func parseVersion(v string) (int, bool) {
 	return n, pre
 }
 
+// saveUpgradeCheckCache records the latest release tag discovered by an
+// explicit `pvm upgrade --check` so Desktop can read it without another query.
+func saveUpgradeCheckCache(p *paths.Paths, latest string) {
+	if p == nil || latest == "" {
+		return
+	}
+	cacheFile := filepath.Join(p.Run, "version-check.json")
+	if data, err := json.Marshal(upgradeCheckCache{CheckedAt: time.Now(), Latest: latest}); err == nil {
+		_ = os.MkdirAll(filepath.Dir(cacheFile), 0o700)
+		_ = fsutil.AtomicWrite(cacheFile, data, 0o600)
+	}
+}
+
 // CachedUpgrade returns the release the last update check found when it
 // is newer than this pvm, or "". It never fetches.
 func CachedUpgrade(p *paths.Paths) string {
