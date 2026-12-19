@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/huangzheng2016/pvm/internal/exit"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 )
 
@@ -224,7 +225,8 @@ func (a *App) QEMULeftovers() ([]QEMULeftover, error) {
 // qemuTask runs a pvm qemu command and lets the backend be resolved
 // again afterwards: with a default set, auto picks native.
 func (a *App) qemuTask(title string, argv ...string) Task {
-	t := a.runTask(title, []step{{argv: argv, display: qemuEnvDisplay + commandLine(argv...), env: qemuEnv}})
+	jsonStream := len(argv) >= 2 && argv[0] == "qemu" && argv[1] == "install"
+	t := a.runTask(title, []step{{argv: argv, display: qemuEnvDisplay + commandLine(argv...), env: qemuEnv, json: jsonStream, cancellable: jsonStream}})
 	a.backendMu.Lock()
 	a.backendName = ""
 	a.backendMu.Unlock()
@@ -244,6 +246,33 @@ func (a *App) InstallQEMUBuild(tag string) (Task, error) {
 		return Task{}, fmt.Errorf("%q is not a QEMU build", tag)
 	}
 	return a.qemuTask("Install QEMU "+tag, "qemu", "install", tag, "-y"), nil
+}
+
+// InstallQEMUVia installs a pinned QEMU build (or the recommended build when
+// tag is empty) routing the download through via (an exit, exit group,
+// split-rule group, "direct", or empty for default).
+func (a *App) InstallQEMUVia(tag, via string) (Task, error) {
+	tag = strings.TrimSpace(tag)
+	via = strings.TrimSpace(via)
+	if tag != "" && !qemu.ValidTag(tag) {
+		return Task{}, fmt.Errorf("%q is not a QEMU build", tag)
+	}
+	if via != "" && !exit.ValidName(via) {
+		return Task{}, fmt.Errorf("invalid exit name %q", via)
+	}
+	argv := []string{"qemu", "install"}
+	title := "Install QEMU"
+	if tag != "" {
+		argv = append(argv, tag)
+		title = "Install QEMU " + tag
+	} else {
+		argv = append(argv, "--use")
+	}
+	if via != "" {
+		argv = append(argv, "--via", via)
+	}
+	argv = append(argv, "-y")
+	return a.qemuTask(title, argv...), nil
 }
 
 // CleanQEMU runs `pvm qemu gc`, which deletes the folders QEMULeftovers

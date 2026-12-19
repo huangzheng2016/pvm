@@ -1248,10 +1248,22 @@ textarea {
   grid-column: 1 / -1;
   display: flex;
   align-items: flex-start;
+  flex-wrap: wrap;
   gap: 6px;
   color: var(--danger-text);
   font-size: var(--fs-small);
   overflow-wrap: anywhere;
+}
+.vm-note > .ico {
+  margin-top: 1px;
+}
+.vm-note > span {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.vm-note > .btn {
+  flex: none;
+  margin-left: auto;
 }
 .vm-row .busybar,
 .vm-card .busybar {
@@ -1375,20 +1387,9 @@ textarea {
 .page--measure .section > .callout {
   margin: 0;
 }
-/* The create form after the prototype: one column of blocks */
+/* The Create wizard keeps the measure of the prototype */
 .page--create .page-head {
   max-width: 980px;
-}
-/* the measure of the other pages; .form alone would hold it to 820px */
-.form.form--create {
-  max-width: 924px;
-  gap: 12px;
-}
-.form--create > .row-gap {
-  margin-top: 4px;
-}
-.form-grid--3 {
-  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
 }
 .check--two > span {
   display: flex;
@@ -1397,9 +1398,6 @@ textarea {
 .check--two small {
   color: var(--text-2);
   font-size: var(--fs-small);
-}
-.panel.panel--sunken {
-  background: var(--bg-sunken);
 }
 .check--switch {
   align-items: center;
@@ -1506,6 +1504,112 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+/* The App settings of the Create wizard: the presets as cards to press,
+   and each setting of Custom with its choices side by side, every choice
+   with a line about it */
+/* four cards: two by two, or one column in a narrow window */
+.guide-presets,
+.feature-options[data-count="4"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  gap: 10px;
+}
+.preset {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease-out), background var(--dur-1) var(--ease-out);
+}
+.preset:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-sunken);
+}
+.preset[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.preset-icon,
+.feature-icon {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-md);
+  background: var(--neutral-soft);
+  color: var(--text-2);
+}
+.preset[aria-pressed="true"] .preset-icon {
+  background: var(--surface);
+  color: var(--accent-text);
+}
+.preset-words {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.preset-name,
+.feature-option-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  font-weight: 600;
+}
+.preset-text {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  line-height: 1.45;
+}
+/* the pressed card says so without its colour too */
+.preset-check {
+  display: none;
+  color: var(--accent-text);
+}
+.preset[aria-pressed="true"] .preset-check {
+  display: inline-flex;
+}
+.guide-features {
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+.feature {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-top: 1px solid var(--border);
+}
+.feature:first-child {
+  border-top: 0;
+}
+.feature-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.feature-title {
+  margin-bottom: 2px;
+  font: 600 var(--fs-body) / 1.35 var(--font-ui);
+}
+.feature-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: 8px;
+}
+.feature-options[data-count="4"] {
+  gap: 8px;
 }
 .plain-list {
   margin: 8px 0 0;
@@ -2061,6 +2165,11 @@ details.fold--flat > .fold-body {
 .callout .btn {
   margin-top: 8px;
 }
+/* the icon of a button in a notice is the button's, not the notice's */
+.callout .btn .ico {
+  margin-top: 0;
+  color: inherit;
+}
 .callout ul {
   margin-top: 4px;
   padding-left: 16px;
@@ -2081,11 +2190,13 @@ details.fold--flat > .fold-body {
   color: var(--danger-text);
   font-weight: 500;
 }
+/* over the task drawer, which a failure opens with its notice; under
+   menus and the app menu, which are open only for a moment */
 .toasts {
   position: absolute;
   right: 16px;
   bottom: 14px;
-  z-index: 20;
+  z-index: 26;
   width: min(360px, calc(100% - 32px));
   display: flex;
   flex-direction: column;
@@ -2424,6 +2535,185 @@ details.fold--flat > .fold-body {
 .step-pick[aria-pressed="true"] {
   background: var(--bg-selected);
 }
+/* The steps inside one command, as a tree under its step. progress.ts
+   keeps a row while its step changes, so a spinner or a bar is not
+   started again by every report. */
+.subs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.subs:empty {
+  display: none;
+}
+.step > .subs {
+  grid-column: 2;
+  margin-top: 6px;
+}
+.sub {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: start;
+  gap: 3px 8px;
+}
+.sub > * {
+  grid-column: 2;
+}
+.sub > .sub-mark {
+  grid-column: 1;
+}
+/* the steps under a step hang from its mark */
+.sub > .subs {
+  grid-column: 1 / -1;
+  margin: 3px 0 0 6px;
+  padding-left: 15px;
+  border-left: 1px solid var(--border);
+}
+.sub-mark {
+  width: 14px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+}
+.sub-mark .ico {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2.5;
+  animation: pvm-fade var(--dur-2) var(--ease-out);
+}
+.sub-mark .spinner {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+.sub[data-state="pending"] > .sub-mark::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--border-strong);
+}
+.sub[data-state="done"] > .sub-mark {
+  color: var(--ok);
+}
+.sub[data-state="skipped"] > .sub-mark {
+  color: var(--text-disabled);
+}
+.sub[data-state="failed"] > .sub-mark {
+  color: var(--danger);
+}
+.sub-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: var(--fs-small);
+  line-height: 18px;
+}
+.sub-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.sub-meta {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.sub[data-state="pending"] > .sub-line > .sub-name,
+.sub[data-state="skipped"] > .sub-line > .sub-name {
+  color: var(--text-3);
+}
+.sub[data-state="running"] > .sub-line > .sub-name {
+  font-weight: 600;
+}
+.sub[data-state="running"] > .sub-line > .sub-meta {
+  color: var(--text-2);
+}
+.sub[data-state="done"] > .sub-line > .sub-meta {
+  color: var(--ok-text);
+}
+.sub[data-state="failed"] > .sub-line > .sub-name,
+.sub[data-state="failed"] > .sub-line > .sub-meta {
+  color: var(--danger-text);
+}
+/* the step failed_step names */
+.sub[data-failed] {
+  margin: 0 -6px;
+  padding: 4px 6px;
+  border-radius: var(--r-sm);
+  background: var(--danger-soft);
+}
+.sub[data-failed] > .sub-line > .sub-name,
+.sub[data-failed] > .sub-line > .sub-meta {
+  font-weight: 600;
+}
+.sub-figures {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 2px;
+}
+.sub-bar {
+  margin-top: 0;
+}
+.sub-bar > i {
+  background: var(--info);
+  transition: width var(--dur-3) var(--ease-out);
+}
+.sub[data-state="failed"] > .sub-figures .sub-bar > i {
+  background: var(--danger);
+}
+/* bytes without a total: at work, and no share to show */
+.sub-bar[data-unknown] > i {
+  width: 40%;
+  transition: none;
+  animation: pvm-indet 1.3s var(--ease-in-out) infinite;
+}
+.sub-counts {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  color: var(--text-2);
+  font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+}
+.sub-rate {
+  margin-left: auto;
+  color: var(--text-3);
+}
+.sub-detail {
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.sub[data-state="running"] > .sub-detail {
+  color: var(--text-2);
+}
+/* the whole error stands in the notice under the steps */
+.sub[data-state="failed"] > .sub-detail {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  color: var(--danger-text);
+}
+/* Words stacked in a notice, with its buttons under them */
+.note-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.note-stack .btn {
+  margin-top: 2px;
+}
+/* what pvm says keeps its line breaks */
+.note-stack [lang="en"] {
+  white-space: pre-line;
+}
 .spinner {
   width: 20px;
   height: 20px;
@@ -2553,6 +2843,14 @@ details.fold--flat > .fold-body {
   color: var(--text-2);
   white-space: nowrap;
 }
+.run-eta {
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.run-eta[data-unknown] {
+  color: var(--text-3);
+}
 .run-bar {
   display: grid;
   grid-auto-flow: column;
@@ -2616,6 +2914,237 @@ details.fold--flat > .fold-body {
 }
 .activity-tasks:empty {
   display: none;
+}
+/* The Plugins screen (plugins.ts): the sources, then the apps */
+.textarea {
+  height: auto;
+  min-height: calc(var(--control-h) * 2);
+  padding: 8px 10px;
+  line-height: 1.45;
+  resize: vertical;
+  overflow-wrap: anywhere;
+}
+.source {
+  align-items: flex-start;
+}
+.source-icon {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-md);
+  background: var(--bg-hover);
+  color: var(--text-2);
+}
+.source-key {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+}
+.source .callout {
+  margin-top: 8px;
+}
+.source .callout p {
+  margin: 0;
+}
+.plugin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: 10px;
+}
+.plugin {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+.plugin > .row-gap {
+  margin-top: auto;
+}
+.plugin p {
+  margin: 0;
+}
+.plugin-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.plugin-icon {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: var(--r-md);
+  object-fit: contain;
+}
+.plugin-icon--letter {
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: 600 16px / 1 var(--font-ui);
+}
+.plugin-words {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.plugin-name {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin: 0;
+  font: 600 var(--fs-body) / 1.3 var(--font-ui);
+}
+.plugin-version {
+  color: var(--text-3);
+  font: 400 var(--fs-micro) / 1.3 var(--font-mono);
+}
+.plugin-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.plugin-desc {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
+/* what the plugins of apps recommend (vms.ts recommendList) */
+.recommend-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 8px;
+  padding: 0;
+}
+.recommend-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 4px;
+}
+
+/* The creates the daemon kept (jobs.ts), atop the VM list and in the
+   task drawer */
+.vm-jobs,
+.drawer-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.vm-jobs[hidden],
+.drawer-jobs[hidden] {
+  display: none;
+}
+.jobs-title {
+  margin: 0;
+  color: var(--text-3);
+  font: 600 var(--fs-micro) / 1.3 var(--font-ui);
+  letter-spacing: var(--caps-tracking);
+  text-transform: uppercase;
+}
+.job {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: 14px 16px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+.job[data-state="failed"] {
+  border-color: var(--danger-border);
+}
+.job-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.job-icon {
+  display: inline-flex;
+  margin-top: 1px;
+  color: var(--warn-text);
+}
+.job[data-state="failed"] .job-icon {
+  color: var(--danger-text);
+}
+.job-words {
+  min-width: 0;
+}
+.job-title {
+  margin: 0;
+  font: 600 var(--fs-body) / 1.35 var(--font-ui);
+}
+.job-sub {
+  margin: 2px 0 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
+}
+.job-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--fs-small);
+}
+.job-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-3);
+}
+.job-step .step-mark {
+  width: 16px;
+  height: 16px;
+}
+.job-step .step-mark .ico {
+  width: 10px;
+  height: 10px;
+}
+.job-step[data-state="done"] {
+  color: var(--text-2);
+}
+.job-step[data-state="done"] .step-mark {
+  background: var(--ok);
+  box-shadow: none;
+  color: #FFFFFF;
+}
+.job-step[data-state="failed"],
+.job-step[data-state="stopped"] {
+  font-weight: 600;
+}
+.job-step[data-state="failed"] {
+  color: var(--danger-text);
+}
+.job-step[data-state="failed"] .step-mark {
+  background: var(--danger);
+  box-shadow: none;
+  color: #FFFFFF;
+}
+.job-step[data-state="stopped"] {
+  color: var(--warn-text);
+}
+.job-step[data-state="stopped"] .step-mark {
+  background: var(--warn);
+  box-shadow: none;
+  color: #FFFFFF;
+}
+.job-error {
+  margin: 0;
+  color: var(--danger-text);
+  font: var(--fs-small) / 1.45 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.job .hint {
+  margin: 0;
 }
 .drawer-group {
   margin: 4px 2px 0;
@@ -2688,11 +3217,25 @@ details.fold--flat > .fold-body {
   color: var(--text-3);
   white-space: nowrap;
 }
-.task-bar {
+.task-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   margin: 0 12px 10px;
 }
-.task-bar[hidden] {
-  display: none;
+.task-bar {
+  flex: 1 1 auto;
+  margin-top: 0;
+}
+.task-eta {
+  flex: none;
+  color: var(--text-2);
+  font-size: var(--fs-micro);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.task-eta[data-unknown] {
+  color: var(--text-3);
 }
 .task-bar > i {
   background: var(--info);
@@ -3080,6 +3623,7 @@ details.fold--flat > .fold-body {
     animation: pvm-pulse 1.4s var(--ease-in-out) infinite;
   }
   :root:not([data-motion="full"]) .busybar::after,
+  :root:not([data-motion="full"]) .sub-bar[data-unknown] > i,
   :root:not([data-motion="full"]) .run-seg[data-state="running"]::after {
     width: 100%;
     transform: none;
@@ -3122,6 +3666,7 @@ details.fold--flat > .fold-body {
   animation: pvm-pulse 1.4s var(--ease-in-out) infinite;
 }
 :root[data-motion="reduce"] .busybar::after,
+:root[data-motion="reduce"] .sub-bar[data-unknown] > i,
 :root[data-motion="reduce"] .run-seg[data-state="running"]::after {
   width: 100%;
   transform: none;
@@ -4102,7 +4647,8 @@ details.fold--flat > .fold-body {
 .panel--pad .kv {
   padding: 0;
 }
-.page-body > .seg {
+.page-body > .seg,
+.field > .seg {
   align-self: flex-start;
 }
 /* The tabs, and in a narrow window the way back from an exit beside them */
@@ -4363,9 +4909,37 @@ details.fold--flat > .fold-body {
   gap: var(--sp-3);
   max-width: 920px;
 }
+/* Beside the list the table may be wider than its pane; it scrolls
+   sideways then rather than cut the type and the value short. */
 .rules-card {
   max-width: none;
-  overflow: visible;
+  overflow-x: auto;
+}
+.rules-type {
+  min-width: 124px;
+}
+.rules-value {
+  min-width: 140px;
+}
+.rules-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+/* A rule group's last row: what no rule matches is blocked. It is no
+   rule of the list, so it has no controls. */
+.rules-terminal td {
+  background: var(--bg-sunken);
+  color: var(--text-2);
+}
+.rules-terminal td:last-child {
+  border-radius: 0 0 var(--r-md) 0;
+}
+.rules-lock {
+  display: inline-grid;
+  place-items: center;
+  padding: 4px;
+  color: var(--text-3);
 }
 .rules {
   width: 100%;
@@ -4381,7 +4955,7 @@ details.fold--flat > .fold-body {
   text-align: left;
 }
 .rules td {
-  padding: 6px 8px;
+  padding: 6px;
   border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
@@ -4399,14 +4973,21 @@ details.fold--flat > .fold-body {
   display: flex;
   gap: var(--sp-2);
 }
-.rules-dragging {
+/* a row being dragged, and where it would land (dom.ts sortable) */
+.dragging {
   opacity: 0.4;
 }
-.rules-before td {
+.drop-before td {
   box-shadow: inset 0 2px 0 var(--accent-solid);
 }
-.rules-after td {
+.drop-after td {
   box-shadow: inset 0 -2px 0 var(--accent-solid);
+}
+li.drop-before {
+  box-shadow: 0 -4px 0 -1px var(--accent-solid);
+}
+li.drop-after {
+  box-shadow: 0 4px 0 -1px var(--accent-solid);
 }
 .rules-add {
   padding: 10px;
@@ -4642,6 +5223,24 @@ label.node {
 .exit-empty {
   margin: 4px 12px 8px;
 }
+/* the button that adds a group, under the groups of the list */
+.exit-list-add {
+  padding: 0 4px;
+}
+.exit-warn--danger {
+  color: var(--danger-text);
+}
+.member-kind {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: 400;
+}
+.hop-row--active {
+  border-color: var(--accent);
+}
+.hop-row .grip {
+  margin: -4px 0;
+}
 .detail-used {
   margin: -4px 0 0;
 }
@@ -4856,4 +5455,586 @@ label.node {
 }
 .card-mode .lcard + .lcard {
   border-top: 1px solid var(--border);
+}
+
+/* An exit's test: what the next test does, and what it checks. A choice
+   is kept until the next test; the controls are not drawn again for it. */
+.test-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.test-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-small);
+}
+.test-opt-name {
+  color: var(--text-2);
+}
+.test-text {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.test-protos {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+/* a check the proxy cannot do */
+.tag--off {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  color: var(--text-3);
+}
+
+/* The Images screen: one panel per image, its versions as rows. */
+.image-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.image-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.image-head > .grow {
+  flex: 1 1 0;
+}
+.image-spec {
+  font: 600 var(--fs-body) / 1.4 var(--font-mono);
+}
+.image-rows {
+  display: flex;
+  flex-direction: column;
+}
+.image-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.image-row:first-child {
+  border-top: 0;
+}
+.image-icon {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-md);
+  background: var(--neutral-soft);
+  color: var(--text-2);
+}
+.image-row[data-kind="golden"] .image-icon {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.image-row > .grow {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.image-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-weight: 600;
+}
+.image-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
+}
+.image-users {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.image-note {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--warn-soft);
+}
+.image-note .hint {
+  color: var(--warn-text);
+}
+
+/* Settings: the buttons of an update, under what it found */
+.update-actions {
+  margin-top: 4px;
+}
+
+/* The Create wizard -------------------------------------------------------- */
+/* The steps run along the top: the ones done are ticked, the one in view
+   is filled, and the two of Custom are dashed while a preset skips them.
+   The step itself slides in from the side the wizard moves to, and the
+   way on stays at the foot of the page. */
+.wiz {
+  gap: 14px;
+}
+.wiz-steps-list {
+  display: flex;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wiz-step {
+  flex: 1 1 0;
+  min-width: max-content;
+  display: flex;
+}
+.wiz-step-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 8px 2px 0;
+  border: 0;
+  border-top: 3px solid var(--border);
+  background: none;
+  color: var(--text-3);
+  font: 500 var(--fs-small) / 1.3 var(--font-ui);
+  white-space: nowrap;
+  text-align: left;
+  cursor: pointer;
+}
+.wiz-step-btn:disabled {
+  cursor: default;
+}
+.wiz-step-btn:not(:disabled):hover {
+  color: var(--text);
+}
+.wiz-step-num {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.wiz-step[data-state="done"] .wiz-step-btn {
+  border-top-color: var(--accent);
+  color: var(--text-2);
+}
+.wiz-step[data-state="done"] .wiz-step-num {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.wiz-step[data-state="current"] .wiz-step-btn {
+  border-top-color: var(--accent-solid);
+  color: var(--text);
+  font-weight: 600;
+}
+.wiz-step[data-state="current"] .wiz-step-num {
+  border-color: var(--accent-solid);
+  background: var(--accent-solid);
+  color: var(--on-accent);
+}
+.wiz-step[data-state="skipped"] .wiz-step-btn {
+  border-top-style: dashed;
+  color: var(--text-disabled);
+}
+.wiz-step[data-state="skipped"] .wiz-step-num {
+  border-style: dashed;
+}
+/* a narrow window names only the step in view */
+@media (max-width: 960px) {
+  .wiz-step {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .wiz-step[data-state="current"] {
+    flex: 1 0 auto;
+  }
+  .wiz-step:not([data-state="current"]) .wiz-step-name {
+    display: none;
+  }
+}
+.wiz-panel {
+  max-width: 924px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wiz-panel[data-motion="next"] {
+  animation: pvm-from-right var(--dur-3) var(--ease-out);
+}
+.wiz-panel[data-motion="back"] {
+  animation: pvm-from-left var(--dur-3) var(--ease-out);
+}
+@keyframes pvm-from-right {
+  from {
+    opacity: 0;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes pvm-from-left {
+  from {
+    opacity: 0;
+    transform: translateX(-28px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) .wiz-panel[data-motion] {
+    animation-name: pvm-fade;
+  }
+}
+:root[data-motion="reduce"] .wiz-panel[data-motion] {
+  animation-name: pvm-fade;
+}
+.wiz-title {
+  margin: 0;
+  font: 600 var(--fs-heading) / var(--lh-tight) var(--font-ui-display);
+  outline: none;
+}
+.wiz-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.wiz-lede {
+  margin: 0;
+  max-width: 72ch;
+  color: var(--text-2);
+}
+.wiz-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+.wiz-subtitle {
+  margin: 0;
+  font: 600 var(--fs-body) / 1.35 var(--font-ui);
+}
+/* the way on, at the foot of the page: why it is held, if it is. It
+   covers the padding under it too, so nothing shows through there. */
+.wiz-foot {
+  position: sticky;
+  bottom: -28px;
+  z-index: 2;
+  margin: auto 0 -28px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 12px 0 28px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-app);
+}
+/* the presets two by two */
+.wiz .guide-presets {
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
+}
+.wiz-why {
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  text-align: right;
+}
+
+/* Choices of one: a route, a build, a system. The one picked is tinted,
+   and the test of the route picked sits under its card. */
+.choice-groups,
+.choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.choice-groups {
+  gap: 16px;
+}
+.choice-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.choice-group-title {
+  margin: 0;
+  color: var(--text-2);
+  font: 600 var(--fs-small) / 1.3 var(--font-ui);
+}
+.choice {
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  transition: border-color var(--dur-1) var(--ease-out), background var(--dur-1) var(--ease-out);
+}
+.choice:hover {
+  border-color: var(--border-strong);
+}
+.choice[data-chosen="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.choice-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  cursor: pointer;
+}
+.choice--get .choice-main {
+  cursor: default;
+}
+.choice-main > input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent-solid);
+}
+.choice-main:has(input:disabled) {
+  opacity: 0.6;
+  cursor: default;
+}
+.choice-icon,
+.wiz-offer-icon {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-md);
+  background: var(--neutral-soft);
+  color: var(--text-2);
+}
+.choice[data-chosen="true"] .choice-icon {
+  background: var(--surface);
+  color: var(--accent-text);
+}
+.choice-words {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.choice-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-weight: 600;
+}
+.choice-sub {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
+}
+.choice > :not(.choice-main):not(.choice-test) {
+  margin: 0 14px 12px;
+}
+.choice-test {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border);
+}
+.choice-test-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.choice-test-sign {
+  display: inline-grid;
+  place-items: center;
+  color: var(--text-2);
+}
+.choice-test-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-weight: 500;
+}
+.choice-test[data-state="done"] .choice-test-sign,
+.choice-test[data-state="done"] .choice-test-text {
+  color: var(--ok-text);
+}
+.choice-test[data-state="failed"] .choice-test-sign,
+.choice-test[data-state="failed"] .choice-test-text {
+  color: var(--danger-text);
+}
+.choice-test-error {
+  margin: 0;
+  color: var(--danger-text);
+  font: var(--fs-mono) / 1.45 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.wiz-log {
+  max-height: 150px;
+  border-radius: var(--r-md);
+  background: var(--term-bg);
+  color: var(--term-fg);
+}
+.wiz-offer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--r-lg);
+}
+.wiz-offer-icon {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.wiz-offer-words {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* The apps: the sources' sync above, a card each, and under a card its
+   plugin's download as it runs */
+.wiz-sync {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--bg-sunken);
+}
+.wiz-sync > .hint {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.app-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.app-pick > .pick {
+  flex: 1;
+}
+.pick--app .plugin-icon {
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+}
+.pick-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+.app-get {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 0 4px;
+}
+.app-get > .hint,
+.app-get > .choice-test-error {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+/* What a preset sets, in short, on its card */
+.preset-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.preset-chip {
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--neutral-soft);
+  color: var(--text-2);
+  font-size: var(--fs-micro);
+  line-height: 1.6;
+}
+.preset[aria-pressed="true"] .preset-chip {
+  background: var(--surface);
+}
+
+/* The review: a row for each step, with the way back to it */
+.review-name {
+  max-width: 440px;
+}
+.review {
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+}
+.review-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 170px) minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 16px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border);
+}
+.review-row:first-child {
+  border-top: 0;
+}
+.review-row dt {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+.review-row dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.review-row dd .badge {
+  margin-left: 8px;
+}
+.review-row .preset-chips {
+  margin-top: 8px;
+}
+@media (max-width: 640px) {
+  .review-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .review-row dt {
+    grid-column: 1 / -1;
+  }
 }

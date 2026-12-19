@@ -25,12 +25,15 @@ const (
 
 func hostSystem(p *paths.Paths) system {
 	return system{
-		openTerminal:  openTerminal,
-		openFolder:    openFolder,
-		appAtLogin:    appAtLogin,
-		setAppAtLogin: setAppAtLogin,
-		daemonAtLogin: func() (bool, error) { return daemonServiceAtLogin(p) },
-		daemonTaskOld: func() bool { return daemonServiceOld(p) },
+		openTerminal:    openTerminal,
+		openFolder:      openFolder,
+		appAtLogin:      appAtLogin,
+		setAppAtLogin:   setAppAtLogin,
+		daemonAtLogin:   func() (bool, error) { return daemonServiceAtLogin(p) },
+		daemonTaskOld:   func() bool { return daemonServiceOld(p) },
+		explorerMenu:    explorerMenu,
+		setExplorerMenu: setExplorerMenu,
+		launchInstaller: launchWindowsInstaller,
 	}
 }
 
@@ -161,4 +164,113 @@ func setAppAtLogin(on bool) error {
 		return err
 	}
 	return k.SetStringValue(runValue, `"`+exe+`"`)
+}
+
+var (
+	pvmPrefsKey           = `Software\pvm`
+	explorerMenuPrefValue = "ExplorerMenu"
+	explorerMenuKeys      = []string{
+		`Software\Classes\Directory\shell\pvm.workspace`,
+		`Software\Classes\Directory\Background\shell\pvm.workspace`,
+	}
+)
+
+func explorerMenu() (bool, error) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, explorerMenuKeys[0]+`\command`, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue("")
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil && strings.TrimSpace(val) != "", err
+}
+
+func writeExplorerMenuPref(on bool) error {
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, pvmPrefsKey, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	val := "0"
+	if on {
+		val = "1"
+	}
+	return k.SetStringValue(explorerMenuPrefValue, val)
+}
+
+func setExplorerMenu(on bool) error {
+	if err := writeExplorerMenuPref(on); err != nil {
+		return err
+	}
+	if !on {
+		for _, base := range explorerMenuKeys {
+			_ = registry.DeleteKey(registry.CURRENT_USER, base+`\command`)
+			if err := registry.DeleteKey(registry.CURRENT_USER, base); err != nil && !errors.Is(err, registry.ErrNotExist) {
+				return err
+			}
+		}
+		return nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return err
+	}
+	// %V\. prevents drive roots like C:\ from escaping the closing quote.
+	cmdLine := `"` + exe + `" --workspace "%V\."`
+	icon := exe + ",0"
+	for _, base := range explorerMenuKeys {
+		k, _, err := registry.CreateKey(registry.CURRENT_USER, base, registry.SET_VALUE)
+		if err != nil {
+			return err
+		}
+		if err := k.SetStringValue("", "Create PVM workspace"); err != nil {
+			k.Close()
+			return err
+		}
+		if err := k.SetStringValue("MUIVerb", "Create PVM workspace"); err != nil {
+			k.Close()
+			return err
+		}
+		if err := k.SetStringValue("Icon", icon); err != nil {
+			k.Close()
+			return err
+		}
+		k.Close()
+
+		ck, _, err := registry.CreateKey(registry.CURRENT_USER, base+`\command`, registry.SET_VALUE)
+		if err != nil {
+			return err
+		}
+		if err := ck.SetStringValue("", cmdLine); err != nil {
+			ck.Close()
+			return err
+		}
+		ck.Close()
+	}
+	return nil
+}
+
+func launchWindowsInstaller(kind, path string) error {
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	if kind == "msi" {
+		sysdir, err := windows.GetSystemDirectory()
+		if err != nil {
+			return err
+		}
+		return spawn("", []string{filepath.Join(sysdir, "msiexec.exe"), "/i", path}, 0)
+	}
+	// Launch interactively (without /S) so pvm-running.ps1 runs in prompt mode
+	// and can safely stop a running daemon/VMs before replacing binaries.
+	return spawn("", []string{path}, 0)
 }

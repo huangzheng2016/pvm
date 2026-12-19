@@ -91,6 +91,11 @@ func run() error {
 		},
 		Links: newLinks(),
 		Card:  newCard(),
+		Quit: func() {
+			if ctx := window.Load(); ctx != nil {
+				runtime.Quit(*ctx)
+			}
+		},
 	})
 	// a shortcut that started the app opens its program; the window
 	// stays out of the way unless there is something to ask
@@ -98,6 +103,9 @@ func run() error {
 	if key, ok := desktop.LaunchArg(os.Args[1:]); ok {
 		desktop.QueueLaunch(app, key)
 		launch = true
+	}
+	if dir, ok := desktop.WorkspaceArg(os.Args[1:]); ok {
+		desktop.QueueWorkspace(app, dir)
 	}
 
 	opts := &options.App{
@@ -116,6 +124,7 @@ func run() error {
 			if exe, err := os.Executable(); err == nil {
 				platformOnStartup(exe)
 			}
+			go desktop.WatchDaemon(ctx, app)
 		},
 		// Closing ends the app with the command of the current step still
 		// running and the steps after it never run, so the user decides.
@@ -141,6 +150,9 @@ func run() error {
 				if key, ok := desktop.LaunchArg(second.Args); ok {
 					desktop.QueueLaunch(app, key)
 					return
+				}
+				if dir, ok := desktop.WorkspaceArg(second.Args); ok {
+					desktop.QueueWorkspace(app, dir)
 				}
 				if ctx := window.Load(); ctx != nil {
 					runtime.WindowUnminimise(*ctx)

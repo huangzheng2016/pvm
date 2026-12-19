@@ -3,7 +3,7 @@
 // output shows under the card as it is printed.
 
 import { backend, type Task } from "./api";
-import { button, checkbox, dialog, h, mono, select } from "./dom";
+import { button, checkbox, dialog, h, mono, redraw, select } from "./dom";
 import { t } from "./i18n";
 import { act, busy, data } from "./store";
 import { appendLine, statusBadge, watch, whenStarted } from "./tasks";
@@ -74,7 +74,32 @@ function exportDialog(): void {
   });
 }
 
-const page = h("div", { class: "page page--measure" });
+// The page is built once. The outputs and the VM choice stay where they
+// are, so an output keeps where it is scrolled to and the choice its open
+// list; the words and the buttons around them are drawn again when what
+// they show changes.
+const head = h("header", { class: "page-head" });
+const hostHead = h("div", { class: "block-head" });
+const pick = select([], "", {
+  "data-key": "diag:vm",
+  onchange: () => {
+    chosen = pick.value;
+    // the buttons follow the choice at once: the screen itself is not
+    // drawn again under a field that has the focus
+    draw();
+  },
+});
+const guestWords = h("div");
+const guestButtons = h("div", { class: "slot" });
+const guestNote = h("p", { class: "hint" });
+const guestBlock = h(
+  "section",
+  { class: "panel panel--pad" },
+  h("div", { class: "block-head" }, guestWords, h("div", { class: "row-gap" }, pick, guestButtons)),
+  guestNote,
+  guest.el,
+);
+const page = h("div", { class: "page page--measure" }, head, h("div", { class: "page-body" }, h("section", { class: "panel panel--pad" }, hostHead, host.el), guestBlock));
 
 export function enter(): void {
   const names = (data.vms ?? []).map((vm) => vm.name);
@@ -83,59 +108,38 @@ export function enter(): void {
   }
 }
 
-export function render(): HTMLElement {
+function draw(): void {
   const vms = data.vms ?? [];
   const working = busy.has("diag");
   if (!vms.some((vm) => vm.name === chosen)) {
     enter();
   }
-  const pick = select(
-    vms.map((vm) => ({ value: vm.name, label: vm.name })),
-    chosen,
-    { "aria-label": t.diag.whichVM, "data-key": "diag:vm", onchange: () => (chosen = pick.value) },
-  );
   const running = vms.find((vm) => vm.name === chosen)?.state === "ready";
-  page.replaceChildren(
-    h(
-      "header",
-      { class: "page-head" },
-      h("div", null, h("h1", { class: "page-title" }, t.diag.title), h("p", { class: "page-sub" }, t.diag.text)),
-      h("div", { class: "page-actions" }, button(t.diag.export, exportDialog, { icon: "download", disabled: working, key: "diag:export" })),
-    ),
-    h(
-      "div",
-      { class: "page-body" },
-      h(
-        "section",
-        { class: "panel panel--pad" },
-        h(
-          "div",
-          { class: "block-head" },
-          h("div", null, h("h2", { class: "block-title" }, t.diag.host, " ", mono("pvm doctor")), h("p", { class: "hint" }, t.diag.hostText)),
-          button(t.diag.run, () => host.run(["diag"], "Check this computer", () => backend().Doctor()), { kind: "primary", size: "sm", disabled: working, key: "diag:doctor" }),
-        ),
-        host.el,
-      ),
-      vms.length > 0 &&
-        h(
-          "section",
-          { class: "panel panel--pad" },
-          h(
-            "div",
-            { class: "block-head" },
-            h("div", null, h("h2", { class: "block-title" }, t.diag.vm), h("p", { class: "hint" }, ...t.diag.vmText(mono("pvm check"), mono("pvm audit")))),
-            h(
-              "div",
-              { class: "row-gap" },
-              pick,
-              button(t.diag.check, () => guest.run(["diag"], "Check " + chosen, () => backend().CheckVM(chosen)), { size: "sm", disabled: working || !running, key: "diag:check" }),
-              button(t.diag.audit, () => guest.run(["diag"], "Audit " + chosen, () => backend().AuditVM(chosen)), { size: "sm", disabled: working, key: "diag:audit" }),
-            ),
-          ),
-          !running && h("p", { class: "hint" }, t.diag.checkNeedsRunning),
-          guest.el,
-        ),
-    ),
-  );
+  redraw(head, working, () => [
+    h("div", null, h("h1", { class: "page-title" }, t.diag.title), h("p", { class: "page-sub" }, t.diag.text)),
+    h("div", { class: "page-actions" }, button(t.diag.export, exportDialog, { icon: "download", disabled: working, key: "diag:export" })),
+  ]);
+  redraw(hostHead, working, () => [
+    h("div", null, h("h2", { class: "block-title" }, t.diag.host, " ", mono("pvm doctor")), h("p", { class: "hint" }, t.diag.hostText)),
+    button(t.diag.run, () => host.run(["diag"], "Check this computer", () => backend().Doctor()), { kind: "primary", size: "sm", disabled: working, key: "diag:doctor" }),
+  ]);
+  guestBlock.hidden = vms.length === 0;
+  redraw(guestWords, null, () => [h("h2", { class: "block-title" }, t.diag.vm), h("p", { class: "hint" }, ...t.diag.vmText(mono("pvm check"), mono("pvm audit")))]);
+  redraw(pick, vms.map((vm) => vm.name), () => vms.map((vm) => h("option", { value: vm.name }, vm.name)));
+  if (pick.value !== chosen) {
+    pick.value = chosen;
+  }
+  pick.setAttribute("aria-label", t.diag.whichVM);
+  // the buttons name the VM they act on when they are pressed
+  redraw(guestButtons, [working, running], () => [
+    button(t.diag.check, () => guest.run(["diag"], "Check " + chosen, () => backend().CheckVM(chosen)), { size: "sm", disabled: working || !running, key: "diag:check" }),
+    button(t.diag.audit, () => guest.run(["diag"], "Audit " + chosen, () => backend().AuditVM(chosen)), { size: "sm", disabled: working, key: "diag:audit" }),
+  ]);
+  redraw(guestNote, null, () => [t.diag.checkNeedsRunning]);
+  guestNote.hidden = running;
+}
+
+export function render(): HTMLElement {
+  draw();
   return page;
 }

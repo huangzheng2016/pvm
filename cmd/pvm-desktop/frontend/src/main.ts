@@ -1,12 +1,14 @@
-import { backend, bound, closeWindow, errorText, minimiseWindow, onLaunch, toggleMaximised, windowIsMaximised, windowIsMinimised } from "./api";
+import { backend, bound, closeWindow, errorText, minimiseWindow, onLaunch, onState, onWorkspace, toggleMaximised, windowIsMaximised, windowIsMinimised } from "./api";
 import * as apps from "./apps";
 import * as create from "./create";
 import * as diag from "./diag";
 import * as launches from "./launch";
-import { button, callout, command, dialog, dropTip, fadeEdges, focusKey, h, held, iconButton, mono, refocus, spinner, tickClocks } from "./dom";
+import { button, callout, clearFocusWanted, command, dialog, dropTip, fadeEdges, focusKey, h, held, iconButton, mono, refocus, spinner, tickClocks } from "./dom";
 import * as exits from "./exits";
 import { language, onLanguage, t } from "./i18n";
 import { icon, type IconName } from "./icons";
+import * as images from "./images";
+import * as plugins from "./plugins";
 import * as prefs from "./prefs";
 import * as qemu from "./qemu";
 import * as settings from "./settings";
@@ -17,8 +19,13 @@ import * as vmPage from "./vm";
 import * as vms from "./vms";
 import * as workspaces from "./workspaces";
 
-const visibleInterval = 2000;
-const minimisedInterval = 10000;
+// How often the page reads the state unasked. The daemon tells of what
+// changes (onState) and tasks report themselves (onTask), so an idle page
+// reads seldom. The stages of a VM that starts are not told: while one
+// starts, or the daemon is not up yet, the page reads often.
+const movingInterval = 2000;
+const idleInterval = 15000;
+const minimisedInterval = 30000;
 
 interface Screen {
   icon: IconName;
@@ -33,16 +40,18 @@ const screens: Record<string, Screen> = {
   create: { icon: "plusCircle", label: () => t.nav.create, render: create.render, enter: create.enter },
   exits: { icon: "globe", label: () => t.nav.exits, render: exits.render, enter: exits.enter },
   workspaces: { icon: "folder", label: () => t.nav.workspaces, render: workspaces.render, enter: workspaces.enter },
+  images: { icon: "drive", label: () => t.nav.images, render: images.render, enter: images.enter },
+  plugins: { icon: "plug", label: () => t.nav.plugins, render: plugins.render, enter: plugins.enter },
   qemu: { icon: "cpu", label: () => t.nav.qemu, render: qemu.screen },
   diag: { icon: "pulse", label: () => t.nav.diag, render: diag.render, enter: diag.enter },
-  settings: { icon: "gear", label: () => t.nav.settings, render: settings.render },
+  settings: { icon: "gear", label: () => t.nav.settings, render: settings.render, enter: settings.enter },
   // one VM's page, reached from the VM list; the list stays marked
   vm: { icon: "server", label: () => t.nav.vms, render: vmPage.render, enter: vmPage.enter },
 };
 // The two groups of the sidebar, apart by a line.
 const groups = [
   ["apps", "vms", "create", "exits", "workspaces"],
-  ["qemu", "diag", "settings"],
+  ["images", "plugins", "qemu", "diag", "settings"],
 ];
 const marked = (id: string): string => (id === "vm" ? "vms" : id);
 
@@ -189,18 +198,26 @@ nav.go = (id, vm, tab) => {
   apps.toggleLauncher(false);
   nav.current = id;
   screens[id].enter?.();
-  render(true);
+  // the focus does not follow a control of the screen that is left
+  clearFocusWanted();
+  render(true, true);
   view.querySelector(".page-body")?.scrollTo(0, 0);
   void refresh();
 };
+
+let stateFailures = 0;
 
 async function readState(): Promise<void> {
   try {
     data.state = await backend().State();
     data.stateError = "";
+    stateFailures = 0;
   } catch (e) {
-    data.state = null;
-    data.stateError = errorText(e);
+    stateFailures++;
+    if (data.state === null || stateFailures >= 3) {
+      data.state = null;
+      data.stateError = errorText(e);
+    }
   }
   applyShell(data.state);
 }
@@ -307,8 +324,14 @@ function gate(): HTMLElement {
 // navBadges says which screens need the user, and why.
 function navBadges(): Record<string, string> {
   const out: Record<string, string> = {};
+  const stoppedJobs = (data.createJobs ?? []).some((j) => j.status !== "running");
   if ((data.vms ?? []).some((vm) => vm.state === "failed")) {
     out.vms = t.nav.badgeVMs;
+  } else if (stoppedJobs) {
+    out.vms = t.nav.badgeJobs;
+  }
+  if (stoppedJobs) {
+    out.create = t.nav.badgeJobs;
   }
   const st = data.state;
   if (st && (st.qemu.problem !== "" || st.qemu.blocked.length > 0)) {
@@ -327,7 +350,15 @@ function typing(): boolean {
   return at !== null && view.contains(at) && at.matches("input:not([type=checkbox]), select, textarea");
 }
 
-function render(force = false): void {
+// shownUptime is a VM's uptime as far as a screen shows it: whether the
+// VM runs, and for how many minutes. Every poll adds two seconds to the
+// number itself, which would draw the screen again for nothing.
+const shownUptime = (seconds: number): number => (seconds > 0 ? 1 + Math.floor(seconds / 60) : 0);
+
+// render draws the shell and, when what it shows changed, the screen.
+// entered is for the screen that has just opened: the control that had
+// the focus belongs to the one before.
+function render(force = false, entered = false): void {
   const st = data.state;
   const gated = !ready();
   // the bar stays: it holds the window buttons
@@ -368,7 +399,8 @@ function render(force = false): void {
   daemonStop.setAttribute("aria-disabled", String(busy.has("daemon")));
   version.textContent = st?.app_version ?? "";
 
-  const signature = JSON.stringify([language(), nav.current, nav.vm, data, busy.entries(), following.entries(), revision()]);
+  const vms = data.vms?.map((vm) => ({ ...vm, uptime_s: shownUptime(vm.uptime_s) })) ?? null;
+  const signature = JSON.stringify([language(), nav.current, nav.vm, { ...data, vms }, busy.entries(), following.entries(), revision()]);
   if (!force && signature === shown) {
     return;
   }
@@ -378,7 +410,7 @@ function render(force = false): void {
   }
   shown = signature;
   waiting = false;
-  const focused = document.activeElement instanceof HTMLElement && view.contains(document.activeElement) ? document.activeElement.dataset.key : undefined;
+  const focused = !entered && document.activeElement instanceof HTMLElement && view.contains(document.activeElement) ? document.activeElement.dataset.key : undefined;
   // a screen keeps its page and changes it in place; a gate is drawn anew
   const node = gated ? gate() : screens[nav.current].render();
   if (view.firstElementChild !== node) {
@@ -404,7 +436,9 @@ function renderWaiting(): void {
 let startTried = false;
 let wasReady = false;
 
-async function poll(): Promise<void> {
+// poll reads the state. all reads every list again, as after the daemon
+// told of a change; otherwise the VMs are enough.
+async function poll(all = false): Promise<void> {
   await readState();
   const st = data.state;
   if (st?.backend === "native" && !st.daemon_healthy && !st.daemon_stopped && !startTried) {
@@ -412,20 +446,77 @@ async function poll(): Promise<void> {
     startTried = true;
     startDaemon();
   }
-  if (ready() && !wasReady) {
+  if (ready() && (!wasReady || all)) {
     await refresh();
   } else if (ready()) {
     await readVMs();
   }
   wasReady = ready();
   changed();
+  handOver();
 }
 
+// moving is true while something changes that nothing tells of: a VM
+// starts, an action follows one, or the daemon is not up yet.
+const moving = (): boolean => !ready() || following.entries().length > 0 || (data.vms ?? []).some((vm) => vm.state === "starting");
+
 // One poll at a time: the next is scheduled when this one has answered.
+let timer = 0;
+let due = 0;
+function schedule(ms: number): void {
+  window.clearTimeout(timer);
+  due = Date.now() + ms;
+  timer = window.setTimeout(() => void loop(), ms);
+}
 async function loop(): Promise<void> {
+  due = Infinity;
   await poll();
   const minimised = await windowIsMinimised().catch(() => false);
-  setTimeout(() => void loop(), minimised ? minimisedInterval : visibleInterval);
+  schedule(minimised ? minimisedInterval : moving() ? movingInterval : idleInterval);
+}
+// hurry brings the next poll near once something starts to move.
+function hurry(): void {
+  if (moving() && due !== Infinity && due - Date.now() > movingInterval) {
+    schedule(movingInterval);
+  }
+}
+
+// A change the daemon told of is read once, however many come together.
+let told = 0;
+function onTold(): void {
+  if (told === 0) {
+    told = window.setTimeout(() => {
+      told = 0;
+      void poll(true);
+    }, 150);
+  }
+}
+
+// A folder sent by Windows Explorer's "Create PVM workspace" opens the
+// Workspaces screen with the form filled in, once the screens can work.
+let handOff = "";
+function handOver(): void {
+  if (handOff !== "" && ready() && data.vms !== null) {
+    const dir = handOff;
+    handOff = "";
+    nav.go("workspaces");
+    workspaces.createFor(dir);
+  }
+}
+function takeWorkspace(sent = ""): void {
+  // the folder is taken, so that it does not open again with the next window
+  void backend()
+    .PendingWorkspace()
+    .then(
+      (dir) => dir || sent,
+      () => sent,
+    )
+    .then((dir) => {
+      if (dir !== "") {
+        handOff = dir;
+        handOver();
+      }
+    });
 }
 
 async function boot(): Promise<void> {
@@ -446,7 +537,10 @@ async function boot(): Promise<void> {
   labelShell();
   document.getElementById("app")!.append(side, h("div", { class: "app-main" }, topbar, h("div", { class: "app-stage" }, view, apps.launcher, tasks.panel, toastArea)), launches.cardBox);
   fadeEdges();
-  onChange(() => render());
+  onChange(() => {
+    render();
+    hurry();
+  });
   onLanguage(() => {
     labelShell();
     render(true);
@@ -459,6 +553,9 @@ async function boot(): Promise<void> {
   // a shortcut asks while the app runs, or asked before the page loaded
   onLaunch(() => void apps.takeLaunches());
   void apps.takeLaunches();
+  onState(onTold);
+  onWorkspace((dir) => takeWorkspace(dir));
+  takeWorkspace();
   render();
   void loop();
 }

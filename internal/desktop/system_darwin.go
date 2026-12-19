@@ -21,12 +21,15 @@ const launchAgentLabel = "com.huangzheng2016.pvm.desktop"
 
 func hostSystem(p *paths.Paths) system {
 	return system{
-		openTerminal:  openTerminal,
-		openFolder:    openFolder,
-		appAtLogin:    appAtLogin,
-		setAppAtLogin: setAppAtLogin,
-		daemonAtLogin: func() (bool, error) { return daemonServiceAtLogin(p) },
-		daemonTaskOld: func() bool { return daemonServiceOld(p) },
+		openTerminal:    openTerminal,
+		openFolder:      openFolder,
+		appAtLogin:      appAtLogin,
+		setAppAtLogin:   setAppAtLogin,
+		daemonAtLogin:   func() (bool, error) { return daemonServiceAtLogin(p) },
+		daemonTaskOld:   func() bool { return daemonServiceOld(p) },
+		explorerMenu:    func() (bool, error) { return false, nil },
+		setExplorerMenu: func(bool) error { return errors.New("Windows Explorer integration is only supported on Windows") },
+		launchInstaller: func(_, path string) error { return openFolder(filepath.Dir(path)) },
 	}
 }
 

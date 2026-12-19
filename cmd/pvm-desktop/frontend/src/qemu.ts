@@ -2,7 +2,7 @@
 // QEMU panel of Settings. Every change runs `pvm qemu` as a task.
 
 import { backend, errorText, openURL, type QEMUBuild, type QEMUPinned, type QEMUState, type Task } from "./api";
-import { badge, banner, button, callout, command, dialog, h, loading, mono, spinner } from "./dom";
+import { badge, banner, button, callout, command, dialog, h, loading, mono, part, redraw, spinner } from "./dom";
 import { type Part } from "./en";
 import { t } from "./i18n";
 import { icon } from "./icons";
@@ -56,6 +56,8 @@ function run(again: () => void, call: () => Promise<Task | void>): void {
   void act(["qemu"], call, true).then((o) => {
     const text = o.error ?? (o.task && !o.task.ok ? o.task.error : "");
     failure = text ? { text, again } : null;
+    // act drew the page before this was known
+    touched();
   });
 }
 
@@ -384,36 +386,46 @@ function missingRow(id: string, pinned: boolean): HTMLElement {
   );
 }
 
+// The QEMU page of the sidebar stays as it is built here; its parts are
+// drawn again only when what they show changes.
+const head = h("header", { class: "page-head" });
+const failed = h("div");
+const warned = h("div");
+const list = h("div", { class: "list" });
+const perVM = h("p", { class: "hint" });
+const notice = h("p", { class: "hint qemu-notice" });
+const body = h("div", { class: "page-body" }, failed, warned, list, perVM, notice);
+const builtPage = h("div", { class: "page page--measure" }, head, body);
+
 // screen is the QEMU page of the sidebar: the builds, which VMs run on
 // them, and how to add more.
 export function screen(): HTMLElement {
   const q = data.state!.qemu;
   const builds = data.qemuBuilds ?? [];
   const working = busy.has("qemu");
-  const missing = [...new Set((data.vms ?? []).filter((vm) => vm.qemu_missing).map((vm) => vm.qemu))];
+  const vms = data.vms ?? [];
+  const missing = [...new Set(vms.filter((vm) => vm.qemu_missing).map((vm) => vm.qemu))];
+  const offered = (id: string): boolean => (pinned ?? []).some((p) => p.id === id && p.withdrawn === "");
   readPinned();
-  return h(
-    "div",
-    { class: "page page--measure" },
-    h(
-      "header",
-      { class: "page-head" },
-      h("div", null, h("h1", { class: "page-title" }, "QEMU"), h("p", { class: "page-sub" }, t.qemu.pageText)),
-      h(
-        "div",
-        { class: "page-actions" },
-        button(t.qemu.more, installDialog, { icon: "download", disabled: working, key: "qemu:more" }),
-        button(t.qemu.cleanButton, cleanDialog, { kind: "ghost", disabled: working, key: "qemu:gc" }),
-      ),
-    ),
+  redraw(head, working, () => [
+    h("div", null, h("h1", { class: "page-title" }, "QEMU"), h("p", { class: "page-sub" }, t.qemu.pageText)),
     h(
       "div",
-      { class: "page-body" },
-      problem(),
-      q.problem !== "" && callout("warn", "note", h("span", { lang: "en" }, q.problem)),
-      h("div", { class: "list" }, ...missing.map((id) => missingRow(id, (pinned ?? []).some((p) => p.id === id && p.withdrawn === ""))), ...builds.map(buildRow)),
-      h("p", { class: "hint" }, t.qemu.perVM),
-      h("p", { class: "hint qemu-notice" }, t.qemu.notice),
+      { class: "page-actions" },
+      button(t.qemu.more, installDialog, { icon: "download", disabled: working, key: "qemu:more" }),
+      button(t.qemu.cleanButton, cleanDialog, { kind: "ghost", disabled: working, key: "qemu:gc" }),
     ),
+  ]);
+  part(failed, failure && failure.text, () => [problem()]);
+  part(warned, q.problem, () => [q.problem !== "" && callout("warn", "note", h("span", { lang: "en" }, q.problem))]);
+  // a row says how long ago its build was installed, in days
+  const today = Math.floor(Date.now() / 86400e3);
+  redraw(
+    list,
+    [builds, missing.map((id) => [id, offered(id)]), vms.map((vm) => [vm.name, vm.qemu, vm.qemu_running]), working, q.recommended.id, data.state!.accel, today],
+    () => [...missing.map((id) => missingRow(id, offered(id))), ...builds.map(buildRow)],
   );
+  redraw(perVM, null, () => [t.qemu.perVM]);
+  redraw(notice, null, () => [t.qemu.notice]);
+  return builtPage;
 }

@@ -77,7 +77,7 @@ func tsType(t reflect.Type) string {
 		return "string"
 	case reflect.Bool:
 		return "boolean"
-	case reflect.Int, reflect.Int64:
+	case reflect.Int, reflect.Int64, reflect.Float64:
 		return "number"
 	case reflect.Slice:
 		return tsType(t.Elem()) + "[]"
@@ -100,9 +100,11 @@ func TestFrontendTypes(t *testing.T) {
 		reflect.TypeFor[State](), reflect.TypeFor[VM](), reflect.TypeFor[CatalogApp](), reflect.TypeFor[Exit](),
 		reflect.TypeFor[Workspace](), reflect.TypeFor[Settings](), reflect.TypeFor[Image](), reflect.TypeFor[CreateDefaults](),
 		reflect.TypeFor[AppConfig](), reflect.TypeFor[CreateRequest](), reflect.TypeFor[Resources](), reflect.TypeFor[AddExitRequest](),
-		reflect.TypeFor[CreateWorkspaceRequest](), reflect.TypeFor[Step](), reflect.TypeFor[Task](), reflect.TypeFor[TaskOutput](),
+		reflect.TypeFor[CreateWorkspaceRequest](), reflect.TypeFor[ProgressStep](), reflect.TypeFor[Step](), reflect.TypeFor[Task](), reflect.TypeFor[TaskOutput](),
 		reflect.TypeFor[QEMUState](), reflect.TypeFor[QEMURecommended](), reflect.TypeFor[QEMUOfficial](), reflect.TypeFor[QEMUBuild](),
-		reflect.TypeFor[Subscription](), reflect.TypeFor[MihomoSource](),
+		reflect.TypeFor[Subscription](), reflect.TypeFor[MihomoSource](), reflect.TypeFor[NodeHealth](), reflect.TypeFor[ExitTestRequest](), reflect.TypeFor[ImageRecord](), reflect.TypeFor[DesktopUpgradeInfo](),
+		reflect.TypeFor[ExitGroup](), reflect.TypeFor[RouteGroup](), reflect.TypeFor[RouteRule](), reflect.TypeFor[CreateJob](),
+		reflect.TypeFor[AppRecommended](), reflect.TypeFor[AppSource](), reflect.TypeFor[AppPlugin](), reflect.TypeFor[VMAppStatus](),
 	} {
 		_, block, ok := strings.Cut(string(data), "export interface "+typ.Name()+" {")
 		if !ok {

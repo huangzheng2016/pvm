@@ -16,7 +16,7 @@
   <Product Id="*" Name="pvm" Language="1033" Version="$(var.MsiVersion)" Manufacturer="pvm"
            UpgradeCode="6B0E7B6C-3C1F-4E36-9B4E-2E5A9E0D6F31">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
-             Description="pvm $(var.Version)" Comments="pvm $(var.Version) with PVM Desktop and the Xpra client"/>
+             Description="pvm (Personal Virtual Machine) $(var.Version)" Comments="pvm $(var.Version) with PVM Desktop and the Xpra client"/>
     <!-- Remove the old version after installing the new one: removed first,
          same-version DLLs are costed as already present (Action Null) and
          then deleted with the old product. Needs stable component GUIDs,
@@ -71,6 +71,10 @@
          still stops before exit 0. -->
     <CustomAction Id="RemoveDesktopRun" Property="POWERSHELL" Execute="deferred" Impersonate="yes" Return="check"
                   ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Get-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction Ignore | Where-Object Property -contains 'pvm-desktop' | Remove-ItemProperty -Name 'pvm-desktop' -ErrorAction Stop; exit 0&quot;"/>
+    <CustomAction Id="AddExplorerMenu" Property="POWERSHELL" Execute="deferred" Impersonate="yes" Return="check"
+                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; ([\[]scriptblock[\]]::Create([\[]Text.Encoding[\]]::UTF8.GetString([\[]Convert[\]]::FromBase64String('$(var.ExplorerMenuPs1B64)')))) -Action install -DesktopExe '[INSTALLDIR]pvm-desktop.exe'; exit $$LASTEXITCODE&quot;"/>
+    <CustomAction Id="RemoveExplorerMenu" Property="POWERSHELL" Execute="deferred" Impersonate="yes" Return="check"
+                  ExeCommand="-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; ([\[]scriptblock[\]]::Create([\[]Text.Encoding[\]]::UTF8.GetString([\[]Convert[\]]::FromBase64String('$(var.ExplorerMenuPs1B64)')))) -Action uninstall; exit $$LASTEXITCODE&quot;"/>
 
     <InstallUISequence>
       <Custom Action="SetPvmHomeEnv" Sequence="985">NOT PVMHOME AND %PVM_HOME</Custom>
@@ -88,7 +92,9 @@
            added the PATH entry; it must not take that entry away. -->
       <Custom Action="RemoveUserPath" Sequence="3490">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="RemoveDesktopRun" Sequence="3491">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RemoveExplorerMenu" Sequence="3492">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="AddUserPath" Sequence="4010">NOT REMOVE~="ALL"</Custom>
+      <Custom Action="AddExplorerMenu" Sequence="4011">NOT REMOVE~="ALL"</Custom>
       <InstallExecute Sequence="6500"/>
       <RemoveExistingProducts Sequence="6550"/>
     </InstallExecuteSequence>

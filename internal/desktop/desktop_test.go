@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,15 +20,17 @@ import (
 	"github.com/huangzheng2016/pvm/internal/exit"
 	"github.com/huangzheng2016/pvm/internal/netcheck"
 	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/progress"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 	"github.com/huangzheng2016/pvm/internal/workspace"
 )
 
 // fakeDaemon answers reads from JSON kept per path.
 type fakeDaemon struct {
-	mu      sync.Mutex
-	healthy bool
-	routes  map[string]string
+	mu        sync.Mutex
+	healthy   bool
+	routes    map[string]string
+	jobEvents map[string][]progress.Event
 	// onGet runs before each read, to change the answers between polls.
 	onGet func(path string)
 }
@@ -62,6 +65,24 @@ func (d *fakeDaemon) Exec(vm string, argv []string) (string, error) {
 		return "", fmt.Errorf("no exec route for %s", vm)
 	}
 	return body, nil
+}
+
+func (d *fakeDaemon) JobEvents(_ context.Context, id string, onEvent func(progress.Event)) error {
+	d.mu.Lock()
+	evs, ok := d.jobEvents[id]
+	d.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("no job events for %s", id)
+	}
+	for _, ev := range evs {
+		onEvent(ev)
+	}
+	return nil
+}
+
+func (d *fakeDaemon) Events(ctx context.Context, _ func()) error {
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 // fakeRunner records every pvm command and fails those picked by fail.
@@ -122,7 +143,10 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f := &fixture{
-		daemon: &fakeDaemon{healthy: true, routes: map[string]string{
+		daemon: &fakeDaemon{
+			healthy:   true,
+			jobEvents: map[string][]progress.Event{},
+			routes: map[string]string{
 			"/v1/vms":          userVMs,
 			"/v1/clusters":     clusters,
 			"/v1/apps/catalog": catalog,
@@ -260,7 +284,7 @@ func TestReads(t *testing.T) {
 	f.daemon.set("/v1/clusters", `[{"id":1,"gateway":"pvm-gw1","default_exit":"my-exit",
 		"vm_exits":{"dev2":"direct","gone":"my-exit"},
 		"rules":[{"type":"domain-suffix","pattern":"example.com","action":"proxy","exit":"my-exit"}]}]`)
-	if err := os.WriteFile(filepath.Join(f.app.p.Home, "defaults.json"), []byte(`{"default_vm":"dev3"}`), 0o600); err != nil {
+	if err := config.SetDefaultVM(f.app.p.ConfigFile(), "dev3"); err != nil {
 		t.Fatal(err)
 	}
 	f.saveExit(t, &exit.Entry{Name: "my-exit", Server: "vps.example.com:18443", TunnelIP: "100.99.0.2", Endpoint: "vps.example.com:51820", Transport: "tcp", AutoTZ: "Europe/Berlin", Locale: "de_DE.UTF-8",
@@ -349,12 +373,18 @@ func TestActionArgv(t *testing.T) {
 	host := f.saveWorkspace(t, "web", "dev1")
 	loose := f.saveWorkspace(t, "loose", "")
 	app := f.app
-	savedRules := []RouteRule{
-		{Type: "domain-suffix", Pattern: "example.com", Action: "proxy", Exit: "my-exit"},
-		{Type: "domain-suffix", Pattern: "example.org", Action: "proxy", Exit: "noexit"},
-	}
-	f.daemon.set("/v1/routes", `{"rules":[{"type":"domain-suffix","pattern":"example.com","action":"proxy","exit":"my-exit"},
+	f.daemon.set("/v1/routes", `{"legacy_rules":[{"type":"domain-suffix","pattern":"example.com","action":"proxy","exit":"my-exit"},
 		{"type":"domain-suffix","pattern":"example.org","action":"proxy","exit":"noexit"}]}`)
+	f.daemon.set("/v1/clusters", `[{"id":1,"gateway":"pvm-gw1","rule_groups":{"work-rules":[{"type":"domain-suffix","pattern":"example.com","action":"proxy","exit":"my-exit"},{"type":"domain-suffix","pattern":"example.org","action":"proxy","exit":"noexit"}]}}]`)
+	prevVer := buildinfo.Version
+	buildinfo.Version = "v1.5.11"
+	t.Cleanup(func() { buildinfo.Version = prevVer })
+	if err := os.MkdirAll(f.app.p.Run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.app.p.Run, "version-check.json"), []byte(`{"checked_at":"2026-12-17T00:00:00Z","latest":"v1.6.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	task := func(fn func() (Task, error)) func() error {
 		return func() error {
@@ -383,8 +413,8 @@ func TestActionArgv(t *testing.T) {
 		{"catalog window app", task(func() (Task, error) { return app.RunCatalogApp("dev1", "claude-desktop", false) }), []string{"app dev1 -- claude-desktop"}, ""},
 		{"files", task(func() (Task, error) { return app.OpenFiles("dev1", false) }), []string{"app dev1 -- thunar"}, ""},
 		{"app settings", task(func() (Task, error) {
-			return app.ConfigureApps("dev1", AppConfig{Clipboard: "both", Drop: "on", Audio: "off"})
-		}), []string{"app config dev1 --clipboard both --drop on --audio off"}, ""},
+			return app.ConfigureApps("dev1", AppConfig{Clipboard: "both", Drop: "on", Notifications: "on", Audio: "off", Passkeys: "host"})
+		}), []string{"app config dev1 --clipboard both --drop on --notifications on --audio off --passkeys host"}, ""},
 		{"app settings, one", task(func() (Task, error) { return app.ConfigureApps("dev1", AppConfig{Drop: "off"}) }), []string{"app config dev1 --drop off"}, ""},
 		{"app settings, render cpus", task(func() (Task, error) { return app.ConfigureApps("dev1", AppConfig{RenderCPUs: "0"}) }), []string{"app config dev1 --render-cpus 0"}, ""},
 		{"app settings, audio silence", task(func() (Task, error) { return app.ConfigureApps("dev1", AppConfig{AudioSilence: "send"}) }), []string{"app config dev1 --audio-silence send"}, ""},
@@ -410,8 +440,20 @@ func TestActionArgv(t *testing.T) {
 		{"add warp", task(func() (Task, error) { return app.AddWarpExit("my-warp") }), []string{"exit add-warp my-warp"}, ""},
 		{"test exit", task(func() (Task, error) { return app.TestExit("my-exit", false) }), []string{"exit test my-exit"}, ""},
 		{"speed test", task(func() (Task, error) { return app.TestExit("my-exit", true) }), []string{"exit test my-exit --speed"}, ""},
+		{"test exit with", task(func() (Task, error) {
+			return app.TestExitWith("my-exit", ExitTestRequest{Speed: true, Transport: "both", Concurrency: 4})
+		}), []string{"exit test my-exit --speed --transport both --concurrency 4"}, ""},
+		{"set exit transport", task(func() (Task, error) { return app.SetExitTransport("my-exit", "tcp") }), []string{"exit set my-exit --transport tcp"}, ""},
+		{"bake image", task(func() (Task, error) { return app.BakeImage("ubuntu:24.04", true) }), []string{"image build ubuntu:24.04 --fresh"}, ""},
+		{"fetch image", task(func() (Task, error) { return app.FetchImage("ubuntu:24.04") }), []string{"image fetch ubuntu:24.04"}, ""},
+		{"set default image", task(func() (Task, error) { return app.SetDefaultImage("ubuntu:24.04") }), []string{"image default ubuntu:24.04"}, ""},
+		{"remove image", task(func() (Task, error) { return app.RemoveImage("ubuntu:24.04", 1, false, true) }), []string{"image rm ubuntu:24.04 v1 -y"}, ""},
+		{"prune images", task(func() (Task, error) { return app.PruneImages(true) }), []string{"image prune -y"}, ""},
+		{"uninstall app", task(func() (Task, error) { return app.UninstallApp("dev1", "firefox", false, true) }), []string{"app uninstall dev1 firefox -y"}, ""},
+		{"upgrade cli", task(func() (Task, error) { return app.UpgradeCLI() }), []string{"upgrade -y"}, ""},
+		{"download desktop upgrade", task(func() (Task, error) { return app.DownloadDesktopUpgrade() }), []string{"upgrade --desktop --to v1.6.0 -y"}, ""},
 		{"remove exit", task(func() (Task, error) { return app.RemoveExit("my-exit", "noexit", true) }),
-			[]string{"route rm 1", "route rm 0", "route add proxy --domain-suffix example.com --via noexit", "route add proxy --domain-suffix example.org --via noexit", "exit rm my-exit"}, ""},
+			[]string{"route group remove-rule work-rules 1", "route group remove-rule work-rules 0", "route group add work-rules proxy --domain-suffix example.com --via noexit", "route group add work-rules proxy --domain-suffix example.org --via noexit", "exit rm my-exit"}, ""},
 		{"deploy exit", task(func() (Task, error) { return app.DeployExit("my-vps", "root@vps.example.com", "auto") }),
 			[]string{"exit deploy my-vps --ssh root@vps.example.com --ssh-opt=-o --ssh-opt=BatchMode=yes"}, ""},
 		{"workspace app", task(func() (Task, error) { return app.RunWorkspaceApp("web", "code .", false) }), []string{"app dev1 -- code ."}, host},
@@ -432,14 +474,12 @@ func TestActionArgv(t *testing.T) {
 		{"create, default exit", task(func() (Task, error) {
 			return app.CreateVM(CreateRequest{Name: "dev9", Image: "debian:13", User: "pvm", CPUs: 2, MemMB: 2048, DiskGB: 20})
 		}), []string{
-			"create --name dev9 --image debian:13 --user pvm --cpus 2 --mem 2048 --disk 20 --no-start",
-			"start dev9 --no-wait",
+			"create --name dev9 --image debian:13 --user pvm --cpus 2 --mem 2048 --disk 20 --detach",
 		}, ""},
 		{"create, pinned", task(func() (Task, error) {
 			return app.CreateVM(CreateRequest{Name: "dev9", Image: "debian:13", User: "pvm", CPUs: 2, MemMB: 2048, DiskGB: 20, QEMU: "official"})
 		}), []string{
-			"create --name dev9 --image debian:13 --user pvm --cpus 2 --mem 2048 --disk 20 --no-start --qemu official",
-			"start dev9 --no-wait",
+			"create --name dev9 --image debian:13 --user pvm --cpus 2 --mem 2048 --disk 20 --qemu official --detach",
 		}, ""},
 		{"snapshot", task(func() (Task, error) { return app.SaveSnapshot("dev1", true) }), []string{"snapshot create dev1"}, ""},
 		{"snapshot rm", task(func() (Task, error) { return app.RemoveSnapshot("dev1", true) }), []string{"snapshot rm dev1"}, ""},
@@ -448,14 +488,7 @@ func TestActionArgv(t *testing.T) {
 		{"unmap", task(func() (Task, error) { return app.UnmapPort(5353, true) }), []string{"map rm 5353 --udp"}, ""},
 		{"mount", task(func() (Task, error) { return app.AddMount("dev1", host, "/mnt/web", true) }), []string{"mount dev1 --read-only " + host + ":/mnt/web"}, ""},
 		{"unmount", task(func() (Task, error) { return app.RemoveMount("dev1", "/mnt/web") }), []string{"mount rm dev1 /mnt/web"}, ""},
-		{"rules", task(func() (Task, error) {
-			return app.SaveRouteRules(savedRules, []RouteRule{
-				savedRules[0],
-				{Type: "cidr", Pattern: "10.0.0.0/8", Action: "direct"},
-				{Type: "domain-keyword", Pattern: "corp", Action: "internal"},
-				savedRules[1],
-			})
-		}), []string{"route rm 1", "route add direct --cidr 10.0.0.0/8", "route add internal --domain-keyword corp", "route add proxy --domain-suffix example.org --via noexit"}, ""},
+		{"clear legacy rules", task(func() (Task, error) { return app.ClearLegacyRouteRules(true) }), []string{"route legacy clear -y"}, ""},
 		{"explain", task(func() (Task, error) { return app.ExplainRoute("dev1", "example.com") }), []string{"route explain dev1 example.com"}, ""},
 		{"exit set", task(func() (Task, error) {
 			return app.SetExitOptions("my-exit", ExitOptions{TZ: "Asia/Tokyo", IPMode: "dynamic", IPScope: "country", Rebind: true})
@@ -536,7 +569,7 @@ func TestRefusals(t *testing.T) {
 	f.saveWorkspace(t, "odd", "config")
 	app := f.app
 	host := t.TempDir()
-	f.daemon.set("/v1/routes", `{"rules":[]}`)
+	f.daemon.set("/v1/routes", `{"legacy_rules":[]}`)
 	create := CreateRequest{Name: "dev9", Image: "debian:13", User: "pvm", CPUs: 2, MemMB: 2048, DiskGB: 20}
 	with := func(change func(*CreateRequest)) func() error {
 		r := create
@@ -559,14 +592,7 @@ func TestRefusals(t *testing.T) {
 		"unmap too high":          task(func() (Task, error) { return app.UnmapPort(70000, false) }),
 		"mount relative":          task(func() (Task, error) { return app.AddMount("dev1", host, "mnt", false) }),
 		"mount no host":           task(func() (Task, error) { return app.AddMount("dev1", "", "/mnt", false) }),
-		"rules stale":             task(func() (Task, error) { return app.SaveRouteRules(nil, nil) }),
-		"rules bad cidr": task(func() (Task, error) {
-			return app.SaveRouteRules([]RouteRule{}, []RouteRule{{Type: "cidr", Pattern: "10.0.0.0", Action: "direct"}})
-		}),
-		"rules unknown exit": task(func() (Task, error) {
-			return app.SaveRouteRules([]RouteRule{}, []RouteRule{{Type: "domain-suffix", Pattern: "a.com", Action: "proxy", Exit: "nope"}})
-		}),
-		"rules unchanged":       task(func() (Task, error) { return app.SaveRouteRules([]RouteRule{}, []RouteRule{}) }),
+		"clear legacy unconfirmed": task(func() (Task, error) { return app.ClearLegacyRouteRules(false) }),
 		"explain flag":          task(func() (Task, error) { return app.ExplainRoute("dev1", "-x") }),
 		"exit set nothing":      task(func() (Task, error) { return app.SetExitOptions("my-exit", ExitOptions{}) }),
 		"exit set unknown":      task(func() (Task, error) { return app.SetExitOptions("nope", ExitOptions{TZ: "UTC"}) }),
@@ -763,8 +789,8 @@ func TestCreateWorkspaceStartsAStoppedVM(t *testing.T) {
 func TestAppSettings(t *testing.T) {
 	f := newFixture(t)
 	for body, want := range map[string]AppConfig{
-		`{"clipboard":"off","drop":false,"audio":"out","audio_silence":"skip","render_cpus":2,"scale":1,"keyring":"off","gpu":"off"}`:    {Clipboard: "off", Drop: "off", Audio: "out", AudioSilence: "skip", RenderCPUs: "2", Scale: "1", Keyring: "off", GPU: "off"},
-		`{"clipboard":"both","drop":true,"audio":"off","audio_silence":"send","render_cpus":0,"scale":1.25,"keyring":"host","gpu":"gl"}`: {Clipboard: "both", Drop: "on", Audio: "off", AudioSilence: "send", RenderCPUs: "0", Scale: "1.25", Keyring: "host", GPU: "gl"},
+		`{"clipboard":"off","drop":false,"notifications":false,"audio":"out","audio_silence":"skip","render_cpus":2,"scale":1,"keyring":"off","passkeys":"off","gpu":"off"}`:    {Clipboard: "off", Drop: "off", Notifications: "off", Audio: "out", AudioSilence: "skip", RenderCPUs: "2", Scale: "1", Keyring: "off", Passkeys: "off", GPU: "off"},
+		`{"clipboard":"both","drop":true,"notifications":true,"audio":"off","audio_silence":"send","render_cpus":0,"scale":1.25,"keyring":"host","passkeys":"host","gpu":"gl"}`: {Clipboard: "both", Drop: "on", Notifications: "on", Audio: "off", AudioSilence: "send", RenderCPUs: "0", Scale: "1.25", Keyring: "host", Passkeys: "host", GPU: "gl"},
 	} {
 		f.daemon.set("/v1/vms/dev1/apps/config", body)
 		got, err := f.app.AppSettings("dev1")
@@ -785,16 +811,15 @@ func TestRemoveExitNamesItsUsers(t *testing.T) {
 	f := newFixture(t)
 	f.saveExit(t, &exit.Entry{Name: "my-exit"})
 	f.daemon.set("/v1/clusters", `[{"id":1,"default_exit":"my-exit","vm_exits":{"dev1":"my-exit"},
-		"rules":[{"type":"cidr","pattern":"203.0.113.0/24","action":"proxy","exit":"my-exit"}]}]`)
-	f.daemon.set("/v1/routes", `{"rules":[{"type":"domain-suffix","pattern":"example.com","action":"direct"},
-		{"type":"cidr","pattern":"203.0.113.0/24","action":"proxy","exit":"my-exit"}]}`)
+		"rule_groups":{"work-rules":[{"type":"domain-suffix","pattern":"example.com","action":"direct"},
+		{"type":"cidr","pattern":"203.0.113.0/24","action":"proxy","exit":"my-exit"}]}}]`)
 	_, err := f.app.RemoveExit("my-exit", "", true)
-	want := "exit my-exit is still used by: the default exit, vm dev1, rule cidr 203.0.113.0/24; choose where they go"
+	want := "exit my-exit is still used by: the default exit, vm dev1, rule group work-rules; choose where they go"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v\nwant  %s", err, want)
 	}
 	_, err = f.app.RemoveExit("my-exit", "noexit", false)
-	want = "removing exit my-exit was not confirmed; it is still used by: the default exit, vm dev1, rule cidr 203.0.113.0/24"
+	want = "removing exit my-exit was not confirmed; it is still used by: the default exit, vm dev1, rule group work-rules"
 	if err == nil || err.Error() != want {
 		t.Fatalf("err = %v\nwant  %s", err, want)
 	}
@@ -803,12 +828,12 @@ func TestRemoveExitNamesItsUsers(t *testing.T) {
 	if err != nil || !tk.OK {
 		t.Fatalf("remove: %v %+v", err, tk)
 	}
-	for _, to := range []string{"my-exit", "other"} {
+	for _, to := range []string{"my-exit", "other", "work-rules"} {
 		if _, err := f.app.RemoveExit("my-exit", to, true); err == nil {
 			t.Fatalf("moved to %s", to)
 		}
 	}
-	want2 := []string{"route default --via direct", "route dev1 --via direct", "route rm 1", "route add direct --cidr 203.0.113.0/24", "exit rm my-exit"}
+	want2 := []string{"route default --via direct", "route dev1 --via direct", "route group remove-rule work-rules 1", "route group add work-rules direct --cidr 203.0.113.0/24", "exit rm my-exit"}
 	if got := f.runner.argvs(); !reflect.DeepEqual(got, want2) {
 		t.Fatalf("argv = %q\nwant   %q", got, want2)
 	}
@@ -846,17 +871,38 @@ func readyAfterStart(f *fixture) {
 func TestCreateSetsTheExitBeforeTheFirstBoot(t *testing.T) {
 	f := newFixture(t)
 	f.saveExit(t, &exit.Entry{Name: "my-exit"})
-	readyAfterStart(f)
+	f.runner.during = func(c command, line func(string)) {
+		line(`{"type":"result","op":"create","target":"dev9","job_id":"job-dev9","status":"accepted"}`)
+	}
+	f.daemon.jobEvents["job-dev9"] = []progress.Event{
+		{Type: progress.EventProgress, Op: "create", Target: "dev9", StepID: "disk", Steps: []progress.Step{
+			{ID: "image", Label: "Image", State: progress.StateDone},
+			{ID: "disk", Label: "Disk", State: progress.StateDone},
+			{ID: "route", Label: "Exit route", State: progress.StateDone},
+			{ID: "app_config", Label: "App settings", State: progress.StateDone},
+			{ID: "gateway", Label: "Gateway and route", State: progress.StateDone},
+			{ID: "boot", Label: "Boot and cloud-init", State: progress.StateRunning},
+		}},
+		{Type: progress.EventLog, Op: "create", Target: "dev9", StepID: "boot", Line: "dev9: starting (provision)"},
+		{Type: progress.EventLog, Op: "create", Target: "dev9", StepID: "ready", Line: "dev9: ready"},
+		{Type: progress.EventResult, Op: "create", Target: "dev9", Status: "completed", Steps: []progress.Step{
+			{ID: "image", Label: "Image", State: progress.StateDone},
+			{ID: "disk", Label: "Disk", State: progress.StateDone},
+			{ID: "route", Label: "Exit route", State: progress.StateDone},
+			{ID: "app_config", Label: "App settings", State: progress.StateDone},
+			{ID: "gateway", Label: "Gateway and route", State: progress.StateDone},
+			{ID: "boot", Label: "Boot and cloud-init", State: progress.StateDone},
+			{ID: "agent", Label: "Guest agent", State: progress.StateDone},
+			{ID: "ready", Label: "Ready", State: progress.StateDone},
+			{ID: "apps", Label: "Install apps", State: progress.StateDone},
+		}},
+	}
 	tk, err := f.app.CreateVM(fullCreate)
 	if err != nil || !tk.OK {
 		t.Fatalf("create: %+v, %v", tk, err)
 	}
 	want := []string{
-		"create --name dev9 --image ubuntu:24.04 --user dev --cpus 4 --mem 4096 --disk 40 --no-start",
-		"route dev9 --via my-exit",
-		"app config dev9 --clipboard both --drop on --audio out",
-		"start dev9 --no-wait",
-		"app install dev9 codex",
+		"create --name dev9 --image ubuntu:24.04 --user dev --cpus 4 --mem 4096 --disk 40 --exit my-exit --clipboard both --drop on --audio out --app codex --detach",
 	}
 	if got := f.runner.argvs(); !slices.Equal(got, want) {
 		t.Fatalf("ran %q\nwant %q", got, want)
@@ -878,7 +924,6 @@ func TestCreatePinsTheDefaultExit(t *testing.T) {
 	f := newFixture(t)
 	f.saveExit(t, &exit.Entry{Name: "my-exit"})
 	f.daemon.set("/v1/clusters", `[{"id":1,"default_exit":"my-exit"}]`)
-	readyAfterStart(f)
 	r := fullCreate
 	r.AppConfig, r.Apps = AppConfig{}, nil
 	tk, err := f.app.CreateVM(r)
@@ -886,9 +931,7 @@ func TestCreatePinsTheDefaultExit(t *testing.T) {
 		t.Fatalf("create: %+v, %v", tk, err)
 	}
 	want := []string{
-		"create --name dev9 --image ubuntu:24.04 --user dev --cpus 4 --mem 4096 --disk 40 --no-start",
-		"route dev9 --via my-exit",
-		"start dev9 --no-wait",
+		"create --name dev9 --image ubuntu:24.04 --user dev --cpus 4 --mem 4096 --disk 40 --exit my-exit --detach",
 	}
 	if got := f.runner.argvs(); !slices.Equal(got, want) {
 		t.Fatalf("ran %q\nwant %q", got, want)
@@ -898,37 +941,47 @@ func TestCreatePinsTheDefaultExit(t *testing.T) {
 func TestCreateStopsAtTheFailedStep(t *testing.T) {
 	f := newFixture(t)
 	f.saveExit(t, &exit.Entry{Name: "my-exit"})
-	readyAfterStart(f)
-	f.runner.fail = func(c command) bool { return c.argv[0] == "route" }
+	f.runner.during = func(c command, line func(string)) {
+		line(`{"type":"result","op":"create","target":"dev9","job_id":"job-fail","status":"accepted"}`)
+	}
+	f.daemon.jobEvents["job-fail"] = []progress.Event{
+		{
+			Type:   progress.EventError,
+			Op:     "create",
+			Target: "dev9",
+			StepID: "route",
+			Status: "error",
+			Steps: []progress.Step{
+				{ID: "image", Label: "Image", State: progress.StateDone},
+				{ID: "disk", Label: "Disk", State: progress.StateDone},
+				{ID: "route", Label: "Exit route", State: progress.StateFailed},
+				{ID: "app_config", Label: "App settings", State: progress.StatePending},
+			},
+			Error: &progress.ErrInfo{
+				Code:       "route_failed",
+				Message:    "pvm: it broke (exit status 1)",
+				FailedStep: "route",
+				VMCreated:  progress.BoolPtr(true),
+			},
+		},
+	}
 	tk, err := f.app.CreateVM(fullCreate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := f.runner.argvs(); len(got) != 2 {
-		t.Fatalf("ran %q, want create and route only", got)
+	if tk.OK || !tk.Done || !tk.VMCreated || tk.FailedStep != "route" {
+		t.Fatalf("task = %+v", tk)
 	}
-	want := Task{
-		ID: tk.ID, Title: "Create dev9", Done: true,
-		Error: "pvm: it broke (exit status 1)",
-		Steps: []Step{
-			{"pvm create --name dev9 --image ubuntu:24.04 --user dev --cpus 4 --mem 4096 --disk 40 --no-start", stepDone},
-			{"pvm route dev9 --via my-exit", stepFailed},
-			{"pvm app config dev9 --clipboard both --drop on --audio out", stepPending},
-			{"pvm start dev9", stepPending},
-			{"pvm app install dev9 codex", stepPending},
-		},
-		Remaining: []string{
-			"pvm app config dev9 --clipboard both --drop on --audio out",
-			"pvm start dev9",
-			"pvm app install dev9 codex",
-		},
+	if tk.Steps[0].State != stepDone || tk.Steps[1].State != stepFailed || tk.Steps[2].State != stepPending {
+		t.Fatalf("step states = %+v", tk.Steps)
 	}
-	if !reflect.DeepEqual(tk, want) {
-		t.Fatalf("task = %+v\nwant   %+v", tk, want)
+	wantRemaining := []string{
+		"pvm app config dev9 --clipboard both --drop on --audio out",
+		"pvm start dev9",
+		"pvm app install dev9 codex",
 	}
-	last := f.events[len(f.events)-1].(map[string]any)
-	if last["event"] != eventTask || !reflect.DeepEqual(last["data"], want) {
-		t.Fatalf("last event = %+v", last)
+	if !slices.Equal(tk.Remaining, wantRemaining) {
+		t.Fatalf("remaining = %q, want %q", tk.Remaining, wantRemaining)
 	}
 	for _, argv := range f.runner.argvs() {
 		if strings.HasPrefix(argv, "rm") {
@@ -1266,21 +1319,21 @@ func TestSecretsStayInTheBackend(t *testing.T) {
 // boundMethods is everything the page can call. A new exported method
 // on App is reachable from JavaScript; add it here on purpose.
 var boundMethods = []string{
-	"AddExit", "AddMount", "AddShortcut", "AddWarpExit", "AppIcons", "AppSettings", "AuditVM", "Catalog", "CheckForUpgrade", "CheckQEMUAgain", "CheckVM",
-	"CleanQEMU", "ClearDefaultVM", "CloneWorkspace", "ConfigureApps", "CreateDefaults", "CreateExitInvite", "CreateVM", "CreateWorkspace", "DefaultExit", "DeleteVM", "DeployExit", "Disk", "Doctor", "EnableVirgl",
-	"EndLaunchCard", "Exits", "ExplainRoute", "ExportClientConfig", "ExportDiag", "Images", "ImportMihomoExit", "ImportMihomoSubscription", "InstallApps", "InstallQEMU", "InstallQEMUBuild",
-	"InstallQEMUFromFile", "InstalledApps", "LaunchCard", "MapPort", "MihomoNodeHealth", "MihomoNodes", "Mounts", "OpenDataFolder", "OpenFiles", "OpenTerminal", "OpenWorkspaceFiles",
-	"OpenWorkspaceFolder", "OpenWorkspaceTerminal", "PickFolder", "PickMihomoFile", "PickQEMUArchive", "PickSaveFile", "Ports",
-	"QEMUBuilds", "QEMULeftovers", "QEMUPinned", "ReadMihomoNodes", "RemoveExit", "RemoveMount", "RemoveQEMU", "RemoveShortcut", "RemoveSnapshot", "RemoveWorkspace", "ResizeVM", "RouteRules",
-	"RunApp", "RunCatalogApp", "RunWorkspaceApp", "SaveRouteRules", "SaveSnapshot", "SetAppAtLogin", "SetDaemonAtLogin",
-	"SetDefaultExit", "SetDefaultVM", "SetExitOptions", "SetMihomoChain", "SetMihomoUpdateEvery", "SetPower", "SetVMAutostart", "SetVMExit", "SetVMQEMU", "Settings", "Shortcuts", "Snapshot", "StartDaemon", "StartVM",
-	"State", "StopDaemon", "StopTask", "StopVM", "SyncWorkspace", "TakeLaunches", "TestExit", "UnmapPort", "UpdateMihomoExit", "Upgrade", "UseOfficialQEMU", "UseQEMU", "VMs",
-	"Workspaces",
+	"AddAppSource", "AddExit", "AddMount", "AddShortcut", "AddWarpExit", "AppIcons", "AppPlugins", "AppSettings", "AppSources", "ApplyDesktopUpgrade", "AuditVM", "BakeImage", "CancelCreateVM", "Catalog", "CheckForUpgrade", "CheckQEMUAgain", "CheckVM",
+	"CleanQEMU", "ClearDefaultVM", "ClearLegacyRouteRules", "CloneWorkspace", "ConfigureApps", "CreateDefaults", "CreateExitInvite", "CreateJobs", "CreateRouteGroup", "CreateTemplate", "CreateVM", "CreateWorkspace", "DefaultExit", "DeleteVM", "DeployExit", "DesktopUpgrade", "Disk", "Doctor", "DownloadDesktopUpgrade", "EnableVirgl",
+	"EndLaunchCard", "ExitGroups", "Exits", "ExplainRoute", "ExportClientConfig", "ExportDiag", "FetchImage", "ImageRecords", "Images", "ImportMihomoExit", "ImportMihomoSubscription", "InstallAppPlugin", "InstallAppPluginVia", "InstallApps", "InstallQEMU", "InstallQEMUBuild",
+	"InstallQEMUFromFile", "InstallQEMUVia", "InstalledApps", "LaunchCard", "MapPort", "MihomoNodeHealth", "MihomoNodes", "Mounts", "OpenDataFolder", "OpenFiles", "OpenTerminal", "OpenWorkspaceFiles",
+	"OpenWorkspaceFolder", "OpenWorkspaceTerminal", "PendingWorkspace", "PickFolder", "PickMihomoFile", "PickPluginPackage", "PickQEMUArchive", "PickSaveFile", "Ports", "PruneImages",
+	"QEMUBuilds", "QEMULeftovers", "QEMUPinned", "ReadMihomoNodes", "RemoveAppPlugin", "RemoveAppSource", "RemoveExit", "RemoveExitGroup", "RemoveImage", "RemoveMount", "RemoveQEMU", "RemoveRouteGroup", "RemoveShortcut", "RemoveSnapshot", "RemoveWorkspace", "ResizeVM", "RestartVM", "ResumeCreateVM", "RouteGroups", "RouteRules",
+	"RunApp", "RunCatalogApp", "RunWorkspaceApp", "SaveRouteGroup", "SaveSnapshot", "SetAppAtLogin", "SetDaemonAtLogin",
+	"SetDefaultExit", "SetDefaultImage", "SetDefaultVM", "SetExitGroup", "SetExitOptions", "SetExitTransport", "SetExplorerMenu", "SetMihomoChain", "SetMihomoUpdateEvery", "SetPower", "SetVMAutostart", "SetVMExit", "SetVMQEMU", "Settings", "Shortcuts", "Snapshot", "StartDaemon", "StartVM",
+	"State", "StopDaemon", "StopTask", "StopVM", "SyncAppSources", "SyncAppSourcesVia", "SyncWorkspace", "TakeLaunches", "TestExit", "TestExitWith", "UninstallApp", "UnmapPort", "UpdateMihomoExit", "Upgrade", "UpgradeApps", "UpgradeCLI", "UseOfficialQEMU", "UseQEMU", "VMInstalledApps", "VMs",
+	"WatchCreateVM", "Workspaces",
 }
 
 // qemuMethods set up native QEMU, which is how the WSL page moves the app
 // to the native backend, so they work under every backend.
-var qemuMethods = []string{"CheckQEMUAgain", "CleanQEMU", "InstallQEMU", "InstallQEMUBuild", "InstallQEMUFromFile", "PickQEMUArchive", "QEMUBuilds",
+var qemuMethods = []string{"CheckQEMUAgain", "CleanQEMU", "InstallQEMU", "InstallQEMUBuild", "InstallQEMUFromFile", "InstallQEMUVia", "PickQEMUArchive", "QEMUBuilds",
 	"QEMULeftovers", "QEMUPinned", "RemoveQEMU", "UseOfficialQEMU", "UseQEMU"}
 
 func TestBoundMethods(t *testing.T) {
@@ -1520,7 +1573,7 @@ func TestVMDetailReads(t *testing.T) {
 	f.daemon.set("/v1/maps", `[{"vm":"dev1","host_port":8080,"guest_port":80,"proto":"tcp"},{"vm":"dev2","host_port":2222,"guest_port":22,"proto":"tcp"}]`)
 	f.daemon.set("/v1/vms/dev1/mounts", `[{"tag":"m0","host":"/srv/web","guest":"/mnt/web","profile":"coherent","read_only":true}]`)
 	f.daemon.set("/v1/vms/dev2/mounts", `null`)
-	f.daemon.set("/v1/routes", `{"rules":[{"type":"cidr","pattern":"10.0.0.0/8","action":"direct"}],"vm_exits":{}}`)
+	f.daemon.set("/v1/routes", `{"legacy_rules":[{"type":"cidr","pattern":"10.0.0.0/8","action":"direct"}],"vm_exits":{}}`)
 
 	if ports, err := f.app.Ports("dev1"); err != nil || !reflect.DeepEqual(ports, []PortMap{{HostPort: 8080, GuestPort: 80, Proto: "tcp"}}) {
 		t.Errorf("ports = %+v, %v", ports, err)
@@ -1629,5 +1682,88 @@ func TestMihomoSubscriptionLink(t *testing.T) {
 	}
 	if _, err := f.app.ReadMihomoNodes(MihomoSource{Name: "my-new", Link: link}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Errorf("ReadMihomoNodes error = %v", err)
+	}
+}
+
+func TestCreateProgressEventsAndRetryClassification(t *testing.T) {
+	f := newFixture(t)
+	f.runner.during = func(c command, line func(string)) {
+		if !c.json {
+			t.Errorf("expected create step to set json=true, got %+v", c)
+		}
+		line(`{"type":"progress","op":"create","step_id":"bake.packages","eta_sec":42,"elapsed_ms":1200,"steps":[{"id":"bake","label":"Prepare golden image","state":"running","steps":[{"id":"bake.packages","label":"Install packages","state":"running","done":5,"total":10,"unit":"packages"}]}]}`)
+		line(`{"type":"error","op":"create","elapsed_ms":2000,"steps":[{"id":"bake","label":"Prepare golden image","state":"failed","steps":[{"id":"bake.packages","label":"Install packages","state":"failed"}]}],"error":{"code":"internal","message":"apt failed","failed_step":"bake.packages","vm_created":false}}`)
+	}
+	f.runner.fail = func(c command) bool { return c.argv[0] == "create" }
+
+	r := CreateRequest{Name: "dev9", Image: "ubuntu:24.04", User: "dev", CPUs: 2, MemMB: 2048, DiskGB: 20}
+	tk, err := f.app.CreateVM(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tk.OK || tk.VMCreated || !tk.CanRetryCreate {
+		t.Fatalf("expected retryable create failure with vm_created=false: %+v", tk)
+	}
+	if tk.FailedStep != "bake.packages" || tk.Error != "apt failed" {
+		t.Fatalf("failed_step=%q error=%q", tk.FailedStep, tk.Error)
+	}
+	if len(tk.Steps[0].Substeps) != 1 || tk.Steps[0].Substeps[0].ID != "bake" {
+		t.Fatalf("substeps = %+v", tk.Steps[0].Substeps)
+	}
+}
+
+func TestRestartVMAndCreateTemplate(t *testing.T) {
+	f := newFixture(t)
+	f.saveExit(t, &exit.Entry{Name: "my-exit"})
+	f.daemon.set("/v1/vms", `[{"spec":{"name":"dev1","image":"ubuntu:24.04","user":"dev","role":"user","cpus":4,"mem_mb":4096,"disk_gb":40},"running":false,"ready":false,"stage":{"stage":"failed","recovery":"restart"}}]`)
+	f.daemon.set("/v1/clusters", `[{"id":1,"vm_exits":{"dev1":"my-exit"}}]`)
+	f.daemon.set("/v1/vms/dev1/apps/config", `{"clipboard":"both","drop":true,"audio":"out"}`)
+	f.daemon.set("/v1/vms/dev1/apps", `{"apps":[],"installed":{"dev1":["codex"]}}`)
+
+	tpl, err := f.app.CreateTemplate("dev1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tpl.Name != "dev1" || tpl.Image != "ubuntu:24.04" || tpl.User != "dev" || tpl.CPUs != 4 || tpl.MemMB != 4096 || tpl.DiskGB != 40 || tpl.Exit != "my-exit" {
+		t.Fatalf("unexpected template: %+v", tpl)
+	}
+	if !slices.Equal(tpl.Apps, []string{"codex"}) || tpl.AppConfig.Clipboard != "both" {
+		t.Fatalf("unexpected template apps/config: %+v", tpl)
+	}
+
+	f.daemon.set("/v1/vms", `[{"spec":{"name":"dev1","image":"ubuntu:24.04","role":"user","cpus":2,"mem_mb":2048,"disk_gb":20},"running":true,"ready":true,"stage":{"stage":"ready"}}]`)
+	tk, err := f.app.RestartVM("dev1")
+	if err != nil || !tk.OK {
+		t.Fatalf("RestartVM: %+v, %v", tk, err)
+	}
+	if got := f.runner.argvs(); !slices.Equal(got, []string{"stop dev1", "start dev1 --no-wait"}) {
+		t.Fatalf("RestartVM ran %q", got)
+	}
+}
+
+func TestDownloadDesktopUpgradeRequiresNewerTag(t *testing.T) {
+	f := newFixture(t)
+	prevVer := buildinfo.Version
+	buildinfo.Version = "v1.6.0"
+	t.Cleanup(func() { buildinfo.Version = prevVer })
+
+	if _, err := f.app.DownloadDesktopUpgrade(); err == nil {
+		t.Fatal("expected error when no update cache exists")
+	}
+	if len(f.runner.calls) != 0 {
+		t.Fatalf("expected no task run, got %v", f.runner.calls)
+	}
+
+	if err := os.MkdirAll(f.app.p.Run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.app.p.Run, "version-check.json"), []byte(`{"checked_at":"2026-12-17T00:00:00Z","latest":"v1.6.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.app.DownloadDesktopUpgrade(); err == nil {
+		t.Fatal("expected error when cached tag is not newer than desktop version")
+	}
+	if len(f.runner.calls) != 0 {
+		t.Fatalf("expected no task run, got %v", f.runner.calls)
 	}
 }

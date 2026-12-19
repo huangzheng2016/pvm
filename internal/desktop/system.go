@@ -23,6 +23,13 @@ type system struct {
 	// daemonTaskOld is whether that service predates autostart, and so
 	// starts no VMs at login.
 	daemonTaskOld func() bool
+	// explorerMenu reports/toggles the Windows Explorer "Create PVM workspace"
+	// context menu entry under HKCU\Software\Classes.
+	explorerMenu    func() (bool, error)
+	setExplorerMenu func(on bool) error
+	// launchInstaller launches a verified installer (Windows) or reveals it
+	// in the file manager (macOS/Linux).
+	launchInstaller func(kind, path string) error
 }
 
 func daemonServiceAtLogin(p *paths.Paths) (bool, error) {

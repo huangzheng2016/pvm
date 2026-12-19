@@ -64,11 +64,13 @@ build_msi() {
   # shellcheck disable=SC2064
   trap "rm -rf '$work'" RETURN
   heat "$XPRA_DIR" XPRADIR XpraFiles XpraDir xpra/ > "$work/xpra.wxs"
-  local running_b64
+  local running_b64 explorer_b64
   running_b64=$(base64 < "$SCRIPT_DIR/pvm-running.ps1" | tr -d '\r\n')
+  explorer_b64=$(base64 < "$SCRIPT_DIR/explorer-menu.ps1" | tr -d '\r\n')
   wixl -a x64 \
     -D "Version=$VERSION" -D "MsiVersion=$MSI_VERSION" -D Win64=yes \
     -D "RunningPs1B64=$running_b64" \
+    -D "ExplorerMenuPs1B64=$explorer_b64" \
     -D "PvmExe=$PVM_EXE" -D "DesktopExe=$DESKTOP_EXE" -D "XpraDir=$XPRA_DIR" -D "UserPathPs1=$SCRIPT_DIR/user-path.ps1" \
     -o "$OUT.msi" "$SCRIPT_DIR/pvm-setup.wxs" "$work/xpra.wxs"
   echo "built $OUT.msi"

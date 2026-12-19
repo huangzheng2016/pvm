@@ -37,15 +37,41 @@ export const mono = (text: string): HTMLElement => h("span", { class: "mono", la
 // The words are part of what a piece of the page shows.
 const signed = (shows: unknown): string => JSON.stringify([language(), shows]);
 
+// place makes el hold these children, in this order. A node that stays is
+// not taken out and put back: that would lose where it and the boxes in
+// it are scrolled to, and its focus.
+export function place(el: HTMLElement, children: Child[]): void {
+  const nodes = children.filter((c): c is Node | string => c !== null && c !== undefined && c !== false).map((c) => (typeof c === "string" ? document.createTextNode(c) : c));
+  const stay = new Set(nodes);
+  for (const child of [...el.childNodes]) {
+    if (!stay.has(child)) {
+      child.remove();
+    }
+  }
+  nodes.forEach((node, i) => {
+    if (el.childNodes[i] !== node) {
+      el.insertBefore(node, el.childNodes[i] ?? null);
+    }
+  });
+}
+
 // redraw fills el again only when what it shows has changed, so a control
-// that did not change keeps its focus and the pointer over it.
+// that did not change keeps its focus and the pointer over it. A node the
+// new filling has too stays where it is.
 export function redraw(el: HTMLElement, shows: unknown, build: () => Child[]): void {
   const signature = signed(shows);
   if (el.dataset.shows === signature) {
     return;
   }
   el.dataset.shows = signature;
-  el.replaceChildren(...build().filter((c): c is Node | string => c !== null && c !== undefined && c !== false));
+  place(el, build());
+}
+
+// part is redraw for a box that may have nothing to show: it is hidden
+// then, so that it takes no room between its neighbours.
+export function part(el: HTMLElement, shows: unknown, build: () => Child[]): void {
+  redraw(el, shows, build);
+  el.hidden = el.childNodes.length === 0;
 }
 
 // keyed makes list show one row per item, in order. A row whose item did
@@ -160,9 +186,42 @@ export function iconButton(name: IconName, label: string, onclick: () => void, o
 }
 
 // wanted is the key of the control that should have the focus but is
-// disabled or gone for now, as while its action runs.
+// disabled or gone for now, as while its action runs. It holds until the
+// user does something else: the focus goes elsewhere, the pointer is
+// pressed anywhere but on that control, the wheel turns, a key is pressed
+// while nothing has the focus, or another screen opens
+// (clearFocusWanted). The focus does not follow a control the user has
+// left: a key meant to scroll the page would press it again. A press on a
+// blank part of the page, the wheel and such a key move no focus, so
+// focusin alone would miss them.
 let wanted: string | undefined;
 document.addEventListener("focusin", () => (wanted = undefined));
+document.addEventListener("wheel", () => (wanted = undefined), { capture: true, passive: true });
+document.addEventListener(
+  "pointerdown",
+  (e) => {
+    if (wanted !== undefined && !(e.target instanceof Element && e.target.closest<HTMLElement>("[data-key]")?.dataset.key === wanted)) {
+      wanted = undefined;
+    }
+  },
+  true,
+);
+document.addEventListener(
+  "keydown",
+  (e) => {
+    // a key held down still belongs to the press that started the action
+    if (wanted !== undefined && document.activeElement === document.body && !e.repeat && !["Shift", "Control", "Alt", "Meta"].includes(e.key)) {
+      wanted = undefined;
+    }
+  },
+  true,
+);
+
+// clearFocusWanted forgets the control the focus was to return to, as
+// when its screen is left.
+export function clearFocusWanted(): void {
+  wanted = undefined;
+}
 
 // focusKey moves the focus to the control with that key, now or once
 // refocus finds it enabled again.
@@ -564,6 +623,9 @@ export interface DialogOptions {
   back?: () => void;
   // danger makes the dialog a confirmation: red, and starting on Cancel.
   danger?: boolean;
+  // dismiss names the button that closes the dialog unsubmitted, where
+  // Cancel would read as the submit's own word.
+  dismiss?: string;
   narrow?: boolean;
   // wide makes room for two columns, as App settings has.
   wide?: boolean;
@@ -592,7 +654,7 @@ export function dialog(opts: DialogOptions): { close: () => void; fail: (text: s
     error.hidden = false;
     error.scrollIntoView({ block: "nearest" });
   };
-  const cancel = button(t.common.cancel, () => el.close());
+  const cancel = button(opts.dismiss ?? t.common.cancel, () => el.close());
   const back =
     opts.back &&
     button(t.common.back, () => {
@@ -790,7 +852,7 @@ let fields = 0;
 // field is a labelled control with room for an error and a hint. control
 // may be a row that holds the input next to a button.
 export function field(label: string, control: HTMLElement, ...hint: Child[]): HTMLElement {
-  const target = control.matches("input, select") ? control : control.querySelector<HTMLElement>("input, select");
+  const target = control.matches("input, select, textarea") ? control : control.querySelector<HTMLElement>("input, select, textarea");
   if (target && target.id === "") {
     target.id = "field-" + ++fields;
   }
@@ -829,6 +891,85 @@ export function input(props: Record<string, Value> = {}): HTMLInputElement {
 
 export function select(options: { value: string; label: string }[], value: string, props: Record<string, Value> = {}): HTMLSelectElement {
   const el = h("select", { class: "select", ...props }, ...options.map((o) => h("option", { value: o.value }, o.label)));
+  el.value = value;
+  return el;
+}
+
+// The list a row is dragged in, and the row's place in it, while a drag
+// lasts.
+let dragList: Element | null = null;
+let dragFrom = -1;
+
+// sortable lets row be dragged by grip to another place in its list: a
+// drop goes before or after the row under the pointer, as its mark
+// shows. at is the row's place, and move takes a row from one place to
+// another. Only the grip starts a drag, so the fields in the row keep
+// their text selection.
+export function sortable(row: HTMLElement, grip: HTMLElement, at: number, move: (from: number, to: number) => void): void {
+  const unmark = (): void => document.querySelectorAll(".drop-before, .drop-after").forEach((x) => x.classList.remove("drop-before", "drop-after"));
+  const mine = (): boolean => dragFrom >= 0 && dragList === row.parentElement;
+  grip.addEventListener("pointerdown", () => (row.draggable = true));
+  // a press that starts no drag leaves the row as it was
+  grip.addEventListener("pointerup", () => (row.draggable = false));
+  row.addEventListener("dragstart", (ev) => {
+    dragList = row.parentElement;
+    dragFrom = at;
+    ev.dataTransfer?.setData("text/plain", String(at));
+    row.classList.add("dragging");
+  });
+  row.addEventListener("dragend", () => {
+    dragList = null;
+    dragFrom = -1;
+    row.draggable = false;
+    row.classList.remove("dragging");
+    unmark();
+  });
+  row.addEventListener("dragover", (ev) => {
+    if (!mine() || dragFrom === at) {
+      return;
+    }
+    ev.preventDefault();
+    const box = row.getBoundingClientRect();
+    const after = ev.clientY > box.top + box.height / 2;
+    row.classList.toggle("drop-before", !after);
+    row.classList.toggle("drop-after", after);
+  });
+  row.addEventListener("dragleave", () => row.classList.remove("drop-before", "drop-after"));
+  row.addEventListener("drop", (ev) => {
+    if (!mine()) {
+      return;
+    }
+    ev.preventDefault();
+    const from = dragFrom;
+    const to = (from < at ? at - 1 : at) + (row.classList.contains("drop-after") ? 1 : 0);
+    dragList = null;
+    dragFrom = -1;
+    unmark();
+    if (to !== from) {
+      move(from, to);
+    }
+  });
+}
+
+// OptionGroup is a part of a list of choices, an optgroup of a select. A
+// group without a label puts its choices at the top level.
+export interface OptionGroup {
+  label: string;
+  options: { value: string; label: string }[];
+}
+
+// optionNodes are the options of groups; a group without choices is left out.
+export function optionNodes(groups: OptionGroup[]): (HTMLOptionElement | HTMLOptGroupElement)[] {
+  return groups
+    .filter((g) => g.options.length > 0)
+    .flatMap((g) => {
+      const options = g.options.map((o) => h("option", { value: o.value }, o.label));
+      return g.label === "" ? options : [h("optgroup", { label: g.label }, ...options)];
+    });
+}
+
+export function groupedSelect(groups: OptionGroup[], value: string, props: Record<string, Value> = {}): HTMLSelectElement {
+  const el = h("select", { class: "select", ...props }, ...optionNodes(groups));
   el.value = value;
   return el;
 }

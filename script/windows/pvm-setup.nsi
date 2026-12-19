@@ -107,6 +107,16 @@ FunctionEnd
   SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
 !macroend
 
+!macro ExplorerMenu action exe
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\explorer-menu.ps1" "${__FILEDIR__}\explorer-menu.ps1"
+  nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\explorer-menu.ps1" -Action ${action} -DesktopExe "${exe}"'
+  Pop $1
+  ${If} $1 != 0
+    Abort "updating the Explorer context menu failed (exit $1)"
+  ${EndIf}
+!macroend
+
 Section "pvm"
   ReadEnvStr $PvmHome PVM_HOME
   ${If} $PvmHome == ""
@@ -241,6 +251,10 @@ Section "pvm"
   ${If} ${Errors}
     Abort "cannot create the Start menu shortcut ${DESKTOP_LNK}"
   ${EndIf}
+
+  ; Explorer context menu: "Create PVM workspace" on folders and folder background,
+  ; honoring HKCU\Software\pvm\ExplorerMenu when the user disabled it in Settings.
+  !insertmacro ExplorerMenu install "$INSTDIR\pvm-desktop.exe"
 SectionEnd
 
 ; Removes only what the installer placed, and the value PVM Desktop writes
@@ -257,6 +271,7 @@ Section "Uninstall"
 
   Delete "${DESKTOP_LNK}"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "pvm-desktop"
+  !insertmacro ExplorerMenu uninstall ""
   Delete "$INSTDIR\pvm-desktop.exe"
   Delete "$INSTDIR\pvm.exe"
   RMDir /r "$INSTDIR\xpra"

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,9 +16,11 @@ import (
 
 // command is one pvm invocation.
 type command struct {
+	ctx  context.Context
 	argv []string
 	dir  string
 	env  []string // added to the app's environment
+	json bool     // pass --json to receive structured progress.Event lines
 }
 
 // runner runs pvm and reports each output line. The error is for a
@@ -116,7 +119,16 @@ func (r pvmRunner) run(c command, line func(string)) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	cmd := exec.Command(path, c.argv...)
+	argv := c.argv
+	if c.json {
+		argv = append(append([]string(nil), c.argv...), "--json")
+	}
+	var cmd *exec.Cmd
+	if c.ctx != nil {
+		cmd = exec.CommandContext(c.ctx, path, argv...)
+	} else {
+		cmd = exec.Command(path, argv...)
+	}
 	cmd.Dir = c.dir
 	base := os.Environ()
 	if r.env != nil {

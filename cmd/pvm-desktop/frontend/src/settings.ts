@@ -1,14 +1,14 @@
-import { backend, errorText, type Settings } from "./api";
-import { badge, banner, button, callout, command, fold, h, loading, mono, select, tag, type Child } from "./dom";
+import { backend, errorText, type DesktopUpgradeInfo, type Settings } from "./api";
+import { badge, banner, button, callout, dialog, fold, h, loading, mono, part, redraw, select, tag, type Child } from "./dom";
 import { choice, choose, t, type Choice } from "./i18n";
 import { icon } from "./icons";
 import { powerScheduling } from "./shell";
-import { act, busy, data, nav, toast } from "./store";
+import { act, busy, data, nav, toast, touched } from "./store";
 import { chooseMotion, chooseTheme, chooseWhenStopped, motion, theme, whenStopped, type Motion, type Theme, type WhenStopped } from "./theme";
 
-// A section is a titled group of rows, as on the VM's Advanced tab.
-const section = (title: string, ...rows: Child[]): HTMLElement =>
-  h("section", { class: "section" }, h("h2", { class: "h2" }, title), h("div", { class: "panel" }, ...rows));
+// A section is a titled group of rows, as on the VM's Advanced tab. These
+// are what it holds: the section itself stays on the page.
+const section = (title: string, ...rows: Child[]): Child[] => [h("h2", { class: "h2" }, title), h("div", { class: "panel" }, ...rows)];
 
 // row is a setting with its words on the left and its control on the
 // right.
@@ -82,7 +82,7 @@ function toggle(id: string, label: string, hint: string, on: boolean, change: (o
   return row(label, hint, box);
 }
 
-function signIn(s: Settings): HTMLElement {
+function signIn(s: Settings): Child[] {
   return section(
     t.settings.signIn,
     toggle("settings-daemon-login", t.settings.daemonAtLogin, t.settings.daemonAtLoginHint, s.daemon_at_login, (on) => void act(["settings"], () => backend().SetDaemonAtLogin(on))),
@@ -92,9 +92,105 @@ function signIn(s: Settings): HTMLElement {
   );
 }
 
+// explorer is the entry Windows Explorer shows on a folder's right-click
+// menu. It writes the current user's registry only, as the start at
+// sign-in does.
+function explorer(s: Settings): Child[] {
+  return section(
+    t.settings.windows,
+    toggle("settings-explorer", t.settings.explorerMenu, t.settings.explorerMenuHint, s.explorer_menu, (on) => void act(["settings"], () => backend().SetExplorerMenu(on))),
+  );
+}
+
+// The update of pvm and of this app. The check is the CLI's own: it finds
+// the newest release, which both come from, and the app reads what it
+// found and whether the installer for this computer is downloaded already.
+let upgrade: DesktopUpgradeInfo | null = null;
+let upgradeError = "";
+let upgradeRead = false;
+function readUpgrade(): void {
+  upgradeRead = true;
+  backend()
+    .DesktopUpgrade()
+    .then(
+      (info) => {
+        upgrade = info;
+        upgradeError = "";
+      },
+      (e) => void (upgradeError = errorText(e)),
+    )
+    .finally(touched);
+}
+
+export function enter(): void {
+  readUpgrade();
+}
+
+const updateAct = (call: () => Promise<unknown>): void => void act(["settings:upgrade"], call as () => Promise<void>).then(readUpgrade);
+
+// installDialog asks before the installer runs: the app closes for it.
+function installDialog(info: DesktopUpgradeInfo): void {
+  dialog({
+    title: [t.settings.installTitle(info.latest)],
+    content: [h("p", null, t.settings.installText), h("p", { class: "hint" }, t.settings.installVMs)],
+    submit: t.settings.installRestart,
+    submitIcon: "download",
+    narrow: true,
+    onSubmit: () => updateAct(() => backend().ApplyDesktopUpgrade()),
+  });
+}
+
+function updates(): Child[] {
+  const st = data.state!;
+  const info = upgrade;
+  const working = busy.has("settings:upgrade");
+  const latest = info && info.available;
+  const downloaded = info !== null && info.downloaded_path !== "";
+  const actions: Child[] = [
+    button(t.settings.checkUpgrade, () => updateAct(() => backend().CheckForUpgrade()), { size: "sm", kind: "ghost", icon: "refresh", disabled: working, key: "settings:upgrade" }),
+    latest && !downloaded && button(t.settings.downloadDesktop, () => updateAct(() => backend().DownloadDesktopUpgrade()), { size: "sm", kind: "primary", icon: "download", disabled: working, key: "settings:download" }),
+    latest &&
+      downloaded &&
+      (info.can_auto_apply
+        ? button(t.settings.installRestart, () => installDialog(info), { size: "sm", kind: "primary", icon: "download", disabled: working, key: "settings:install" })
+        : button(t.settings.showInFolder, () => updateAct(() => backend().ApplyDesktopUpgrade()), { size: "sm", kind: "primary", icon: "folder", disabled: working, key: "settings:install" })),
+    // DownloadDesktopUpgrade passes --to <tag>, so upgrading pvm first no longer blocks it
+    latest && button(t.settings.upgradeCli, () => updateAct(() => backend().UpgradeCLI()), { size: "sm", disabled: working, key: "settings:upgrade-cli" }),
+  ];
+  return [
+    h("h2", { class: "h2" }, t.settings.updates),
+    h(
+      "div",
+      { class: "panel panel--pad" },
+      upgradeError !== "" && banner(t.settings.upgradeError, upgradeError),
+      h(
+        "dl",
+        { class: "kv" },
+        h("dt", { lang: "en" }, "PVM Desktop"),
+        h("dd", null, mono(info?.current || st.app_version)),
+        h("dt", null, t.settings.latest),
+        h(
+          "dd",
+          null,
+          latest ? mono(info.latest) : h("span", { class: "muted" }, info ? t.settings.noNewer : t.settings.unknown),
+          latest && badge(downloaded ? t.settings.downloaded : t.settings.available, downloaded ? "ok" : "accent", icon(downloaded ? "check" : "sparkle")),
+        ),
+        info && info.asset_name !== "" && h("dt", null, t.settings.installer),
+        info && info.asset_name !== "" && h("dd", null, mono(info.asset_name), info.installer_kind !== "" && tag(info.installer_kind)),
+      ),
+      h("div", { class: "row-gap update-actions" }, ...actions),
+      h(
+        "p",
+        { class: "hint" },
+        !latest ? t.settings.updatesHint : downloaded ? (info.can_auto_apply ? t.settings.readyWindows : t.settings.readyOther) : info.can_auto_apply ? t.settings.availableWindows : t.settings.availableHint,
+      ),
+    ),
+  ];
+}
+
 // The language and the look are the window's own settings: they are not
 // in pvm's config, and choosing them runs no command.
-function general(): HTMLElement {
+function general(): Child[] {
   const lang = select(
     [
       { value: "system", label: t.settings.followSystem },
@@ -125,7 +221,7 @@ function general(): HTMLElement {
   return section(t.settings.general, row(t.settings.language, t.settings.languageHint, lang), row(t.settings.themeLabel, "", look), row(t.settings.motion, t.settings.motionHint, anim));
 }
 
-function appsPanel(): HTMLElement {
+function appsPanel(): Child[] {
   const when = select(
     [
       { value: "start", label: t.settings.whenStart },
@@ -137,15 +233,13 @@ function appsPanel(): HTMLElement {
   return section(t.settings.apps, row(t.settings.whenLabel, t.settings.whenHint, when));
 }
 
-function about(): HTMLElement {
+function about(): Child[] {
   const st = data.state!;
   const mismatch = st.daemon_version !== "" && st.app_version !== st.daemon_version;
   const value = (text: string): HTMLElement => (text === "" ? h("span", { class: "muted" }, t.settings.unknown) : mono(text));
   const accelerators: Record<string, string> = { whpx: t.settings.whpx, hvf: t.settings.hvf, kvm: t.settings.kvm, tcg: t.settings.tcg };
   const accelerator = accelerators[st.accel] ?? "";
-  return h(
-    "section",
-    { class: "section" },
+  return [
     h("h2", { class: "h2" }, t.settings.about),
     mismatch && callout("warn", "alert", ...t.settings.versions(st.app_version, st.daemon_version, mono("pvm upgrade"))),
     st.tcg_fallback > 0 && callout("warn", "alert", t.settings.fallback(st.tcg_fallback)),
@@ -161,13 +255,6 @@ function about(): HTMLElement {
           null,
           value(st.app_version),
           data.upgrade !== "" && badge(t.settings.newer(data.upgrade), "accent", icon("sparkle")),
-          button(t.settings.checkUpgrade, () => void act(["settings:upgrade"], () => backend().CheckForUpgrade()), {
-            size: "sm",
-            kind: "ghost",
-            icon: "refresh",
-            disabled: busy.has("settings:upgrade"),
-            key: "settings:upgrade",
-          }),
         ),
         h("dt", null, t.settings.daemon),
         h("dd", null, value(st.daemon_version), mismatch && badge(t.settings.differs, "warn")),
@@ -188,27 +275,46 @@ function about(): HTMLElement {
           st.data_dir !== "" && button(t.settings.open, () => void backend().OpenDataFolder().catch((e) => toast(t.settings.openFailed, errorText(e))), { size: "sm", kind: "ghost", key: "settings:folder" }),
         ),
       ),
-      data.upgrade !== "" && h("div", { class: "panel-notes" }, h("div", { class: "upgrade-note" }, h("p", { class: "hint" }, t.settings.upgradeHow), command("pvm upgrade"))),
     ),
-  );
+  ];
 }
+
+// The page and its sections stay; each section is drawn again only when
+// what it shows changes, so the page keeps where it is scrolled to and a
+// control that did not change keeps the focus.
+const head = h("header", { class: "page-head" });
+const notice = h("div");
+const generalBox = h("section", { class: "section" });
+const signInBox = h("section", { class: "section" });
+const appsBox = h("section", { class: "section" });
+const explorerBox = h("section", { class: "section" });
+const advancedBox = h("section", { class: "section" });
+const updatesBox = h("section", { class: "section" });
+const aboutBox = h("section", { class: "section" });
+const page = h("div", { class: "page page--measure" }, head, h("div", { class: "page-body" }, notice, generalBox, signInBox, appsBox, explorerBox, advancedBox, updatesBox, aboutBox));
 
 export function render(): HTMLElement {
   const s = data.settings;
+  const st = data.state;
   const error = data.errors.settings ?? "";
-  return h(
-    "div",
-    { class: "page page--measure" },
-    h("header", { class: "page-head" }, h("div", null, h("h1", { class: "page-title" }, t.settings.title))),
-    h(
-      "div",
-      { class: "page-body" },
-      error !== "" && banner(t.settings.readError, error),
-      general(),
-      s ? signIn(s) : error === "" && loading(),
-      appsPanel(),
-      s && h("section", { class: "section" }, fold("settings:advanced", t.settings.advanced, t.settings.defaultVm, [h("div", { class: "panel" }, ...defaultVM(s))])),
-      data.state && about(),
-    ),
+  const working = busy.has("settings");
+  redraw(head, null, () => [h("div", null, h("h1", { class: "page-title" }, t.settings.title))]);
+  part(notice, error, () => [error !== "" && banner(t.settings.readError, error)]);
+  part(generalBox, [choice(), theme(), motion()], general);
+  part(signInBox, [s && [s.daemon_at_login, s.app_at_login, s.daemon_at_login_old, s.power], error !== "", working, powerScheduling()], () => (s ? signIn(s) : [error === "" && loading()]));
+  part(appsBox, whenStopped(), appsPanel);
+  // only Windows has the Explorer entry
+  const explorerShown = s !== null && st?.explorer_menu_supported === true;
+  part(explorerBox, [explorerShown, s?.explorer_menu, working], () => (explorerShown ? explorer(s) : []));
+  part(advancedBox, [s?.default_vm, (data.vms ?? []).map((vm) => vm.name), working], () => (s ? [fold("settings:advanced", t.settings.advanced, t.settings.defaultVm, [h("div", { class: "panel" }, ...defaultVM(s))])] : []));
+  if (!upgradeRead && st) {
+    readUpgrade();
+  }
+  part(updatesBox, st && [st.app_version, upgrade, upgradeError, busy.has("settings:upgrade")], () => (st ? updates() : []));
+  part(
+    aboutBox,
+    st && [st.app_version, st.daemon_version, st.accel, st.tcg_fallback, st.data_dir, st.qemu.default, data.upgrade],
+    () => (st ? about() : []),
   );
+  return page;
 }

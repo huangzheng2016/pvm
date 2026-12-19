@@ -59,9 +59,11 @@ type vmInfo struct {
 		Reason string    `json:"reason"`
 	} `json:"power"`
 	// Uptime is a Go duration, for a running VM.
-	Uptime string `json:"uptime"`
-	Ready  bool   `json:"ready"`
-	Stage  struct {
+	Uptime   string `json:"uptime"`
+	Ready    bool   `json:"ready"`
+	Recovery string `json:"recovery"`
+	JobID    string `json:"job_id"`
+	Stage    struct {
 		Stage  string `json:"stage"`
 		Detail string `json:"detail"`
 	} `json:"stage"`
@@ -86,11 +88,13 @@ func vmState(in vmInfo) (state, stage, hint string) {
 
 // routes is the routing state of GET /v1/clusters.
 type routes struct {
-	VMExits     map[string]string `json:"vm_exits"`
-	DefaultExit string            `json:"default_exit"`
+	VMExits     map[string]string      `json:"vm_exits"`
+	DefaultExit string                 `json:"default_exit"`
+	RuleGroups  map[string][]RouteRule `json:"rule_groups"`
 	Rules       []struct {
 		Type    string `json:"type"`
 		Pattern string `json:"pattern"`
+		Action  string `json:"action"`
 		Exit    string `json:"exit"`
 	} `json:"rules"`
 }
@@ -175,6 +179,8 @@ type VM struct {
 	Power       string `json:"power"`
 	PowerReason string `json:"power_reason"`
 	PowerSince  string `json:"power_since"`
+	// Recovery says what fits a failed or stopped VM: "", "start", "restart", or "recreate".
+	Recovery string `json:"recovery"`
 }
 
 // VMs lists the user VMs; gateways are hidden.
@@ -205,13 +211,13 @@ func (a *App) VMs() ([]VM, error) {
 	}
 	list := []VM{}
 	for _, in := range infos {
-		if in.Spec.Role == "gateway" {
+		if in.Spec.Role == "gateway" || in.Spec.Role == "bake" {
 			continue
 		}
 		v := VM{
 			Name: in.Spec.Name, Image: in.Spec.Image,
 			CPUs: in.Spec.CPUs, MemMB: in.Spec.MemMB, DiskGB: in.Spec.DiskGB,
-			Default: in.Spec.Name == a.defaultVM(),
+			Default: in.Spec.Name == a.defaultVM(cfg),
 			QEMU:    in.Spec.QEMUBuild,
 			User:    in.Spec.User, IP: in.Spec.IP, TZ: in.Spec.TZ, Locale: in.Spec.Locale,
 			Autostart: in.Spec.Autostart,
@@ -229,6 +235,7 @@ func (a *App) VMs() ([]VM, error) {
 		v.PerfVM = cfg.PerfVMAllowed() && perfVMBuild(builds, pins, v.QEMU)
 		v.State, v.Stage, v.Hint = vmState(in)
 		v.Exit, v.ExitOwn = rt.exitOf(v.Name)
+		v.Recovery = in.Recovery
 		list = append(list, v)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
@@ -343,27 +350,32 @@ func (a *App) AppSettings(vm string) (AppConfig, error) {
 		return AppConfig{}, err
 	}
 	var resp struct {
-		Clipboard    string  `json:"clipboard"`
-		Drop         bool    `json:"drop"`
-		Audio        string  `json:"audio"`
-		AudioSilence string  `json:"audio_silence"`
-		RenderCPUs   int     `json:"render_cpus"`
-		Scale        float64 `json:"scale"`
-		Keyring      string  `json:"keyring"`
-		GPU          string  `json:"gpu"`
-		Motion       string  `json:"motion"`
-		MotionMode   string  `json:"motion_mode"`
-		Virgl        bool    `json:"virgl"`
-		VirglNext    bool    `json:"virgl_next"`
-		VirglOK      bool    `json:"virgl_ok"`
+		Clipboard     string  `json:"clipboard"`
+		Drop          bool    `json:"drop"`
+		Notifications bool    `json:"notifications"`
+		Audio         string  `json:"audio"`
+		AudioSilence  string  `json:"audio_silence"`
+		RenderCPUs    int     `json:"render_cpus"`
+		Scale         float64 `json:"scale"`
+		Keyring       string  `json:"keyring"`
+		Passkeys      string  `json:"passkeys"`
+		GPU           string  `json:"gpu"`
+		Motion        string  `json:"motion"`
+		MotionMode    string  `json:"motion_mode"`
+		Virgl         bool    `json:"virgl"`
+		VirglNext     bool    `json:"virgl_next"`
+		VirglOK       bool    `json:"virgl_ok"`
 	}
 	if err := a.daemon.Get("/v1/vms/"+url.PathEscape(vm)+"/apps/config", &resp); err != nil {
 		return AppConfig{}, err
 	}
-	c := AppConfig{Clipboard: resp.Clipboard, Drop: "off", Audio: resp.Audio, AudioSilence: resp.AudioSilence, RenderCPUs: strconv.Itoa(resp.RenderCPUs), Scale: strconv.FormatFloat(resp.Scale, 'f', -1, 64), Keyring: resp.Keyring, GPU: resp.GPU, Motion: resp.Motion, MotionMode: resp.MotionMode,
+	c := AppConfig{Clipboard: resp.Clipboard, Drop: "off", Notifications: "off", Audio: resp.Audio, AudioSilence: resp.AudioSilence, RenderCPUs: strconv.Itoa(resp.RenderCPUs), Scale: strconv.FormatFloat(resp.Scale, 'f', -1, 64), Keyring: resp.Keyring, Passkeys: resp.Passkeys, GPU: resp.GPU, Motion: resp.Motion, MotionMode: resp.MotionMode,
 		Virgl: resp.Virgl, VirglNext: resp.VirglNext, VirglOK: resp.VirglOK}
 	if resp.Drop {
 		c.Drop = "on"
+	}
+	if resp.Notifications {
+		c.Notifications = "on"
 	}
 	return c, nil
 }
@@ -517,7 +529,7 @@ func exitView(e *exit.Entry, infos []vmInfo, rt routes) Exit {
 		v.Anchor = strings.Join(at, ", ")
 	}
 	for _, in := range infos {
-		if in.Spec.Role == "gateway" {
+		if in.Spec.Role == "gateway" || in.Spec.Role == "bake" {
 			continue
 		}
 		if name, _ := rt.exitOf(in.Spec.Name); name == e.Name {
@@ -534,6 +546,18 @@ func exitView(e *exit.Entry, infos []vmInfo, rt routes) Exit {
 	for _, r := range rt.Rules {
 		if r.Exit == e.Name {
 			v.Rules = append(v.Rules, r.Type+" "+r.Pattern)
+		}
+	}
+	var rgNames []string
+	for g := range rt.RuleGroups {
+		rgNames = append(rgNames, g)
+	}
+	sort.Strings(rgNames)
+	for _, g := range rgNames {
+		for _, r := range rt.RuleGroups[g] {
+			if r.Action == "proxy" && r.Exit == e.Name {
+				v.Rules = append(v.Rules, g+": "+r.Type+" "+r.Pattern)
+			}
 		}
 	}
 	return v
@@ -584,6 +608,9 @@ type Settings struct {
 	// Power is config.yaml's power: auto schedules VMs by load, off runs
 	// them at full speed.
 	Power string `json:"power"`
+	// ExplorerMenu is whether the Windows Explorer "Create PVM workspace"
+	// context menu is registered under HKCU.
+	ExplorerMenu bool `json:"explorer_menu"`
 }
 
 func (a *App) Settings() (Settings, error) {
@@ -594,7 +621,7 @@ func (a *App) Settings() (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
-	s := Settings{DefaultVM: a.defaultVM(), Power: "auto"}
+	s := Settings{DefaultVM: a.defaultVM(cfg), Power: "auto"}
 	if !cfg.PowerAuto() {
 		s.Power = "off"
 	}
@@ -604,6 +631,11 @@ func (a *App) Settings() (Settings, error) {
 	s.DaemonAtLoginOld = s.DaemonAtLogin && a.sys.daemonTaskOld()
 	if s.AppAtLogin, err = a.sys.appAtLogin(); err != nil {
 		return Settings{}, err
+	}
+	if a.sys.explorerMenu != nil {
+		if on, err := a.sys.explorerMenu(); err == nil {
+			s.ExplorerMenu = on
+		}
 	}
 	return s, nil
 }
@@ -628,6 +660,115 @@ func (a *App) Images() ([]Image, error) {
 			return nil, fmt.Errorf("read golden image catalog: %w", err)
 		}
 		list = append(list, Image{Spec: spec, Golden: g != nil})
+	}
+	return list, nil
+}
+
+// ImageRecord is one cached golden or base image on disk, with dependency and
+// recipe-freshness metadata for the Images management page.
+type ImageRecord struct {
+	Spec          string   `json:"spec"`
+	Distro        string   `json:"distro"`
+	ImageVersion  string   `json:"image_version"`
+	Kind          string   `json:"kind"` // "golden" or "base"
+	Version       int      `json:"version"`
+	File          string   `json:"file"`
+	SizeBytes     int64    `json:"size_bytes"`
+	BuiltAt       string   `json:"built_at"`
+	QEMUBuild     string   `json:"qemu_build"`
+	RecipeVersion int      `json:"recipe_version"`
+	Outdated      bool     `json:"outdated"`
+	Latest        bool     `json:"latest"`
+	Default       bool     `json:"default"`
+	UsedBy        []string `json:"used_by"`
+}
+
+func (a *App) defaultImageSpec() string {
+	raw, err := os.ReadFile(filepath.Join(a.p.Home, "defaults.json"))
+	if err != nil {
+		return ""
+	}
+	var st struct {
+		DefaultImage string `json:"default_image"`
+	}
+	if json.Unmarshal(raw, &st) != nil {
+		return ""
+	}
+	return st.DefaultImage
+}
+
+func (a *App) ImageRecords() ([]ImageRecord, error) {
+	if err := a.native(); err != nil {
+		return nil, err
+	}
+	imgs, err := image.List(a.p.Images)
+	if err != nil {
+		return nil, err
+	}
+	goldens, err := image.ListGolden(a.p.Images)
+	if err != nil {
+		return nil, fmt.Errorf("read golden image catalog: %w", err)
+	}
+	users, err := image.FindImageUsers(a.p.VMs)
+	if err != nil {
+		return nil, fmt.Errorf("scan vm backing files: %w", err)
+	}
+	defImg := a.defaultImageSpec()
+	latestVer := map[string]int{}
+	for _, g := range goldens {
+		key := g.Distro + ":" + g.ImageVersion
+		if g.Version > latestVer[key] {
+			latestVer[key] = g.Version
+		}
+	}
+	list := make([]ImageRecord, 0, len(goldens)+len(imgs))
+	for _, g := range goldens {
+		spec := g.Distro + ":" + g.ImageVersion
+		full := filepath.Join(image.GoldenDir(a.p.Images), g.File)
+		var size int64
+		if fi, err := os.Stat(full); err == nil {
+			size = fi.Size()
+		}
+		builtAt := ""
+		if !g.BuiltAt.IsZero() {
+			builtAt = g.BuiltAt.UTC().Format(time.RFC3339)
+		}
+		list = append(list, ImageRecord{
+			Spec:          spec,
+			Distro:        g.Distro,
+			ImageVersion:  g.ImageVersion,
+			Kind:          "golden",
+			Version:       g.Version,
+			File:          g.File,
+			SizeBytes:     size,
+			BuiltAt:       builtAt,
+			QEMUBuild:     g.QEMUBuild,
+			RecipeVersion: g.RecipeVersion,
+			Outdated:      g.Outdated(),
+			Latest:        g.Version == latestVer[spec],
+			Default:       defImg != "" && spec == defImg,
+			UsedBy:        nonNil(image.ImageUsersForPath(users, full)),
+		})
+	}
+	for _, im := range imgs {
+		stem := strings.TrimSuffix(im.Name, ".qcow2")
+		parts := strings.Split(stem, "-")
+		distro, ver, spec := "", "", stem
+		if len(parts) >= 3 {
+			distro = parts[0]
+			ver = strings.Join(parts[1:len(parts)-1], "-")
+			spec = distro + ":" + ver
+		}
+		list = append(list, ImageRecord{
+			Spec:         spec,
+			Distro:       distro,
+			ImageVersion: ver,
+			Kind:         "base",
+			File:         im.Name,
+			SizeBytes:    im.Size,
+			Default:      defImg != "" && spec == defImg,
+			UsedBy:       nonNil(image.ImageUsersForPath(users, im.Path)),
+		})
 	}
 	return list, nil
 }
@@ -686,14 +827,19 @@ func perfVMBuild(builds *qemu.State, pins *qemu.Pins, pinned string) bool {
 	return b != nil && pins.DeclaresFor(b.BuildIdentity)[qemu.DeclareWHPXAVX]
 }
 
-// defaultVM is the VM `pvm default` keeps in defaults.json. A missing or
-// unreadable file is no default, as for the CLI.
-func (a *App) defaultVM() string {
+// defaultVM returns the VM `pvm default` keeps in defaults.json, falling back
+// to legacy default_vm in config.yaml so existing v1.5.x hosts keep working.
+func (a *App) defaultVM(cfg *config.Config) string {
 	var st struct {
 		DefaultVM string `json:"default_vm"`
 	}
 	if raw, err := os.ReadFile(filepath.Join(a.p.Home, "defaults.json")); err == nil {
-		_ = json.Unmarshal(raw, &st)
+		if err := json.Unmarshal(raw, &st); err == nil && st.DefaultVM != "" {
+			return st.DefaultVM
+		}
 	}
-	return st.DefaultVM
+	if cfg != nil {
+		return cfg.DefaultVM
+	}
+	return ""
 }

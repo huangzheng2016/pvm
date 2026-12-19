@@ -23,8 +23,8 @@ import (
 // Words the CLI reads as a subcommand where a VM name may stand, so a VM
 // with such a name cannot be named there.
 var (
-	routeWords = []string{"ls", "add", "rm", "default", "explain"}
-	appWords   = []string{"ls", "list", "stop", "attach", "config", "catalog", "install"}
+	routeWords = []string{"ls", "add", "rm", "default", "explain", "group", "pause", "resume", "require-check"}
+	appWords   = []string{"ls", "list", "stop", "attach", "config", "catalog", "install", "upgrade", "uninstall", "source", "plugin"}
 )
 
 func checkVM(name string) error { return vm.ValidateName(name) }
@@ -46,9 +46,13 @@ func checkExit(name string) error {
 	return nil
 }
 
-// checkVia accepts a registered exit, direct or noexit, and, for a VM
-// (followable), default; anything else, "" included, is refused.
+// checkVia accepts a registered exit, exit group, split-rule group, direct or
+// noexit, and, for a VM (followable), default; anything else, "" included, is refused.
 func (a *App) checkVia(via string, followable bool) error {
+	return a.checkViaTarget(via, followable, true)
+}
+
+func (a *App) checkViaTarget(via string, followable, allowRuleGroup bool) error {
 	switch {
 	case via == exit.RouteDirect || via == exit.RouteNoExit:
 		return nil
@@ -62,14 +66,29 @@ func (a *App) checkVia(via string, followable bool) error {
 	if err := checkExit(via); err != nil {
 		return err
 	}
-	if _, err := exit.LoadEntry(a.exitsDir(), via); err != nil {
-		return fmt.Errorf("exit %q is not registered", via)
+	if _, err := exit.LoadEntry(a.exitsDir(), via); err == nil {
+		return nil
 	}
-	return nil
+	if _, err := exit.GetGroup(a.p.ExitGroupsFile(), via); err == nil {
+		return nil
+	}
+	if rt, err := a.readRoutes(); err == nil {
+		if _, ok := rt.RuleGroups[via]; ok {
+			if !allowRuleGroup {
+				return fmt.Errorf("rule group %q cannot be nested inside another rule group", via)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("exit %q is not registered", via)
 }
 
 func one(argv ...string) []step {
 	return []step{{argv: argv, display: commandLine(argv...)}}
+}
+
+func oneCancellable(argv ...string) []step {
+	return []step{{argv: argv, display: commandLine(argv...), cancellable: true}}
 }
 
 // startStep starts a VM and follows it. The CLI's own wait is replaced
@@ -130,6 +149,75 @@ func (a *App) StartVM(name string) (Task, error) {
 		return Task{}, err
 	}
 	return a.runTask("Start "+name, []step{startStep(name)}), nil
+}
+
+// RestartVM starts a stopped VM, or stops and starts a running/failed VM.
+func (a *App) RestartVM(name string) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if err := checkVM(name); err != nil {
+		return Task{}, err
+	}
+	in, err := a.findVM(name)
+	if err != nil {
+		return Task{}, err
+	}
+	if in.Running {
+		return a.runTask("Restart "+name, []step{one("stop", name)[0], startStep(name)}), nil
+	}
+	return a.runTask("Start "+name, []step{startStep(name)}), nil
+}
+
+// CreateTemplate builds a pre-filled CreateRequest from an existing VM so the
+// UI can offer "delete and create again" with the VM's settings preserved.
+func (a *App) CreateTemplate(name string) (CreateRequest, error) {
+	if err := a.native(); err != nil {
+		return CreateRequest{}, err
+	}
+	if err := checkVM(name); err != nil {
+		return CreateRequest{}, err
+	}
+	in, err := a.findVM(name)
+	if err != nil {
+		return CreateRequest{}, err
+	}
+	rt, err := a.readRoutes()
+	if err != nil {
+		return CreateRequest{}, err
+	}
+	exitVia := exit.RouteDefault
+	if via, own := rt.exitOf(name); own {
+		exitVia = via
+	}
+	appCfg, err := a.AppSettings(name)
+	if err != nil {
+		appCfg = AppConfig{}
+	}
+	a.createAppsMu.Lock()
+	apps := slices.Clone(a.createApps[name])
+	a.createAppsMu.Unlock()
+	if apps == nil {
+		apps = []string{}
+		if installed, err := a.InstalledApps(name); err == nil {
+			for _, app := range installed {
+				apps = append(apps, app.ID)
+			}
+		}
+	}
+	return CreateRequest{
+		Name:      in.Spec.Name,
+		Image:     in.Spec.Image,
+		User:      in.Spec.User,
+		CPUs:      in.Spec.CPUs,
+		MemMB:     in.Spec.MemMB,
+		DiskGB:    in.Spec.DiskGB,
+		Exit:      exitVia,
+		AppConfig: appCfg,
+		Apps:      apps,
+		QEMU:      in.Spec.QEMUBuild,
+		Virgl:     appCfg.Virgl || appCfg.VirglNext,
+	}, nil
 }
 
 func (a *App) StopVM(name string) (Task, error) {
@@ -276,9 +364,10 @@ func (a *App) OpenFiles(name string, start bool) (Task, error) {
 // AppConfig is what `pvm app config` sets. An empty field is left as it
 // is in the VM.
 type AppConfig struct {
-	Clipboard string `json:"clipboard"` // off, to-guest, to-host or both
-	Drop      string `json:"drop"`      // on or off
-	Audio     string `json:"audio"`     // off, out or both
+	Clipboard     string `json:"clipboard"`     // off, to-guest, to-host or both
+	Drop          string `json:"drop"`          // on or off
+	Notifications string `json:"notifications"` // on or off
+	Audio         string `json:"audio"`         // off, out or both
 	// AudioSilence is skip or send: whether the VM sends sound while it
 	// plays nothing.
 	AudioSilence string `json:"audio_silence"`
@@ -291,6 +380,9 @@ type AppConfig struct {
 	// Keyring is off or host: whether pvm encrypts the VM's login keyring
 	// with a password kept on the host and unlocks it for the apps.
 	Keyring string `json:"keyring"`
+	// Passkeys is off or host: whether pvm exposes a per-VM virtual FIDO2
+	// authenticator backed by an encrypted vault on the host.
+	Passkeys string `json:"passkeys"`
 	// GPU is how Chromium and Electron apps draw: off or gl.
 	GPU string `json:"gpu"`
 	// Motion is whether apps animate: default, system (follow Windows),
@@ -316,10 +408,12 @@ func (c AppConfig) args() ([]string, error) {
 	}{
 		{"--clipboard", c.Clipboard, []string{"off", "to-guest", "to-host", "both"}},
 		{"--drop", c.Drop, []string{"on", "off"}},
+		{"--notifications", c.Notifications, []string{"on", "off"}},
 		{"--audio", c.Audio, []string{"off", "out", "both"}},
 		{"--audio-silence", c.AudioSilence, []string{"skip", "send"}},
 		{"--scale", c.Scale, []string{"1", "1.25", "1.5", "2"}},
 		{"--keyring", c.Keyring, []string{"off", "host"}},
+		{"--passkeys", c.Passkeys, []string{"off", "host"}},
 		{"--gpu", c.GPU, []string{"off", "gl"}},
 		{"--motion", c.Motion, []string{"default", "system", "reduce", "full"}},
 	} {
@@ -378,7 +472,7 @@ func (a *App) installStep(name string, ids []string) (step, error) {
 		seen[id] = true
 	}
 	argv := append([]string{"app", "install", name}, ids...)
-	return step{argv: argv, display: commandLine(argv...)}, nil
+	return step{argv: argv, display: commandLine(argv...), json: true}, nil
 }
 
 // InstallApps installs catalog programs in a running VM.
@@ -462,7 +556,7 @@ func (a *App) SetVMQEMU(name, build string, restart bool) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
-	at := slices.IndexFunc(infos, func(in vmInfo) bool { return in.Spec.Name == name && in.Spec.Role != "gateway" })
+	at := slices.IndexFunc(infos, func(in vmInfo) bool { return in.Spec.Name == name && in.Spec.Role != "gateway" && in.Spec.Role != "bake" })
 	if at < 0 {
 		return Task{}, fmt.Errorf("vm %s does not exist", name)
 	}
@@ -562,7 +656,7 @@ func (a *App) ResizeVM(name string, r Resources, restart bool) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
-	at := slices.IndexFunc(infos, func(in vmInfo) bool { return in.Spec.Name == name && in.Spec.Role != "gateway" })
+	at := slices.IndexFunc(infos, func(in vmInfo) bool { return in.Spec.Name == name && in.Spec.Role != "gateway" && in.Spec.Role != "bake" })
 	if at < 0 {
 		return Task{}, fmt.Errorf("vm %s does not exist", name)
 	}
@@ -593,61 +687,7 @@ func (a *App) ResizeVM(name string, r Resources, restart bool) (Task, error) {
 	return a.runTask("Resize "+name, steps), nil
 }
 
-// CreateVM creates a VM, sets its exit and app settings, waits until it
-// is ready and installs the chosen programs.
-//
-// The VM is created stopped and started only after its exit is set, so
-// it never sends anything through another exit: a failed route step
-// leaves it stopped. A chosen exit is always set on the VM itself, also
-// when it is the default one, so a later change of the default does not
-// move the VM.
-func (a *App) CreateVM(r CreateRequest) (Task, error) {
-	if err := a.native(); err != nil {
-		return Task{}, err
-	}
-	if err := r.check(); err != nil {
-		return Task{}, err
-	}
-	config, err := r.AppConfig.args()
-	if err != nil {
-		return Task{}, err
-	}
-	route := r.Exit != "" && r.Exit != exit.RouteDefault
-	if route {
-		if err := a.checkVia(r.Exit, true); err != nil {
-			return Task{}, err
-		}
-		if err := checkVMNot(r.Name, "route", routeWords); err != nil {
-			return Task{}, err
-		}
-	}
-	var install []step
-	if len(r.Apps) > 0 {
-		s, err := a.installStep(r.Name, r.Apps)
-		if err != nil {
-			return Task{}, err
-		}
-		install = []step{s}
-	}
-
-	create := []string{"create", "--name", r.Name, "--image", r.Image, "--user", r.User,
-		"--cpus", strconv.Itoa(r.CPUs), "--mem", strconv.Itoa(r.MemMB), "--disk", strconv.Itoa(r.DiskGB), "--no-start"}
-	if r.QEMU != "" {
-		create = append(create, "--qemu", r.QEMU)
-	}
-	if r.Virgl {
-		create = append(create, "--virgl")
-	}
-	steps := one(create...)
-	if route {
-		steps = append(steps, one("route", r.Name, "--via", r.Exit)...)
-	}
-	if len(config) > 0 {
-		steps = append(steps, one(append([]string{"app", "config", r.Name}, config...)...)...)
-	}
-	steps = append(steps, startStep(r.Name))
-	return a.runTask("Create "+r.Name, append(steps, install...)), nil
-}
+// CreateVM moved to create.go (daemon-owned resumable create pipeline).
 
 // AddExitRequest is the form for a pvm-exit node: an
 // invite from `pvm-exit invite`, or a server and a token.
@@ -785,6 +825,15 @@ func (a *App) AddWarpExit(name string) (Task, error) {
 	return a.runTask("Add exit "+name, one("exit", "add-warp", name)), nil
 }
 
+// ExitTestRequest configures `pvm exit test` beyond the simple speed toggle.
+type ExitTestRequest struct {
+	Speed       bool   `json:"speed"`
+	Transport   string `json:"transport"` // "", "configured", "udp", "tcp", "both"
+	Node        string `json:"node"`
+	ChainOnly   bool   `json:"chain_only"`
+	Concurrency int    `json:"concurrency"`
+}
+
 func (a *App) TestExit(name string, speed bool) (Task, error) {
 	if err := a.native(); err != nil {
 		return Task{}, err
@@ -796,14 +845,64 @@ func (a *App) TestExit(name string, speed bool) (Task, error) {
 	if speed {
 		argv = append(argv, "--speed")
 	}
-	return a.runTask("Test exit "+name, one(argv...)), nil
+	return a.runTask("Test exit "+name, oneCancellable(argv...)), nil
 }
 
-// RemoveExit removes exit name. `pvm exit rm` does not look at who uses
-// the exit, so the default route, the VMs routed through it on their own
-// and the rules naming it move to moveTo first: another exit, direct or
-// noexit. A running VM restarts to change its route, so confirmed must
-// be set; without it the refusal names the users for the page to show.
+func (a *App) TestExitWith(name string, req ExitTestRequest) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if err := checkExit(name); err != nil {
+		return Task{}, err
+	}
+	argv := []string{"exit", "test", name}
+	if req.Speed {
+		argv = append(argv, "--speed")
+	}
+	if req.Transport != "" {
+		switch req.Transport {
+		case "configured", "udp", "tcp", "both":
+			argv = append(argv, "--transport", req.Transport)
+		default:
+			return Task{}, fmt.Errorf("invalid transport %q (want configured, udp, tcp or both)", req.Transport)
+		}
+	}
+	if req.Node != "" {
+		if strings.HasPrefix(req.Node, "-") || strings.ContainsAny(req.Node, "\n\r") {
+			return Task{}, fmt.Errorf("%q is not a node name", req.Node)
+		}
+		argv = append(argv, "--node", req.Node)
+	}
+	if req.ChainOnly {
+		argv = append(argv, "--chain-only")
+	}
+	if req.Concurrency > 0 {
+		if req.Concurrency > 32 {
+			req.Concurrency = 32
+		}
+		argv = append(argv, "--concurrency", strconv.Itoa(req.Concurrency))
+	}
+	return a.runTask("Test exit "+name, oneCancellable(argv...)), nil
+}
+
+func (a *App) SetExitTransport(name, transport string) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if err := checkExit(name); err != nil {
+		return Task{}, err
+	}
+	switch transport {
+	case "auto", "udp", "tcp":
+	default:
+		return Task{}, fmt.Errorf("invalid transport %q (want auto, udp or tcp)", transport)
+	}
+	return a.runTask("Change transport of "+name+" to "+transport, one("exit", "set", name, "--transport", transport)), nil
+}
+
+// RemoveExit removes exit name. All references (exit groups, legacy global
+// rules, default route, VM routes, and rule groups) are checked upfront before
+// running any command so removal never leaves a half-migrated state.
 func (a *App) RemoveExit(name, moveTo string, confirmed bool) (Task, error) {
 	if err := a.native(); err != nil {
 		return Task{}, err
@@ -814,13 +913,25 @@ func (a *App) RemoveExit(name, moveTo string, confirmed bool) (Task, error) {
 	if _, err := exit.LoadEntry(a.exitsDir(), name); err != nil {
 		return Task{}, fmt.Errorf("exit %q is not registered", name)
 	}
+	groups, err := exit.GroupsReferencing(a.p.ExitGroupsFile(), name)
+	if err != nil {
+		return Task{}, err
+	}
+	if len(groups) > 0 {
+		return Task{}, fmt.Errorf("exit %s is still a member of exit group(s) %s; update or remove the group first with `pvm exit group set|rm`", name, strings.Join(groups, ", "))
+	}
 	rt, err := a.readRoutes()
 	if err != nil {
 		return Task{}, err
 	}
-	rules, err := a.RouteRules()
-	if err != nil {
-		return Task{}, err
+	var legacy []string
+	for _, r := range rt.Rules {
+		if (r.Action == "" || r.Action == "proxy") && r.Exit == name {
+			legacy = append(legacy, r.Type+" "+r.Pattern)
+		}
+	}
+	if len(legacy) > 0 {
+		return Task{}, fmt.Errorf("exit %s is still referenced by legacy global rules (%s); clear legacy global rules first with `pvm route legacy clear -y`", name, strings.Join(legacy, ", "))
 	}
 	var users []string
 	var steps []step
@@ -839,19 +950,35 @@ func (a *App) RemoveExit(name, moveTo string, confirmed bool) (Task, error) {
 		users = append(users, "vm "+vm)
 		steps = append(steps, one("route", vm, "--via", moveTo)...)
 	}
-	moved := slices.Clone(rules)
-	for i, r := range moved {
-		if r.Action == "proxy" && r.Exit == name {
-			users = append(users, "rule "+r.Type+" "+r.Pattern)
-			// a proxy rule cannot go direct; a direct rule does
-			if moveTo == exit.RouteDirect {
-				moved[i].Action, moved[i].Exit = "direct", ""
-			} else {
-				moved[i].Exit = moveTo
+	var rgNames []string
+	for rg := range rt.RuleGroups {
+		rgNames = append(rgNames, rg)
+	}
+	slices.Sort(rgNames)
+	hasRuleRef := false
+	for _, rg := range rgNames {
+		was := rt.RuleGroups[rg]
+		moved := slices.Clone(was)
+		changed := false
+		for i, r := range moved {
+			if r.Action == "proxy" && r.Exit == name {
+				if !changed {
+					users = append(users, "rule group "+rg)
+				}
+				hasRuleRef = true
+				changed = true
+				// a proxy rule cannot go direct; a direct rule does
+				if moveTo == exit.RouteDirect {
+					moved[i].Action, moved[i].Exit = "direct", ""
+				} else {
+					moved[i].Exit = moveTo
+				}
 			}
 		}
+		if changed {
+			steps = append(steps, groupRuleSteps(rg, was, moved)...)
+		}
 	}
-	steps = append(steps, ruleSteps(rules, moved)...)
 	if len(users) > 0 {
 		if moveTo == "" {
 			return Task{}, fmt.Errorf("exit %s is still used by: %s; choose where they go", name, strings.Join(users, ", "))
@@ -859,7 +986,7 @@ func (a *App) RemoveExit(name, moveTo string, confirmed bool) (Task, error) {
 		if moveTo == name {
 			return Task{}, fmt.Errorf("the users of %s cannot move to %s itself", name, name)
 		}
-		if err := a.checkVia(moveTo, false); err != nil {
+		if err := a.checkViaTarget(moveTo, false, !hasRuleRef); err != nil {
 			return Task{}, err
 		}
 	}
@@ -1126,4 +1253,106 @@ func (a *App) EnableVirgl(name string) (Task, error) {
 		return Task{}, err
 	}
 	return a.runTask("Give "+name+" the virgl GPU", one("qemu", "use", "--vm", name, "--virgl")), nil
+}
+
+func (a *App) BakeImage(spec string, fresh bool) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if _, err := image.Resolve(spec); err != nil {
+		return Task{}, err
+	}
+	argv := []string{"image", "build", spec}
+	if fresh {
+		argv = append(argv, "--fresh")
+	}
+	return a.runTask("Bake image "+spec, oneCancellable(argv...)), nil
+}
+
+func (a *App) FetchImage(spec string) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if _, err := image.Resolve(spec); err != nil {
+		return Task{}, err
+	}
+	return a.runTask("Fetch base image "+spec, oneCancellable("image", "fetch", spec)), nil
+}
+
+func (a *App) SetDefaultImage(spec string) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if spec == "" {
+		return a.runTask("Clear default image", one("image", "default", "--clear")), nil
+	}
+	if _, err := image.Resolve(spec); err != nil {
+		return Task{}, err
+	}
+	return a.runTask("Set default image to "+spec, one("image", "default", spec)), nil
+}
+
+func (a *App) RemoveImage(spec string, version int, base bool, confirmed bool) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if !confirmed {
+		return Task{}, fmt.Errorf("removing image %s was not confirmed", spec)
+	}
+	if _, err := image.Resolve(spec); err != nil {
+		return Task{}, err
+	}
+	argv := []string{"image", "rm", spec}
+	if base {
+		argv = append(argv, "--base")
+	} else if version > 0 {
+		argv = append(argv, fmt.Sprintf("v%d", version))
+	}
+	argv = append(argv, "-y")
+	return a.runTask("Remove image "+spec, one(argv...)), nil
+}
+
+func (a *App) PruneImages(confirmed bool) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if !confirmed {
+		return Task{}, errors.New("pruning images was not confirmed")
+	}
+	return a.runTask("Prune unused images", one("image", "prune", "-y")), nil
+}
+
+// UninstallApp removes one catalog app from a VM without deleting user data
+// under ~. It starts the VM first when start is set.
+func (a *App) UninstallApp(vmName, id string, start, confirmed bool) (Task, error) {
+	if err := a.native(); err != nil {
+		return Task{}, err
+	}
+	if err := checkVMNot(vmName, "app", appWords); err != nil {
+		return Task{}, err
+	}
+	if !apps.ValidID(id) {
+		return Task{}, fmt.Errorf("invalid app id %q", id)
+	}
+	if !confirmed {
+		return Task{}, fmt.Errorf("uninstalling %s from %s was not confirmed", id, vmName)
+	}
+	steps, err := a.upSteps(vmName, start)
+	if err != nil {
+		return Task{}, err
+	}
+	steps = append(steps, one("app", "uninstall", vmName, id, "-y")...)
+	return a.runTask("Uninstall "+id+" from "+vmName, steps), nil
+}
+
+// SetExplorerMenu enables or disables the Windows Explorer "Create PVM workspace"
+// context menu entry under HKCU.
+func (a *App) SetExplorerMenu(on bool) error {
+	if err := a.native(); err != nil {
+		return err
+	}
+	if a.sys.setExplorerMenu == nil {
+		return errors.New("Windows Explorer integration is only supported on Windows")
+	}
+	return a.sys.setExplorerMenu(on)
 }
