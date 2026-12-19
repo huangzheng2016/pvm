@@ -24,6 +24,7 @@ type VMStatus struct {
 	AgentReady     bool         `json:"agent_ready"`
 	DesiredRunning bool         `json:"desired_running"`
 	LastError      string       `json:"last_error,omitempty"`
+	Recovery       string       `json:"recovery,omitempty"`
 	CurrentJob     string       `json:"current_job,omitempty"`
 	UpdatedAt      time.Time    `json:"updated_at"`
 	Stages         []StageEvent `json:"stages,omitempty"`

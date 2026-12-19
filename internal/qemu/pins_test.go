@@ -24,31 +24,41 @@ func TestPinsHostDeclares(t *testing.T) {
 				t.Fatalf("%s %s must not declare virgl", tag, host)
 			}
 		}
-		if runtimeHost := HostKey(); runtimeHost != "windows-amd64" {
-			if d := p.DeclaresFor(BuildIdentity{ID: tag, Source: SourceProject}); d[DeclareVirgl] {
-				t.Fatalf("%s on %s: DeclaresFor returned virgl", tag, runtimeHost)
+		d := p.DeclaresFor(BuildIdentity{ID: tag, Source: SourceProject})
+		if !d[DeclareWHPXAVX] {
+			t.Fatalf("%s on %s: DeclaresFor lost build-level whpx_avx_ok: %v", tag, HostKey(), d)
+		}
+		if tag == "11.1.3-pvm3" && !d[DeclareRAMDiscard] {
+			t.Fatalf("%s on %s: DeclaresFor lost build-level ram_discard: %v", tag, HostKey(), d)
+		}
+		if runtimeHost := HostKey(); runtimeHost == "windows-amd64" {
+			if !d[DeclareVirgl] {
+				t.Fatalf("%s on %s: DeclaresFor missing host-level virgl: %v", tag, runtimeHost, d)
 			}
+		} else if d[DeclareVirgl] {
+			t.Fatalf("%s on %s: DeclaresFor returned virgl", tag, runtimeHost)
 		}
 	}
 
-	// HostDeclares[HostKey()] wins when present; Declares is the fallback.
+	// HostDeclares[HostKey()] merges over Declares: true adds, false overrides.
 	host := HostKey()
+	otherHost := "darwin-arm64"
+	if host == otherHost {
+		otherHost = "windows-amd64"
+	}
 	custom := &Pins{Builds: map[string]PinBuild{
 		testTag: {
-			Declares: map[string]bool{DeclareWHPXAVX: true},
+			Declares: map[string]bool{DeclareWHPXAVX: true, DeclareRAMDiscard: true},
 			HostDeclares: map[string]map[string]bool{
-				host:            {DeclareVirgl: true},
-				"windows-amd64": {DeclareVirgl: true, DeclareRAMDiscard: true},
+				host:      {DeclareVirgl: true, DeclareRAMDiscard: false},
+				otherHost: {DeclareRAMDiscard: true},
 			},
 		},
 		"11.1.3-pvm9": {Declares: map[string]bool{DeclareWHPXAVX: true}},
 	}}
 	id := BuildIdentity{ID: testTag, Source: SourceProject}
-	if got := custom.DeclaresFor(id); !got[DeclareVirgl] || got[DeclareWHPXAVX] {
-		t.Fatalf("host_declares must take precedence on %s: %v", host, got)
-	}
-	if host != "windows-amd64" && custom.DeclaresFor(id)[DeclareRAMDiscard] {
-		t.Fatalf("another host's declares leaked into %s", host)
+	if got := custom.DeclaresFor(id); !got[DeclareVirgl] || !got[DeclareWHPXAVX] || got[DeclareRAMDiscard] {
+		t.Fatalf("host_declares merge on %s failed: %v", host, got)
 	}
 	if got := custom.DeclaresFor(BuildIdentity{ID: "11.1.3-pvm9", Source: SourceProject}); !got[DeclareWHPXAVX] || got[DeclareVirgl] {
 		t.Fatalf("fallback to build declares failed: %v", got)

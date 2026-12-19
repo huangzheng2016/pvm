@@ -71,15 +71,22 @@ func qemuDoctorChecks(p *paths.Paths) []auditCheck {
 			parts = append(parts, fmt.Sprintf("%d folder(s) pvm qemu gc can remove", len(left)))
 		}
 		if len(old) > 0 {
-			parts = append(parts, fmt.Sprintf("%d RAM snapshot(s) from before v2.0.0 that cannot be restored; see pvm snapshot ls", len(old)))
+			parts = append(parts, fmt.Sprintf("%d RAM snapshot(s) from before v1.4.0 that cannot be restored; see pvm snapshot ls", len(old)))
 		}
 		add("qemu_leftovers", "warn", strings.Join(parts, "; "))
 	}
 
+	if runtime.GOOS == "windows" {
+		if oldDesktopNextToPVM() {
+			checks = append(checks, auditCheck{"qemu_desktop", "warn", "the PVM Desktop next to pvm.exe predates v1.4.0 and cannot set up QEMU; rerun the pvm installer"})
+		} else {
+			checks = append(checks, auditCheck{"qemu_desktop", "ok", "PVM Desktop can set up QEMU, or is not installed"})
+		}
+	}
 	return checks
 }
 
-// preV14Snapshots names the VMs whose RAM snapshot a pvm before v2.0.0
+// preV14Snapshots names the VMs whose RAM snapshot a pvm before v1.4.0
 // wrote: it records no QEMU build, so it cannot be restored.
 func preV14Snapshots(p *paths.Paths) []string {
 	entries, err := os.ReadDir(p.VMs)
@@ -101,7 +108,7 @@ func preV14Snapshots(p *paths.Paths) []string {
 }
 
 // MaybeNotifyOldSnapshots lists, once, the VMs whose RAM snapshot pvm
-// v2.0.0 and later cannot restore.
+// v1.4.0 and later cannot restore.
 func MaybeNotifyOldSnapshots() {
 	p, err := paths.Default()
 	if err != nil {
@@ -115,7 +122,7 @@ func MaybeNotifyOldSnapshots() {
 		return
 	}
 	if old := preV14Snapshots(p); len(old) > 0 {
-		fmt.Fprintf(os.Stderr, "RAM snapshots written before pvm v2.0.0 cannot be restored: %s. Only pvm v1.3.x restores them; remove them: pvm snapshot rm <vm>\n", strings.Join(old, ", "))
+		fmt.Fprintf(os.Stderr, "RAM snapshots written before pvm v1.4.0 cannot be restored: %s. Only pvm v1.3.x restores them; remove them: pvm snapshot rm <vm>\n", strings.Join(old, ", "))
 	}
 	if os.MkdirAll(p.Home, 0o700) == nil {
 		fsutil.AtomicWrite(mark, []byte("1\n"), 0o600)

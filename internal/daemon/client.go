@@ -236,6 +236,24 @@ func (c *Client) GetContext(ctx context.Context, path string, out any) error {
 	return c.getCtx(ctx, path, out)
 }
 
+// GetStreamContext issues a streaming GET request (such as /v1/jobs/{id}/events).
+func (c *Client) GetStreamContext(ctx context.Context, path string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://d"+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setAuthHeader(req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		return nil, decodeResp(resp, nil)
+	}
+	return resp, nil
+}
+
 func (c *Client) getCtx(ctx context.Context, path string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://d"+path, nil)
 	if err != nil {

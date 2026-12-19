@@ -29,7 +29,7 @@ Exec=sh -c 'test -n "$XPRA_SESSION_DIR" || exec ibus-daemon -drx'
 X-GNOME-Autostart-enabled=true
 `
 
-// IbusAutostartV1 is the IbusAutostart of older images, which
+// IbusAutostartV1 is the IbusAutostart of images before v1.5.2, which
 // started ibus under Xpra too.
 const IbusAutostartV1 = `[Desktop Entry]
 Type=Application

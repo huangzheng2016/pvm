@@ -148,6 +148,13 @@ func downloadOnce(ctx context.Context, client *http.Client, rawURL, part string,
 	}
 	buf := make([]byte, 256<<10)
 	done := have
+	total := size
+	if total <= 0 && resp.ContentLength > 0 {
+		total = have + resp.ContentLength
+	}
+	if progress != nil && total > 0 {
+		progress(done, total)
+	}
 	for {
 		n, rerr := body.Read(buf)
 		if n > 0 {
@@ -159,7 +166,7 @@ func downloadOnce(ctx context.Context, client *http.Client, rawURL, part string,
 				return permanentError{fmt.Errorf("%s is larger than the pinned %d bytes", rawURL, size)}
 			}
 			if progress != nil {
-				progress(done, size)
+				progress(done, total)
 			}
 		}
 		if rerr == io.EOF {

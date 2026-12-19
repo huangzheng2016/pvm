@@ -15,6 +15,8 @@ import (
 
 	"github.com/huangzheng2016/pvm/internal/agent"
 	"github.com/huangzheng2016/pvm/internal/apps"
+	"github.com/huangzheng2016/pvm/internal/image"
+	"github.com/huangzheng2016/pvm/internal/progress"
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
@@ -127,6 +129,19 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	enc := json.NewEncoder(w)
 	var mu sync.Mutex
+
+	if r.URL.Query().Get("events") == "1" {
+		skipPrepare := r.URL.Query().Get("skip_prepare") == "1"
+		s.handleAppInstallEvents(r.Context(), spec, ac, list, skipPrepare, func(ev progress.Event) {
+			mu.Lock()
+			defer mu.Unlock()
+			if enc.Encode(ev) == nil {
+				_ = rc.Flush()
+			}
+		})
+		return
+	}
+
 	send := func(f appInstallFrame) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -137,7 +152,12 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 	var installed []string
 	for i, a := range list {
 		send(appInstallFrame{App: a.ID, State: "installing"})
-		err := s.installCatalogApp(r.Context(), spec, ac, a, func(l string) { send(appInstallFrame{App: a.ID, Out: l}) })
+		err := s.installCatalogApp(r.Context(), spec, ac, a, func(l string) {
+			if strings.HasPrefix(l, "[pvm:") {
+				return
+			}
+			send(appInstallFrame{App: a.ID, Out: l})
+		})
 		if err != nil {
 			msg := fmt.Sprintf("install %s in %s: %v", a.ID, spec.Name, err)
 			if rest := list[i+1:]; len(rest) > 0 {
@@ -156,6 +176,122 @@ func (s *Server) handleAppInstall(w http.ResponseWriter, r *http.Request) {
 	send(appInstallFrame{Done: true, Installed: installed})
 }
 
+func (s *Server) handleAppInstallEvents(ctx context.Context, spec *vm.Spec, ac *agent.Client, list []apps.App, skipPrepare bool, emit func(progress.Event)) {
+	job := s.startJob("app_install", spec.Name)
+	needXpra := false
+	if !skipPrepare {
+		for _, a := range list {
+			if a.Window {
+				needXpra = true
+				break
+			}
+		}
+	}
+	var specs []progress.StepSpec
+	if needXpra {
+		specs = append(specs, progress.StepSpec{ID: "xpra", Label: "Xpra app support", HistoryKey: "app_install:xpra"})
+	}
+	for _, a := range list {
+		label := a.Name
+		if label == "" {
+			label = a.ID
+		}
+		specs = append(specs, progress.StepSpec{ID: a.ID, Label: label})
+	}
+	tr := progress.NewTracker("app_install", spec.Name, specs, s.stepHistory(), func(ev progress.Event) {
+		s.publishJobEvent(job.ID, ev)
+		emit(ev)
+	})
+	tr.SetJobID(job.ID)
+	for _, a := range list {
+		tr.SetNested(a.ID, apps.Steps(a.ID))
+	}
+
+	if needXpra {
+		tr.Start("xpra", "checking app support")
+		pctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
+		lock := s.appLock(spec.Name)
+		lock.Lock()
+		installedXpra, err := s.prepareAppSupport(pctx, spec, func(l string) {
+			if !strings.HasPrefix(l, "[pvm:") {
+				tr.Log("xpra", l)
+			}
+		})
+		lock.Unlock()
+		cancel()
+		if err != nil {
+			tr.Fail("xpra", progress.ErrInfo{Code: "app_prepare_failed", Message: err.Error(), FailedStep: "xpra"})
+			s.finishJob(job.ID, err)
+			return
+		}
+		if installedXpra {
+			tr.Done("xpra", "installed", true)
+		} else {
+			tr.Done("xpra", "already installed", false)
+		}
+	}
+
+	var installed []string
+	for i, a := range list {
+		tr.Start(a.ID, "")
+		appSteps := apps.Steps(a.ID)
+		curSub := ""
+		if len(appSteps) > 0 {
+			curSub = appSteps[0].ID
+			tr.Start(a.ID+"/"+curSub, "")
+		}
+		outFn := func(l string) {
+			if sub, ok := strings.CutPrefix(l, "[pvm:step] "); ok {
+				sub = strings.TrimSpace(sub)
+				if curSub != "" && curSub != sub {
+					tr.Done(a.ID+"/"+curSub, "", true)
+				}
+				curSub = sub
+				tr.Start(a.ID+"/"+sub, "")
+				return
+			}
+			if sub, ok := strings.CutPrefix(l, "[pvm:skip] "); ok {
+				sub = strings.TrimSpace(sub)
+				tr.Skip(a.ID+"/"+sub, "already installed")
+				if curSub == sub {
+					curSub = ""
+				}
+				return
+			}
+			stepPath := a.ID
+			if curSub != "" {
+				stepPath = a.ID + "/" + curSub
+			}
+			tr.Log(stepPath, l)
+		}
+		err := s.installCatalogAppScript(ctx, spec, ac, a, outFn)
+		if err != nil {
+			msg := fmt.Sprintf("install %s in %s: %v", a.ID, spec.Name, err)
+			if rest := list[i+1:]; len(rest) > 0 {
+				var ids []string
+				for _, b := range rest {
+					ids = append(ids, b.ID)
+				}
+				msg += "; not attempted: " + strings.Join(ids, ", ")
+			}
+			failPath := a.ID
+			if curSub != "" {
+				failPath = a.ID + "/" + curSub
+			}
+			tr.Fail(failPath, progress.ErrInfo{Code: "app_install_failed", Message: msg, FailedStep: failPath})
+			s.finishJob(job.ID, errors.New(msg))
+			return
+		}
+		if curSub != "" {
+			tr.Done(a.ID+"/"+curSub, "", true)
+		}
+		tr.Done(a.ID, "installed", false)
+		installed = append(installed, a.ID)
+	}
+	tr.Complete("completed", map[string]any{"vm": spec.Name, "installed": installed})
+	s.finishJob(job.ID, nil)
+}
+
 // installCatalogApp runs a's script as root through the guest agent and
 // records the app. A window app gets Xpra first. The VM's app lock is
 // held for the Xpra step and the record only, not while the script runs.
@@ -171,12 +307,17 @@ func (s *Server) installCatalogApp(ctx context.Context, spec *vm.Spec, ac *agent
 			return err
 		}
 	}
+	return s.installCatalogAppScript(ctx, spec, ac, a, out)
+}
+
+func (s *Server) installCatalogAppScript(ctx context.Context, spec *vm.Spec, ac *agent.Client, a apps.App, out func(string)) error {
+	lock := s.appLock(spec.Name)
 	sctx, cancel := context.WithTimeout(ctx, appInstallTimeout)
 	defer cancel()
 	stdout, stderr := lineWriter(out), lineWriter(out)
 	// The guest's own limit only backs up the daemon's, which reports the
 	// timeout. spec.User is a validated name and travels as one argument.
-	res, err := ac.ExecStreamContext(sctx, []string{"env", "PVM_USER=" + spec.User, "bash", "-s"}, strings.NewReader(a.Script), int(appInstallTimeout/time.Second)+60, func(f *agent.Frame) {
+	res, err := ac.ExecStreamContext(sctx, []string{"env", "PVM_USER=" + spec.User, "bash", "-s"}, strings.NewReader(image.SnapContentFunc+a.Script), int(appInstallTimeout/time.Second)+60, func(f *agent.Frame) {
 		data, derr := base64.StdEncoding.DecodeString(f.DataB64)
 		if derr != nil {
 			return

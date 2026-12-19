@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,9 +18,11 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/huangzheng2016/pvm/internal/apps"
 	"github.com/huangzheng2016/pvm/internal/daemon"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/progress"
 )
 
 const appUsage = `[<vm>] <url> [--name ID] [--kiosk] [--no-attach] [--yes]
@@ -874,54 +877,199 @@ func splitInstallArgs(args []string, catalog []catalogApp) (string, []catalogApp
 }
 
 func cmdAppInstall(p *paths.Paths, args []string) int {
-	fs := newFlagSet("app install", "[<vm>] <id>... [--yes]")
+	args = scanJSONFlag(args)
+	fs := newFlagSet("app install", "[<vm>] <id>... [--yes] [--json]")
 	yes := fs.Bool("yes", false, "start a stopped vm without asking")
 	if err := fs.Parse(partitionFlags(args)); err != nil {
 		return 2
 	}
 	if fs.NArg() == 0 {
-		return fatalf("%s", appInstallUsage)
+		return failErr(fmt.Errorf("%s", appInstallUsage))
 	}
 	c, err := ensureDaemon(p)
 	if err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	var catalog []catalogApp
 	if err := c.Get("/v1/apps/catalog", &catalog); err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	vmName, list, err := splitInstallArgs(fs.Args(), catalog)
 	if err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	if vmName, _, _, err = resolveVM(c, p, vmName); err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	if err := vmUp(c, vmName, *yes); err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
-	// one request per app keeps each under the client's response time limit
-	for i, a := range list {
-		err := error(nil)
+
+	needXpra := false
+	for _, a := range list {
 		if a.Window {
-			err = prepareApp(c, vmName)
+			needXpra = true
+			break
 		}
-		if err == nil {
-			err = installApp(c, vmName, a.ID)
+	}
+	var specs []progress.StepSpec
+	if needXpra {
+		specs = append(specs, progress.StepSpec{ID: "xpra", Label: "Xpra app support", HistoryKey: "app_install:xpra"})
+	}
+	for _, a := range list {
+		label := a.Name
+		if label == "" {
+			label = a.ID
 		}
-		if err != nil {
+		specs = append(specs, progress.StepSpec{ID: a.ID, Label: label})
+	}
+	renderer := NewProgressRenderer("Install apps in "+vmName, jsonOutput)
+	hist := progress.NewHistory(p.StepTimes(), p.StepTimesLock())
+	tr := progress.NewTracker("app_install", vmName, specs, hist, renderer.Emit)
+	for _, a := range list {
+		tr.SetNested(a.ID, apps.Steps(a.ID))
+	}
+
+	prepared := false
+	var installed []string
+	// One request per app keeps each under the client's 20-minute response limit.
+	for i, a := range list {
+		if a.Window && !prepared {
+			tr.Start("xpra", "checking app support")
+			instXpra, err := prepareAppWithTracker(c, vmName, tr)
+			if err != nil {
+				msg := err.Error()
+				if rest := list[i:]; len(rest) > 0 {
+					ids := make([]string, len(rest))
+					for j, b := range rest {
+						ids[j] = b.ID
+					}
+					msg += "; not attempted: " + strings.Join(ids, ", ")
+				}
+				tr.Fail("xpra", progress.ErrInfo{Code: "app_prepare_failed", Message: msg, FailedStep: "xpra"})
+				return 1
+			}
+			if instXpra {
+				tr.Done("xpra", "installed", true)
+			} else {
+				tr.Done("xpra", "already installed", false)
+			}
+			prepared = true
+		}
+
+		tr.Start(a.ID, "")
+		if err := installAppWithTracker(c, vmName, a.ID, tr); err != nil {
+			msg := err.Error()
 			if rest := list[i+1:]; len(rest) > 0 {
 				ids := make([]string, len(rest))
 				for j, b := range rest {
 					ids[j] = b.ID
 				}
-				return fatalf("%v; not attempted: %s", err, strings.Join(ids, ", "))
+				msg += "; not attempted: " + strings.Join(ids, ", ")
 			}
-			return fatalf("%v", err)
+			failPath := tr.ActiveStep()
+			if failPath == "" {
+				failPath = a.ID
+			}
+			tr.Fail(failPath, progress.ErrInfo{Code: "app_install_failed", Message: msg, FailedStep: failPath})
+			return 1
 		}
-		fmt.Printf("installed %s in %s\n", a.ID, vmName)
+		tr.Done(a.ID, "installed", false)
+		installed = append(installed, a.ID)
+		if !jsonOutput {
+			fmt.Printf("installed %s in %s\n", a.ID, vmName)
+		}
 	}
+	tr.Complete("completed", map[string]any{"vm": vmName, "installed": installed})
 	return 0
+}
+
+func prepareAppWithTracker(c *daemon.Client, vm string, tr *progress.Tracker) (bool, error) {
+	resp, err := c.PostStream("/v1/vms/"+vm+"/apps/prepare", nil)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var f struct {
+			Out       string `json:"out"`
+			Done      bool   `json:"done"`
+			Installed bool   `json:"installed"`
+			Error     string `json:"error"`
+		}
+		if err := dec.Decode(&f); err != nil {
+			return false, fmt.Errorf("install xpra in %s: %w", vm, err)
+		}
+		if f.Out != "" {
+			tr.Log("xpra", f.Out)
+		}
+		if f.Done {
+			if f.Error != "" {
+				return false, errors.New(f.Error)
+			}
+			return f.Installed, nil
+		}
+	}
+}
+
+func installAppWithTracker(c *daemon.Client, vm, id string, tr *progress.Tracker) error {
+	resp, err := c.PostStream("/v1/vms/"+vm+"/apps/install?events=1&skip_prepare=1", map[string]any{"ids": []string{id}})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("install %s in %s: %w", id, vm, err)
+		}
+		var ev progress.Event
+		if json.Unmarshal(raw, &ev) == nil && ev.Type != "" {
+			switch ev.Type {
+			case progress.EventProgress:
+				tr.MergeSteps(ev.Steps, ev.StepID)
+			case progress.EventLog:
+				tr.Log(ev.StepID, ev.Line)
+			case progress.EventError:
+				if len(ev.Steps) > 0 {
+					tr.MergeSteps(ev.Steps, ev.StepID)
+				}
+				if ev.Error != nil && ev.Error.Message != "" {
+					return errors.New(ev.Error.Message)
+				}
+				return fmt.Errorf("install %s in %s failed", id, vm)
+			case progress.EventResult:
+				if len(ev.Steps) > 0 {
+					tr.MergeSteps(ev.Steps, ev.StepID)
+				}
+				return nil
+			}
+			continue
+		}
+		// Legacy appInstallFrame (older daemon or test fixture).
+		var f struct {
+			Out   string `json:"out"`
+			Done  bool   `json:"done"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &f); err != nil {
+			return fmt.Errorf("install %s in %s: %w", id, vm, err)
+		}
+		if f.Out != "" {
+			tr.Log(id, f.Out)
+		}
+		if f.Done {
+			if f.Error != "" {
+				return errors.New(f.Error)
+			}
+			return nil
+		}
+	}
 }
 
 // installApp installs one catalog app in the VM, showing the install

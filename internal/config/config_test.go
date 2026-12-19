@@ -20,6 +20,8 @@ func TestLoadDefaultsAndValidation(t *testing.T) {
 		{"explicit", "defaults:\n  mem_mb: 2048\nupdate_check: true\n", 2048, true, false},
 		{"unknown", "defaults:\n  mem_mbb: 2048\n", 0, false, true},
 		{"documents", "defaults: {}\n---\nupdate_check: true\n", 0, false, true},
+		{"default vm", "default_vm: dev1\n", native.DefaultMemMB(), false, false},
+		{"bad default vm", "default_vm: a/b\n", 0, false, true},
 		{"power off", "power: off\n", native.DefaultMemMB(), false, false},
 		{"power auto", "power: auto\n", native.DefaultMemMB(), false, false},
 		{"bad power", "power: eco\n", 0, false, true},
@@ -43,64 +45,66 @@ func TestLoadDefaultsAndValidation(t *testing.T) {
 	}
 }
 
-func TestSetKey(t *testing.T) {
+func TestSetDefaultVM(t *testing.T) {
 	const commented = "# my settings\ndefaults:\n  mem_mb: 2048 # plenty\n\nupdate_check: true\n"
 	for _, tt := range []struct {
-		name, data, value, want string
+		name, data, vm, want string
 	}{
-		{"add keeps comments and keys", commented, "off", commented + "power: off\n"},
-		{"replace", "power: off # mine\nbackend: wsl\n", "auto", "power: auto # mine\nbackend: wsl\n"},
-		{"replace value on next line", "power:\n  off\nbackend: wsl\n", "auto", "power: auto\nbackend: wsl\n"},
-		{"clear", "# top\npower: off\nbackend: wsl\n", "", "# top\nbackend: wsl\n"},
+		{"add keeps comments and keys", commented, "dev1", commented + "default_vm: dev1\n"},
+		{"replace", "default_vm: dev1 # mine\nbackend: wsl\n", "dev2", "default_vm: dev2 # mine\nbackend: wsl\n"},
+		{"replace value on next line", "default_vm:\n  dev1\nbackend: wsl\n", "dev2", "default_vm: dev2\nbackend: wsl\n"},
+		{"clear", "# top\ndefault_vm: dev1\nbackend: wsl\n", "", "# top\nbackend: wsl\n"},
 		{"clear when unset", commented, "", commented},
-		{"no trailing newline", "backend: wsl", "off", "backend: wsl\npower: off\n"},
-		{"crlf", "backend: wsl\r\npower: off\r\n", "auto", "backend: wsl\r\npower: auto\r\n"},
-		{"empty file", "", "off", "power: off\n"},
+		{"no trailing newline", "backend: wsl", "dev1", "backend: wsl\ndefault_vm: dev1\n"},
+		{"crlf", "backend: wsl\r\ndefault_vm: dev1\r\n", "dev2", "backend: wsl\r\ndefault_vm: dev2\r\n"},
+		{"empty file", "", "dev1", "default_vm: dev1\n"},
+		{"add a name yaml reads as null", "backend: wsl\n", "null", "backend: wsl\ndefault_vm: \"null\"\n"},
+		{"replace with a name yaml reads as null", "default_vm: dev1 # mine\n", "Null", "default_vm: \"Null\" # mine\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			if err := os.WriteFile(path, []byte(tt.data), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := SetPower(path, tt.value); err != nil {
+			if err := SetDefaultVM(path, tt.vm); err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(path)
 			if err != nil || string(got) != tt.want {
 				t.Fatalf("file = %q, %v; want %q", got, err, tt.want)
 			}
-			if cfg, err := Load(path); err != nil || cfg.Power != tt.value {
+			if cfg, err := Load(path); err != nil || cfg.DefaultVM != tt.vm {
 				t.Fatalf("load = %+v, %v", cfg, err)
 			}
 		})
 	}
 	t.Run("missing file", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.yaml")
-		if err := SetPower(path, ""); err != nil {
+		if err := SetDefaultVM(path, ""); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("clearing created the file: %v", err)
 		}
-		if err := SetPower(path, "off"); err != nil {
+		if err := SetDefaultVM(path, "dev1"); err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := os.ReadFile(path); string(got) != "power: off\n" {
+		if got, _ := os.ReadFile(path); string(got) != "default_vm: dev1\n" {
 			t.Fatalf("file = %q", got)
 		}
 	})
-	for _, tt := range []struct{ name, data, value string }{
-		{"unknown key", "defaults:\n  mem_mbb: 2048\n", "off"},
-		{"flow mapping", "{backend: wsl, power: off}\n", "auto"},
-		{"invalid value", "backend: wsl\n", "eco"},
-		{"bare cr line breaks", "backend: auto\rpower: auto\r", "off"},
+	for _, tt := range []struct{ name, data, vm string }{
+		{"unknown key", "defaults:\n  mem_mbb: 2048\n", "dev1"},
+		{"flow mapping", "{backend: wsl, default_vm: dev1}\n", "dev2"},
+		{"invalid name", "backend: wsl\n", "a/b"},
+		{"bare cr line breaks", "backend: auto\rdefault_vm: dev0\r", "dev1"},
 	} {
 		t.Run("rejects "+tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.yaml")
 			if err := os.WriteFile(path, []byte(tt.data), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := SetPower(path, tt.value); err == nil {
+			if err := SetDefaultVM(path, tt.vm); err == nil {
 				t.Fatal("no error")
 			}
 			if got, _ := os.ReadFile(path); string(got) != tt.data {
@@ -112,22 +116,22 @@ func TestSetKey(t *testing.T) {
 
 func TestSetPower(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(path, []byte("# mine\nbackend: wsl\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("# mine\ndefault_vm: dev1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := SetPower(path, "off"); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(path); string(got) != "# mine\nbackend: wsl\npower: off\n" {
+	if got, _ := os.ReadFile(path); string(got) != "# mine\ndefault_vm: dev1\npower: off\n" {
 		t.Fatalf("file = %q", got)
 	}
-	if cfg, err := Load(path); err != nil || cfg.PowerAuto() || cfg.Backend != "wsl" {
+	if cfg, err := Load(path); err != nil || cfg.PowerAuto() || cfg.DefaultVM != "dev1" {
 		t.Fatalf("load = %+v, %v", cfg, err)
 	}
 	if err := SetPower(path, ""); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := os.ReadFile(path); string(got) != "# mine\nbackend: wsl\n" {
+	if got, _ := os.ReadFile(path); string(got) != "# mine\ndefault_vm: dev1\n" {
 		t.Fatalf("file = %q", got)
 	}
 	if err := SetPower(path, "eco"); err == nil {

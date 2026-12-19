@@ -219,3 +219,62 @@ func TestFetchReusesCachedImageOffline(t *testing.T) {
 		t.Fatalf("image GETs = %d, want 1", imageGets.Load())
 	}
 }
+
+func TestFetchReportsExistingPartProgressBeforeNetwork(t *testing.T) {
+	stubFetchSleep(t)
+	payload := []byte(strings.Repeat("resume-progress-", 1024))
+	half := int64(len(payload) / 2)
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	var sawEarly atomic.Bool
+	var earlyDone, earlyTotal int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			return
+		}
+		rng := r.Header.Get("Range")
+		if rng != fmt.Sprintf("bytes=%d-", half) {
+			t.Errorf("Range = %q, want bytes=%d-", rng, half)
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", half, len(payload)-1, len(payload)))
+		w.Header().Set("Content-Length", strconv.FormatInt(int64(len(payload))-half, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[half:])
+	}))
+	defer srv.Close()
+
+	sums := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !sawEarly.Load() {
+			t.Error("expected onBytes to report existing .part before sums request")
+		}
+		_, _ = fmt.Fprintf(w, "%s  ubuntu-24.04-arm64.qcow2\n", sumHex)
+	}))
+	defer sums.Close()
+
+	dir := t.TempDir()
+	part := filepath.Join(dir, "ubuntu-24.04-arm64.qcow2.part")
+	if err := os.WriteFile(part, payload[:half], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(part+".sum", []byte(fmt.Sprintf("%s %d\n", sumHex, len(payload))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := FetchWithProgress(testFetchRef(srv.URL, sums.URL), dir, io.Discard, func(done, total int64, cached bool) {
+		if !sawEarly.Swap(true) {
+			earlyDone = done
+			earlyTotal = total
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if earlyDone != half || earlyTotal != int64(len(payload)) {
+		t.Fatalf("early onBytes = (%d, %d), want (%d, %d)", earlyDone, earlyTotal, half, len(payload))
+	}
+	gotSum, gotTotal := readPartSumMarker(part + ".sum")
+	if gotSum != "" || gotTotal != 0 {
+		t.Fatalf("expected .part.sum marker to be removed after completion, got (%q, %d)", gotSum, gotTotal)
+	}
+}

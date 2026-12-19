@@ -689,6 +689,54 @@ func TestAppGPUScriptTigerVNCVersion(t *testing.T) {
 	}
 }
 
+// An app whose snap misses a content plug, as Firefox without gpu-2604,
+// is named with the commands that connect it.
+func TestSnapPlugCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("runs a shell script")
+	}
+	bin := t.TempDir()
+	fake := `#!/bin/sh
+case "$1" in
+list) [ "$2" = firefox ] ;;
+connections) printf '%s\n' \
+  'Interface          Plug                    Slot                Notes' \
+  'content            firefox:gpu-2604        -                   -' \
+  'content[gnome]     firefox:gnome-46-2404   gnome-46-2404:gnome -' \
+  'desktop            firefox:desktop         :desktop            -' \
+  'content            other:gpu-2604          -                   -' ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "snap"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(snap string) string {
+		cmd := exec.Command("sh", "-c", "set -e\n"+snapPlugCheck(snap))
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", snap, err, out)
+		}
+		return string(out)
+	}
+	out := run("firefox")
+	plugs := snapUnconnected("noise\n" + out)
+	if len(plugs) != 1 || plugs[0].plug != "firefox:gpu-2604" {
+		t.Fatalf("plugs = %+v from %q", plugs, out)
+	}
+	if out := run("gedit"); out != "" {
+		t.Fatalf("not a snap: %q", out)
+	}
+	err := snapPlugsError("dev1", []snapPlug{{"firefox:gpu-2604", "mesa-2604"}})
+	want := "connect it with `pvm ssh dev1 'sudo snap install mesa-2604; sudo snap connect firefox:gpu-2604 mesa-2604'`"
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("error = %v", err)
+	}
+	if got := snapUnconnected(appSnapUnconnected + " firefox:gpu-2604 mesa-2604\n"); len(got) != 1 || got[0].provider != "mesa-2604" {
+		t.Fatalf("provider = %+v", got)
+	}
+}
+
 // The server script installs gnome-keyring and python3-gi when --keyring
 // is not off and either is missing, and stops with an error when it cannot.
 func TestAppKeyringDependencies(t *testing.T) {

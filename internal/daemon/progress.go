@@ -44,10 +44,14 @@ func (s *Server) appendStageLocked(vmName, stage, detail string) {
 		st.ProvisionState = ProvisionReady
 		st.AgentReady = true
 		st.LastError = ""
+		st.Recovery = ""
 	case "failed":
 		st.ProvisionState = ProvisionFailed
 		st.AgentReady = false
 		st.LastError = detail
+		if st.Recovery == "" {
+			st.Recovery = "restart"
+		}
 	}
 	s.persistVMStatusLocked(vmName, stage == "ready" || stage == "failed")
 	s.updateJob(vmName, stage, detail)
@@ -77,6 +81,15 @@ func (s *Server) resetStages(vmName string) {
 	st.ProvisionState = ProvisionPending
 	st.AgentReady = false
 	st.LastError = ""
+	st.Recovery = ""
+	s.persistVMStatusLocked(vmName, true)
+	s.progMu.Unlock()
+}
+
+func (s *Server) setVMRecovery(vmName, recovery string) {
+	s.progMu.Lock()
+	st := s.vmStatusLocked(vmName)
+	st.Recovery = recovery
 	s.persistVMStatusLocked(vmName, true)
 	s.progMu.Unlock()
 }

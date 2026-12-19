@@ -11,16 +11,45 @@ import (
 	"strings"
 )
 
+type countingReader struct {
+	r        io.Reader
+	done     int64
+	total    int64
+	progress func(done, total int64)
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.done += int64(n)
+		if c.progress != nil {
+			c.progress(c.done, c.total)
+		}
+	}
+	return n, err
+}
+
 // extractArchive unpacks a pvm-qemu .tar.gz into dst. Only regular files
 // and directories are accepted, every path must stay inside dst, and a
 // path may appear only once.
 func extractArchive(archive, dst string) error {
+	return extractArchiveProgress(archive, dst, nil)
+}
+
+func extractArchiveProgress(archive, dst string, progress func(done, total int64)) error {
 	f, err := os.Open(archive)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	var r io.Reader = f
+	if progress != nil {
+		if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+			progress(0, fi.Size())
+			r = &countingReader{r: f, total: fi.Size(), progress: progress}
+		}
+	}
+	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return err
 	}

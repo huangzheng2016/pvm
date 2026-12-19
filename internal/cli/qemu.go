@@ -13,11 +13,12 @@ import (
 	"text/tabwriter"
 
 	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/progress"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
-const qemuUsage = "[ls [--json]] | install [<tag>] [--file <archive>] [--use] [--unpinned] [-y] | use <tag>|official [-y] | use [<tag>|official|default] --vm <vm> [--virgl|--no-virgl] | check [<tag>|official|--default] [--read-only] | rm <tag>|official [-y] | gc [-y]"
+const qemuUsage = "[ls [--json]] | install [<tag>] [--file <archive>] [--use] [--unpinned] [-y] [--json] | use <tag>|official [-y] | use [<tag>|official|default] --vm <vm> [--virgl|--no-virgl] | check [<tag>|official|--default] [--read-only] | rm <tag>|official [-y] | gc [-y]"
 
 // splitArgs separates flags from positional arguments in any order.
 func splitArgs(args []string, withValue map[string]bool) (pos []string, flags map[string]string, err error) {
@@ -79,9 +80,10 @@ func CmdQEMU(args []string) int {
 		}
 		return qemuList(p, boolFlag(flags, "json"))
 	case "install":
-		if err := knownFlags(flags, "file", "use", "unpinned", "y", "yes"); err != nil || len(pos) > 1 {
+		if err := knownFlags(flags, "file", "use", "unpinned", "y", "yes", "json"); err != nil || len(pos) > 1 {
 			return usageErr(err)
 		}
+		jsonOutput = boolFlag(flags, "json")
 		tag := ""
 		if len(pos) == 1 {
 			tag = pos[0]
@@ -314,7 +316,7 @@ func dirSizeMB(dir string) int64 {
 func qemuInstall(p *paths.Paths, tag, file string, use, unpinned, yes bool) int {
 	if !yes {
 		if !stdinIsTTY() {
-			return fatalf("pvm qemu install needs -y when not run at a terminal")
+			return failErr(errors.New("pvm qemu install needs -y when not run at a terminal"))
 		}
 		what := "the QEMU build this pvm recommends"
 		if tag != "" {
@@ -329,48 +331,51 @@ func qemuInstall(p *paths.Paths, tag, file string, use, unpinned, yes bool) int 
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	tty := isTTY(os.Stdout)
-	lastPct := -1
+
+	target := tag
+	if target == "" && file != "" {
+		target = filepath.Base(file)
+	}
+	title := "Install QEMU"
+	if target != "" {
+		title += " " + target
+	}
+	renderer := NewProgressRenderer(title, jsonOutput)
+	hist := progress.NewHistory(p.StepTimes(), p.StepTimesLock())
+	tr := progress.NewTracker("qemu_install", target, qemu.InstallStepSpecs(), hist, renderer.Emit)
+
 	res, err := qemu.Install(ctx, p, qemu.InstallOptions{
 		Tag: tag, File: file, Use: use, Unpinned: unpinned,
+		Tracker: tr,
 		Log: func(s string) {
-			if tty && lastPct >= 0 {
-				fmt.Println()
-			}
-			lastPct = -1
-			fmt.Println(s)
-		},
-		Progress: func(done, total int64) {
-			if total <= 0 {
-				return
-			}
-			pct := int(done * 100 / total)
-			if tty {
-				if pct != lastPct {
-					fmt.Printf("\r  %3d%%  %d of %d MB", pct, done>>20, total>>20)
-				}
-			} else if pct/10 != lastPct/10 {
-				fmt.Printf("  %d%%\n", pct)
-			}
-			lastPct = pct
+			tr.Log(tr.ActiveStep(), s)
 		},
 	})
-	if tty && lastPct >= 0 {
-		fmt.Println()
-	}
 	if err != nil {
-		return fatalf("%v", err)
+		tr.Fail(tr.ActiveStep(), progress.ErrInfo{
+			Code:    "qemu_install_failed",
+			Message: err.Error(),
+		})
+		return 1
 	}
 	b := res.Build
-	switch {
-	case res.AlreadyInstalled && res.MadeDefault:
-		fmt.Printf("%s is already installed; it is now the default\n", b.ID)
-	case res.AlreadyInstalled:
-		fmt.Printf("%s is already installed\n", b.ID)
-	case res.MadeDefault:
-		fmt.Printf("installed %s (QEMU %s) and made it the default\n", b.ID, b.Version)
-	default:
-		fmt.Printf("installed %s (QEMU %s); to use it: pvm qemu use %s\n", b.ID, b.Version, b.ID)
+	tr.Complete("completed", map[string]any{
+		"id":                b.ID,
+		"version":           b.Version,
+		"already_installed": res.AlreadyInstalled,
+		"made_default":      res.MadeDefault,
+	})
+	if !jsonOutput {
+		switch {
+		case res.AlreadyInstalled && res.MadeDefault:
+			fmt.Printf("%s is already installed; it is now the default\n", b.ID)
+		case res.AlreadyInstalled:
+			fmt.Printf("%s is already installed\n", b.ID)
+		case res.MadeDefault:
+			fmt.Printf("installed %s (QEMU %s) and made it the default\n", b.ID, b.Version)
+		default:
+			fmt.Printf("installed %s (QEMU %s); to use it: pvm qemu use %s\n", b.ID, b.Version, b.ID)
+		}
 	}
 	return 0
 }

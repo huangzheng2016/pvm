@@ -9,10 +9,11 @@ import (
 
 // Loopback proxy addresses must be rewritten for the build VM's slirp network.
 type ProxyConfig struct {
-	HTTPProxy  string
-	HTTPSProxy string
-	AllProxy   string
-	NoProxy    string
+	HTTPProxy    string
+	HTTPSProxy   string
+	AllProxy     string
+	NoProxy      string
+	KeepLoopback bool // when true, keep 127.0.0.1 untouched (used with SSH -R reverse proxy)
 }
 
 func (p ProxyConfig) enabled() bool {
@@ -20,6 +21,9 @@ func (p ProxyConfig) enabled() bool {
 }
 
 func (p ProxyConfig) normalized() ProxyConfig {
+	if p.KeepLoopback {
+		return p
+	}
 	p.HTTPProxy = rewriteProxyURL(p.HTTPProxy)
 	p.HTTPSProxy = rewriteProxyURL(p.HTTPSProxy)
 	p.AllProxy = rewriteProxyURL(p.AllProxy)

@@ -11,7 +11,18 @@ import (
 
 	"github.com/huangzheng2016/pvm/internal/buildinfo"
 	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/progress"
 )
+
+// InstallStepSpecs returns the ordered steps of pvm qemu install.
+func InstallStepSpecs() []progress.StepSpec {
+	return []progress.StepSpec{
+		{ID: "download", Label: "Download"},
+		{ID: "verify", Label: "Attestation and checksum checks", HistoryKey: "qemu_install:verify"},
+		{ID: "unpack", Label: "Unpacking", HistoryKey: "qemu_install:unpack"},
+		{ID: "probe", Label: "Capability probe and test start", HistoryKey: "qemu_install:probe"},
+	}
+}
 
 // InstallOptions selects what pvm qemu install installs.
 type InstallOptions struct {
@@ -21,6 +32,7 @@ type InstallOptions struct {
 	Unpinned bool   // allow a tag this pvm does not pin, checked with gh
 	Progress func(done, total int64)
 	Log      func(string)
+	Tracker  *progress.Tracker
 }
 
 // InstallResult says what Install did.
@@ -110,16 +122,42 @@ func Install(ctx context.Context, p *paths.Paths, o InstallOptions) (*InstallRes
 
 	asset := fmt.Sprintf("pvm-qemu-%s-%s.tar.gz", tag, HostKey())
 	if archive == "" {
+		if o.Tracker != nil {
+			o.Tracker.Start("download", asset)
+		}
 		if err := checkFreeSpace(builds, 3*pin.Size); err != nil {
 			return nil, err
 		}
 		archive = filepath.Join(builds, ".stage-"+tag+".tar.gz")
 		url := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s", PinRepo, tag, asset)
 		logf("downloading %s", asset)
-		if err := download(ctx, url, archive, pin.Size, o.Progress); err != nil {
+		baseSet := false
+		dlProgress := func(done, total int64) {
+			if o.Progress != nil {
+				o.Progress(done, total)
+			}
+			if o.Tracker != nil && total > 0 {
+				if !baseSet {
+					baseSet = true
+					o.Tracker.SetByteBase("download", done, total, asset)
+				} else {
+					o.Tracker.UpdateBytes("download", done, total, asset)
+				}
+			}
+		}
+		if err := download(ctx, url, archive, pin.Size, dlProgress); err != nil {
 			return nil, err
 		}
+		if o.Tracker != nil {
+			o.Tracker.Done("download", asset, false)
+		}
 		defer os.Remove(archive)
+	} else if o.Tracker != nil {
+		o.Tracker.Skip("download", filepath.Base(archive))
+	}
+
+	if o.Tracker != nil {
+		o.Tracker.Start("verify", asset)
 	}
 	sha, err := fileSHA256(archive)
 	if err != nil {
@@ -132,6 +170,9 @@ func Install(ctx context.Context, p *paths.Paths, o InstallOptions) (*InstallRes
 	} else if err := verifyAttestation(archive, tag); err != nil {
 		return nil, err
 	}
+	if o.Tracker != nil {
+		o.Tracker.Done("verify", "checksum verified", true)
+	}
 
 	stage, err := os.MkdirTemp(builds, ".stage-")
 	if err != nil {
@@ -139,13 +180,30 @@ func Install(ctx context.Context, p *paths.Paths, o InstallOptions) (*InstallRes
 	}
 	defer os.RemoveAll(stage)
 	logf("verifying %s", asset)
-	if err := extractArchive(archive, stage); err != nil {
+	if o.Tracker != nil {
+		o.Tracker.Start("unpack", asset)
+	}
+	unpackBaseSet := false
+	err = extractArchiveProgress(archive, stage, func(done, total int64) {
+		if o.Tracker != nil && total > 0 {
+			if !unpackBaseSet {
+				unpackBaseSet = true
+				o.Tracker.SetByteBase("unpack", done, total, asset)
+			} else {
+				o.Tracker.UpdateBytes("unpack", done, total, asset)
+			}
+		}
+	})
+	if err != nil {
 		return nil, fmt.Errorf("extract %s: %w", asset, err)
 	}
 	tree := filepath.Join(stage, QemuArch())
 	entries, _ := os.ReadDir(stage)
 	if len(entries) != 1 || entries[0].Name() != QemuArch() {
 		return nil, fmt.Errorf("%s does not hold exactly %s/", asset, QemuArch())
+	}
+	if o.Tracker != nil {
+		o.Tracker.Detail("unpack", "verifying file checksums")
 	}
 	if _, err := VerifyTree(tree); err != nil {
 		return nil, fmt.Errorf("%s: %w", asset, err)
@@ -169,6 +227,10 @@ func Install(ctx context.Context, p *paths.Paths, o InstallOptions) (*InstallRes
 	}
 	if pinned && b.SystemSHA256 != pin.SystemSHA256 {
 		return nil, fmt.Errorf("%s: its emulator does not match this pvm's pin", asset)
+	}
+	if o.Tracker != nil {
+		o.Tracker.Done("unpack", tag, true)
+		o.Tracker.Start("probe", tag)
 	}
 	logf("checking %s", tag)
 	if err := Check(&b); err != nil {
@@ -203,6 +265,9 @@ func Install(ctx context.Context, p *paths.Paths, o InstallOptions) (*InstallRes
 	})
 	if err != nil {
 		return nil, err
+	}
+	if o.Tracker != nil {
+		o.Tracker.Done("probe", fmt.Sprintf("QEMU %s", res.Build.Version), true)
 	}
 	return res, nil
 }

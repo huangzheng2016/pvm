@@ -3,6 +3,8 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -18,6 +20,7 @@ import (
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/native"
 	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/progress"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
@@ -110,7 +113,7 @@ func parseImageBuildArgs(args []string) (imageBuildOptions, bool) {
 
 func CmdImage(args []string) int {
 	if len(args) == 0 {
-		return fatalf("usage: pvm image fetch <distro:version> | pvm image build <distro:version> [--keep-vm] | pvm image list")
+		return fatalf("usage: pvm image <fetch|build|list|rm|prune|default> [args]")
 	}
 	p, err := mustPaths()
 	if err != nil {
@@ -118,10 +121,10 @@ func CmdImage(args []string) int {
 	}
 	switch args[0] {
 	case "fetch":
-		fs := newFlagSet("image fetch", "<distro:version> [--force] [--keyring /trusted/keyring.gpg]")
+		imageArgs := scanJSONFlag(args[1:])
+		fs := newFlagSet("image fetch", "<distro:version> [--force] [--keyring /trusted/keyring.gpg] [--json]")
 		keyring := fs.String("keyring", "", "trusted distribution signing keyring; requires gpgv and signed checksums")
 		force := fs.Bool("force", false, "re-download even if a verified copy is cached")
-		imageArgs := args[1:]
 		if len(imageArgs) > 0 && !strings.HasPrefix(imageArgs[0], "-") {
 			imageArgs = append(append([]string{}, imageArgs[1:]...), imageArgs[0])
 		}
@@ -131,86 +134,94 @@ func CmdImage(args []string) int {
 		}
 		ref, err := image.Resolve(fs.Arg(0))
 		if err != nil {
-			return fatalf("%v", err)
+			return failErr(err)
 		}
 		ref.TrustedKeyring = *keyring
-		fmt.Printf("fetching %s\n  %s\n", ref.FileName(), ref.URL)
-		path, err := image.Fetch(ref, p.Images, os.Stderr, *force)
+		renderer := NewProgressRenderer("Fetch "+fs.Arg(0), jsonOutput)
+		tr := progress.NewTracker("image_fetch", fs.Arg(0), []progress.StepSpec{
+			{ID: "download", Label: "Base image download"},
+		}, nil, renderer.Emit)
+		tr.Start("download", ref.FileName())
+		baseSet := false
+		path, err := image.FetchWithProgress(ref, p.Images, io.Discard, func(done, total int64, cached bool) {
+			if cached {
+				tr.Done("download", fmt.Sprintf("cached (%d MiB)", total>>20), false)
+				return
+			}
+			if !baseSet {
+				baseSet = true
+				tr.SetByteBase("download", done, total, ref.FileName())
+				return
+			}
+			tr.UpdateBytes("download", done, total, ref.FileName())
+		}, *force)
 		if err != nil {
-			return fatalf("%v", err)
+			tr.Fail("download", progress.ErrInfo{Code: "image_fetch_failed", Message: err.Error()})
+			return 1
 		}
-		fmt.Printf("ok: %s\n", path)
+		tr.Done("download", ref.FileName(), false)
+		tr.Complete("completed", map[string]any{"image": fs.Arg(0), "path": path})
+		if !jsonOutput {
+			fmt.Printf("ok: %s\n", path)
+		}
 		return 0
 	case "build":
-		opts, ok := parseImageBuildArgs(args[1:])
+		buildArgs := scanJSONFlag(args[1:])
+		opts, ok := parseImageBuildArgs(buildArgs)
 		if !ok {
 			return 2
 		}
 		return cmdImageBuild(p, opts.spec, opts.keep, opts.fresh, opts.cpus, opts.mem, opts.disk)
 	case "default":
 		return cmdImageDefault(p, args[1:])
-	case "list":
-		rest := scanJSONFlag(args[1:])
-		if len(rest) != 0 {
-			return 2
-		}
-		imgs, err := image.List(p.Images)
-		if err != nil {
-			return fatalf("%v", err)
-		}
-		goldens, err := image.ListGolden(p.Images)
-		if err != nil {
-			return fatalf("golden catalog: %v", err)
-		}
-		if jsonOutput {
-			if imgs == nil {
-				imgs = []image.LocalImage{}
-			}
-			if goldens == nil {
-				goldens = []image.GoldenEntry{}
-			}
-			return failErr(writeJSONOut(map[string]any{"status": "completed", "data": map[string]any{"base": imgs, "golden": goldens}}))
-		}
-		if len(imgs) == 0 && len(goldens) == 0 {
-			fmt.Println("no images; run `pvm image fetch ubuntu:26.04`")
-			return 0
-		}
-		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tKIND\tSIZE")
-		for _, im := range imgs {
-			fmt.Fprintf(tw, "%s\tbase\t%d MB\n", im.Name, im.Size>>20)
-		}
-		for _, g := range goldens {
-			path := p.Images + "/golden/" + g.File
-			var size int64
-			if fi, err := os.Stat(path); err == nil {
-				size = fi.Size()
-			}
-			fmt.Fprintf(tw, "%s\tgolden\t%d MB\n", g.File, size>>20)
-		}
-		tw.Flush()
-		return 0
+	case "list", "ls":
+		return cmdImageList(p, args[1:])
+	case "rm", "del":
+		return cmdImageRm(p, args[1:])
+	case "prune":
+		return cmdImagePrune(p, args[1:])
 	}
 	return fatalf("unknown image subcommand %q", args[0])
 }
 
 func cmdImageBuild(p *paths.Paths, spec string, keep, fresh bool, cpus, mem, disk int) int {
+	ref, err := image.Resolve(spec)
+	if err != nil {
+		return failErr(err)
+	}
 	tc, err := resolveQEMU(p)
 	if err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	accel := qemu.Detect(tc, runtime.GOOS)
 	warnTCGAccel(accel)
+
+	renderer := NewProgressRenderer("Bake "+spec, jsonOutput)
+	hist := progress.NewHistory(p.StepTimes(), p.StepTimesLock())
+	tr := progress.NewTracker("bake", spec, image.BakeStepSpecs(ref.Distro), hist, renderer.Emit)
+
 	entry, err := image.Bake(&image.BakeOptions{
 		Spec: spec, P: p, TC: tc, Accel: accel,
-		Out:    os.Stderr,
+		Out: os.Stderr, FetchBase: true, Tracker: tr,
 		KeepVM: keep, Fresh: fresh, BuildCPUs: cpus, BuildMem: mem, BuildDisk: disk,
 		Proxy: image.ProxyConfigFromEnv(),
 	})
 	if err != nil {
-		return fatalf("image build: %v", err)
+		tr.Fail(tr.ActiveStep(), progress.ErrInfo{
+			Code:       "bake_failed",
+			Message:    err.Error(),
+			NextAction: "pvm image build " + spec,
+			Retryable:  true,
+		})
+		if !jsonOutput {
+			fmt.Fprintf(os.Stderr, "run again (resumes build VM): pvm image build %s\n", spec)
+		}
+		return 1
 	}
-	fmt.Printf("built golden %s v%d (%s)\n", spec, entry.Version, entry.File)
+	tr.Complete("completed", map[string]any{"image": spec, "version": entry.Version, "file": entry.File})
+	if !jsonOutput {
+		fmt.Printf("built golden %s v%d (%s)\n", spec, entry.Version, entry.File)
+	}
 	return 0
 }
 
@@ -240,8 +251,100 @@ func resolveImageSpec(image, distro, version string) (string, error) {
 	return image, nil
 }
 
+func createStepSpecs(noStart bool) []progress.StepSpec {
+	specs := []progress.StepSpec{
+		{ID: "image", Label: "Image"},
+		{ID: "disk", Label: "Disk", HistoryKey: "create:disk"},
+	}
+	if !noStart {
+		specs = append(specs,
+			progress.StepSpec{ID: "gateway", Label: "Gateway and route", HistoryKey: "create:gateway"},
+			progress.StepSpec{ID: "boot", Label: "Boot and cloud-init", HistoryKey: "create:boot"},
+			progress.StepSpec{ID: "agent", Label: "Guest agent", HistoryKey: "create:agent"},
+			progress.StepSpec{ID: "ready", Label: "Ready"},
+		)
+	}
+	return specs
+}
+
+func formatCreateRetryCmd(name, spec, user string, cpus, mem, disk int, noStart, noWait, bare bool, tz, locale, gitEmail, gitName, share string, smbiosSpoof bool, qemuBuild string, virgl bool) string {
+	parts := []string{"pvm", "create", "--name", name, "--image", spec, "--user", user}
+	if cpus > 0 {
+		parts = append(parts, "--cpus", strconv.Itoa(cpus))
+	}
+	if mem > 0 {
+		parts = append(parts, "--mem", strconv.Itoa(mem))
+	}
+	if disk > 0 {
+		parts = append(parts, "--disk", strconv.Itoa(disk))
+	}
+	if noStart {
+		parts = append(parts, "--no-start")
+	}
+	if noWait {
+		parts = append(parts, "--no-wait")
+	}
+	if bare {
+		parts = append(parts, "--base")
+	}
+	if tz != "" {
+		parts = append(parts, "--tz", tz)
+	}
+	if locale != "" {
+		parts = append(parts, "--locale", locale)
+	}
+	if gitEmail != "" {
+		parts = append(parts, "--git-email", gitEmail)
+	}
+	if gitName != "" {
+		parts = append(parts, "--git-name", gitName)
+	}
+	if share != "" && share != "private" {
+		parts = append(parts, "--share", share)
+	}
+	if smbiosSpoof {
+		parts = append(parts, "--smbios-spoof")
+	}
+	if qemuBuild != "" {
+		parts = append(parts, "--qemu", qemuBuild)
+	}
+	if virgl {
+		parts = append(parts, "--virgl")
+	}
+	for i, a := range parts {
+		if strings.ContainsAny(a, " \t") {
+			parts[i] = strconv.Quote(a)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func printCreateRecoveryHint(w io.Writer, name, retryCmd, code, recovery string, vmCreated bool, inBake bool) {
+	if !vmCreated {
+		if code == "already_exists" {
+			fmt.Fprintf(w, "vm %s already exists; inspect with: pvm list\n", name)
+			return
+		}
+		if inBake {
+			fmt.Fprintf(w, "run again (resumes build VM): %s\n", retryCmd)
+		} else {
+			fmt.Fprintf(w, "run again: %s\n", retryCmd)
+		}
+		return
+	}
+	switch recovery {
+	case "recreate":
+		fmt.Fprintf(w, "vm %s exists; delete and create again:\n  pvm rm %s -y\n  %s\n", name, name, retryCmd)
+	case "start":
+		fmt.Fprintf(w, "vm %s exists; run again:\n  pvm start %s\nor delete and create again:\n  pvm rm %s -y\n  %s\n", name, name, name, retryCmd)
+	default:
+		fmt.Fprintf(w, "vm %s exists; start again:\n  pvm stop %s\n  pvm start %s\nor delete and create again:\n  pvm rm %s -y\n  %s\n", name, name, name, name, retryCmd)
+	}
+}
+
 func CmdCreate(args []string) int {
-	fs := newFlagSet("create", "--image ubuntu:26.04 | --distro ubuntu --version 26.04 --name dev1 [--user U] [--cpus 2] [--mem 4096] [--disk 20] [--qemu <tag>|official] [--virgl] [--no-start]")
+	args = scanJSONFlag(args)
+	fs := newFlagSet("create", "--image ubuntu:26.04 | --distro ubuntu --version 26.04 --name dev1 [--user U] [--cpus 2] [--mem 4096] [--disk 20] [--qemu <tag>|official] [--virgl] [--no-start] [--json]")
 	imageSpec := fs.String("image", "", "image spec, e.g. ubuntu:26.04 or debian:13")
 	distro := fs.String("distro", "", "distro alias for --image (e.g. debian)")
 	version := fs.String("version", "", "version alias for --image (e.g. 13)")
@@ -273,81 +376,179 @@ func CmdCreate(args []string) int {
 	}
 	spec, err := resolveImageSpec(*imageSpec, *distro, *version)
 	if err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	if *share != "private" && *share != "global" && *share != "none" {
-		return fatalf("--share must be private, global, or none")
+		return failErr(errors.New("--share must be private, global, or none"))
 	}
 	if *name == "" {
 		fs.Usage()
 		return 2
 	}
 	if err := vm.ValidateName(*name); err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	if *user == "" {
 		if !stdinIsTTY() {
-			return fatalf("--user is required when stdin is not interactive")
+			return failErr(errors.New("--user is required when stdin is not interactive"))
 		}
 		*user = promptUsername()
 	}
 
 	p, err := mustPaths()
 	if err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	if spec == "" {
 		spec, err = resolveDefaultImage(p)
 		if err != nil {
-			return fatalf("%v", err)
+			return failErr(err)
 		}
 	}
+	retryCmd := formatCreateRetryCmd(*name, spec, *user, *cpus, *mem, *disk, *noStart, *noWait, *bare, *tz, *locale, *gitEmail, *gitName, *share, *smbiosSpoof, *qemuBuild, *virgl)
+	renderer := NewProgressRenderer("Create "+*name, jsonOutput)
+	hist := progress.NewHistory(p.StepTimes(), p.StepTimesLock())
+	tr := progress.NewTracker("create", *name, createStepSpecs(*noStart), hist, renderer.Emit)
+
+	failCreate := func(stepID, code, msg, recovery string, vmCreated bool) int {
+		next := retryCmd
+		if vmCreated {
+			if recovery == "recreate" {
+				next = fmt.Sprintf("pvm rm %s -y", *name)
+			} else if recovery == "start" {
+				next = fmt.Sprintf("pvm start %s", *name)
+			} else {
+				next = fmt.Sprintf("pvm stop %s", *name)
+			}
+		} else if code == "already_exists" {
+			next = "pvm list"
+		}
+		tr.Fail(stepID, progress.ErrInfo{
+			Code:       code,
+			Message:    msg,
+			FailedStep: stepID,
+			VMCreated:  progress.BoolPtr(vmCreated),
+			Recovery:   recovery,
+			NextAction: next,
+			Retryable:  !vmCreated && code != "already_exists",
+		})
+		if !jsonOutput {
+			printCreateRecoveryHint(os.Stderr, *name, retryCmd, code, recovery, vmCreated, strings.HasPrefix(stepID, "image/"))
+		}
+		return 1
+	}
+
+	// Pre-validate before potentially spending minutes downloading or baking an image.
+	if _, err := os.Lstat(p.VMDir(*name)); err == nil {
+		return failCreate("image", "already_exists", fmt.Sprintf("vm %q already exists", *name), "", false)
+	}
+	if *tz != "" {
+		if err := vm.ValidateTZ(*tz); err != nil {
+			return failCreate("image", "invalid_input", err.Error(), "", false)
+		}
+	}
+	if *locale != "" {
+		if _, err := vm.NormalizeLocale(*locale); err != nil {
+			return failCreate("image", "invalid_input", err.Error(), "", false)
+		}
+	}
+	if err := vm.ValidateSpec(&vm.Spec{User: *user, GitEmail: *gitEmail, GitName: *gitName}, nil); err != nil {
+		return failCreate("image", "invalid_input", err.Error(), "", false)
+	}
+	ref, err := image.Resolve(spec)
+	if err != nil {
+		return failCreate("image", "invalid_input", err.Error(), "", false)
+	}
+
 	supports9p := true
 	if runtime.GOOS == "windows" || *qemuBuild != "" || *virgl {
 		tc, err := resolveQEMUBuild(p, *qemuBuild)
 		if err != nil {
-			return fatalf("%v", err)
+			return failCreate("image", "qemu_unavailable", err.Error(), "", false)
 		}
 		supports9p = tc.SupportsVirtio9p()
 		if *virgl && !tc.HasVirgl() {
-			return fatalf("--virgl: %s has no virgl GPU validated by this pvm; see pvm qemu ls", tc.Build.Label())
+			return failCreate("image", "state_conflict", fmt.Sprintf("--virgl: %s has no virgl GPU validated by this pvm; see pvm qemu ls", tc.Build.Label()), "", false)
 		}
 	}
 	shareMode, warning, err := nativeShareMode(*share, shareFlagExplicit(args), supports9p, runtime.GOOS)
 	if err != nil {
-		return fatalf("%v", err)
+		return failCreate("image", "invalid_input", err.Error(), "", false)
 	}
 	if warning != "" {
-		fmt.Fprintln(os.Stderr, "warning: "+warning)
+		tr.Log("image", "warning: "+warning)
+		if !jsonOutput {
+			fmt.Fprintln(os.Stderr, "warning: "+warning)
+		}
 	}
 	*share = shareMode
+
+	tr.Start("image", spec)
 	imgDistro, imgVersion, _ := strings.Cut(spec, ":")
 	var golden *image.GoldenEntry
 	if !*bare && imgDistro != "" {
 		golden, err = image.LatestGolden(p.Images, imgDistro, imgVersion)
 		if err != nil {
-			return fatalf("golden catalog: %v", err)
+			return failCreate("image", "image_error", "golden catalog: "+err.Error(), "", false)
 		}
 	}
-	if !*bare && imgDistro != "" && golden == nil {
+	switch {
+	case *bare:
 		stem := strings.ReplaceAll(spec, ":", "-") + "-" + native.Arch + ".qcow2"
-		if _, err := os.Stat(p.Images + "/" + stem); err != nil {
-			ref, err := image.Resolve(spec)
-			if err != nil {
-				return fatalf("%v", err)
+		if fi, err := os.Stat(p.Images + "/" + stem); err == nil {
+			tr.Done("image", fmt.Sprintf("cached base (%d MiB)", fi.Size()>>20), false)
+		} else {
+			baseSet := false
+			if _, err := image.FetchWithProgress(ref, p.Images, io.Discard, func(done, total int64, cached bool) {
+				if cached {
+					tr.Done("image", fmt.Sprintf("cached base (%d MiB)", total>>20), false)
+					return
+				}
+				if !baseSet {
+					baseSet = true
+					tr.SetByteBase("image", done, total, ref.FileName())
+					return
+				}
+				tr.UpdateBytes("image", done, total, ref.FileName())
+			}); err != nil {
+				return failCreate("image", "image_fetch_failed", "fetch base image: "+err.Error(), "", false)
 			}
-			if _, err := image.Fetch(ref, p.Images, os.Stderr); err != nil {
-				return fatalf("fetch base image: %v", err)
+			tr.Done("image", "downloaded "+ref.FileName(), false)
+		}
+	case golden != nil:
+		detail := fmt.Sprintf("cached %s golden v%d", spec, golden.Version)
+		if fi, err := os.Stat(p.Images + "/golden/" + golden.File); err == nil {
+			detail = fmt.Sprintf("cached %s golden v%d (%.1f GB)", spec, golden.Version, float64(fi.Size())/1e9)
+		}
+		tr.Done("image", detail, false)
+	default:
+		tc, err := resolveQEMU(p)
+		if err != nil {
+			return failCreate("image", "qemu_unavailable", err.Error(), "", false)
+		}
+		accel := qemu.Detect(tc, runtime.GOOS)
+		warnTCGAccel(accel)
+		tr.Detail("image", "baking "+spec+" (one-time)")
+		tr.SetNested("image", image.BakeStepSpecs(ref.Distro))
+		entry, err := image.Bake(&image.BakeOptions{
+			Spec: spec, P: p, TC: tc, Accel: accel,
+			Out: os.Stderr, FetchBase: true, Tracker: tr, StepPrefix: "image",
+			BuildCPUs: 4, BuildMem: 6144, BuildDisk: 25,
+			Proxy: image.ProxyConfigFromEnv(),
+		})
+		if err != nil {
+			failedStep := tr.ActiveStep()
+			if failedStep == "" {
+				failedStep = "image"
 			}
+			return failCreate(failedStep, "bake_failed", "golden bake failed: "+err.Error(), "", false)
 		}
-		fmt.Printf("no golden image for %s yet; baking one now (one-time)...\n", spec)
-		if rc := cmdImageBuild(p, spec, false, false, 4, 6144, 25); rc != 0 {
-			return fatalf("golden bake failed; retry, or use --base to create from the plain base image")
-		}
+		tr.Done("image", fmt.Sprintf("baked %s golden v%d", spec, entry.Version), false)
 	}
+
 	c, err := ensureDaemon(p)
 	if err != nil {
-		return fatalf("%v", err)
+		return failCreate("disk", "daemon_unavailable", err.Error(), "", false)
 	}
 	warnTCG(c)
 	body := map[string]any{
@@ -379,73 +580,100 @@ func CmdCreate(args []string) int {
 	if *virgl {
 		body["virgl"] = true
 	}
-	var out vmInfoView
-	if err := describeImage(spec, p, *bare); err != nil {
-		return fatalf("image: %v", err)
-	}
-	start := time.Now()
-	if err := c.Post("/v1/vms", body, &out); err != nil {
-		return fatalf("create: %v", err)
-	}
-	pw := progressWriter()
-	fmt.Fprintf(pw, "[2/5] disk+seed: overlay + cloud-init (done in %.1fs)\n", time.Since(start).Seconds())
-	fmt.Fprintf(pw, "[3/5] cluster: ip=%s via gateway\n", out.Spec.IP)
-	fmt.Fprintf(pw, "created %s (user=%s ip=%s)\n", out.Spec.Name, out.Spec.User, out.Spec.IP)
-	if *noStart {
-		if jsonOutput {
-			return failErr(writeJSONOut(map[string]any{"status": "completed", "data": out}))
-		}
-		fmt.Println("not started (--no-start)")
-		return 0
-	}
-	fmt.Fprintln(pw, "[4/5] boot: qemu started; waiting for provisioning and agent")
-	if *noWait {
-		if jsonOutput {
-			return failErr(writeJSONOut(map[string]any{"status": "accepted", "data": map[string]any{"vm": *name, "next_action": "pvm job ls --vm " + *name}}))
-		}
-		fmt.Printf("provisioning in background; watch: pvm logs %s --follow\n", *name)
-		return 0
-	}
-	fmt.Fprintln(pw, "[5/5] provision: following (ctrl-c to detach; vm keeps provisioning)")
-	if rc := followProvision(c, *name, provisionFollowTimeout); rc != 0 {
-		return rc
-	}
-	if jsonOutput {
-		return failErr(writeJSONOut(map[string]any{"status": "completed", "data": map[string]any{"vm": *name, "ready": true, "ip": out.Spec.IP}}))
-	}
-	fmt.Printf("ready in %.0fs; ssh: pvm ssh %s\n", time.Since(start).Seconds(), *name)
-	return 0
-}
 
-func describeImage(spec string, p *paths.Paths, bare bool) error {
-	kind := "base"
-	file := ""
-	var size int64
-	distro, version, ok := strings.Cut(spec, ":")
-	if ok && !bare {
-		g, err := image.LatestGolden(p.Images, distro, version)
-		if err != nil {
-			return err
+	start := time.Now()
+	endpoint := "/v1/vms?events=1"
+	if *noWait {
+		endpoint += "&wait=0"
+	}
+	resp, err := c.PostStream(endpoint, body)
+	if err != nil {
+		vmCreated := false
+		code := "create_failed"
+		recovery := ""
+		var ae *daemon.APIError
+		if errors.As(err, &ae) {
+			if ae.VMCreated != nil {
+				vmCreated = *ae.VMCreated
+			}
+			if ae.Code != "" {
+				code = ae.Code
+			}
+			recovery = ae.Recovery
 		}
-		if g != nil {
-			kind = fmt.Sprintf("golden v%d", g.Version)
-			file = g.File
-			if fi, err := os.Stat(p.Images + "/golden/" + g.File); err == nil {
-				size = fi.Size()
+		return failCreate("disk", code, err.Error(), recovery, vmCreated)
+	}
+	defer resp.Body.Close()
+
+	dec := json.NewDecoder(resp.Body)
+	var finalEv *progress.Event
+	for {
+		var ev progress.Event
+		if err := dec.Decode(&ev); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			// Check daemon to determine whether VM exists if stream broke mid-way.
+			var checkInfo vmInfoView
+			vmCreated := c.Get("/v1/vms/"+*name, &checkInfo) == nil
+			return failCreate(tr.ActiveStep(), "stream_error", err.Error(), "restart", vmCreated)
+		}
+		switch ev.Type {
+		case progress.EventProgress:
+			if ev.JobID != "" {
+				tr.SetJobID(ev.JobID)
+			}
+			tr.MergeSteps(ev.Steps, ev.StepID)
+		case progress.EventLog:
+			tr.Log(ev.StepID, ev.Line)
+		case progress.EventError:
+			if len(ev.Steps) > 0 {
+				tr.MergeSteps(ev.Steps, ev.StepID)
+			}
+			vmCreated := false
+			code := "create_failed"
+			msg := "create failed"
+			recovery := ""
+			stepID := ev.StepID
+			if ev.Error != nil {
+				if ev.Error.VMCreated != nil {
+					vmCreated = *ev.Error.VMCreated
+				}
+				if ev.Error.Code != "" {
+					code = ev.Error.Code
+				}
+				if ev.Error.Message != "" {
+					msg = ev.Error.Message
+				}
+				recovery = ev.Error.Recovery
+				if ev.Error.FailedStep != "" {
+					stepID = ev.Error.FailedStep
+				}
+			}
+			return failCreate(stepID, code, msg, recovery, vmCreated)
+		case progress.EventResult:
+			if len(ev.Steps) > 0 {
+				tr.MergeSteps(ev.Steps, ev.StepID)
+			}
+			cp := ev
+			finalEv = &cp
+		}
+	}
+
+	if finalEv != nil {
+		tr.Complete(finalEv.Status, finalEv.Data)
+		if !jsonOutput {
+			if *noStart {
+				fmt.Printf("created %s (not started, --no-start)\n", *name)
+			} else if *noWait {
+				fmt.Printf("created %s; provisioning in background (watch: pvm logs %s --follow)\n", *name, *name)
+			} else {
+				fmt.Printf("ready in %.0fs; ssh: pvm ssh %s\n", time.Since(start).Seconds(), *name)
 			}
 		}
+		return 0
 	}
-	if file == "" {
-		stem := strings.ReplaceAll(spec, ":", "-") + "-" + native.Arch + ".qcow2"
-		file = stem
-		if fi, err := os.Stat(p.Images + "/" + stem); err == nil {
-			size = fi.Size()
-		} else {
-			return fmt.Errorf("image missing; run `pvm image fetch %s`", spec)
-		}
-	}
-	fmt.Printf("[1/5] image: %s (%s, %.1fG)\n", spec, kind, float64(size)/1e9)
-	return nil
+	return failCreate(tr.ActiveStep(), "create_failed", "daemon closed create stream without result", "restart", c.Get("/v1/vms/"+*name, &vmInfoView{}) == nil)
 }
 
 func promptUsername() string {
@@ -597,7 +825,8 @@ func cmdVMSimple(args []string, action string) int {
 }
 
 func CmdStart(args []string) int {
-	fs := newFlagSet("start", "[<vm>] [--no-wait]")
+	args = scanJSONFlag(args)
+	fs := newFlagSet("start", "[<vm>] [--no-wait] [--json]")
 	noWait := fs.Bool("no-wait", false, "return after QEMU starts instead of waiting for provisioning")
 	name := ""
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -618,24 +847,48 @@ func CmdStart(args []string) int {
 	}
 	p, err := mustPaths()
 	if err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	c, err := ensureDaemon(p)
 	if err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	if name, _, _, err = resolveVM(c, p, name); err != nil {
-		return fatalf("%v", err)
+		return failErr(err)
 	}
 	warnTCG(c)
-	if err := c.Post(fmt.Sprintf("/v1/vms/%s/start", name), nil, nil); err != nil {
-		return fatalf("%v", err)
-	}
-	fmt.Printf("start %s\n", name)
+	endpoint := fmt.Sprintf("/v1/vms/%s/start?events=1", name)
 	if *noWait {
-		return 0
+		endpoint += "&wait=0"
 	}
-	return followProvision(c, name, provisionFollowTimeout)
+	resp, err := c.PostStream(endpoint, nil)
+	if err != nil {
+		return failErr(err)
+	}
+	defer resp.Body.Close()
+	renderer := NewProgressRenderer("Start "+name, jsonOutput)
+	dec := json.NewDecoder(resp.Body)
+	var failed bool
+	for {
+		var ev progress.Event
+		if err := dec.Decode(&ev); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return failErr(err)
+		}
+		renderer.Emit(ev)
+		if ev.Type == progress.EventError {
+			failed = true
+		}
+	}
+	if failed {
+		return 1
+	}
+	if !jsonOutput {
+		fmt.Printf("start %s\n", name)
+	}
+	return 0
 }
 
 func CmdStop(args []string) int { return cmdVMSimple(args, "stop") }
@@ -751,7 +1004,11 @@ func CmdRm(args []string) int {
 		return fatalf("%v", err)
 	}
 	fmt.Printf("removed %s\n", name)
-	ClearDefaultVMIfRemoved(p, name)
+	if cleared, err := ClearDefaultVMIfRemoved(p, name); err != nil {
+		return fatalf("%s was the default vm and the setting could not be cleared: %v\nclear it with `pvm default --clear`", name, err)
+	} else if cleared {
+		fmt.Printf("%s was the default vm; the setting is cleared\n", name)
+	}
 	return 0
 }
 

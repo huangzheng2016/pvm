@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -9,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/huangzheng2016/pvm/internal/progress"
 )
 
 func TestVMStatusPersistsAcrossServerRestart(t *testing.T) {
@@ -92,5 +95,53 @@ func TestAPIErrorClassification(t *testing.T) {
 		if ae.Code != tc.want || ae.Message == "" {
 			t.Errorf("classifyError(%d, %v) = %+v, want code %s", tc.code, tc.err, ae, tc.want)
 		}
+	}
+}
+
+func TestJobEventsStreamAndCreateVMCreatedAnswer(t *testing.T) {
+	s, spec, _ := newMountTestServer(t)
+	j := s.startJob("create", spec.Name)
+	tr := progress.NewTracker("create", spec.Name, provisionStepSpecs(true), nil, func(ev progress.Event) {
+		s.publishJobEvent(j.ID, ev)
+	})
+	tr.SetJobID(j.ID)
+	tr.Start("disk", "overlay")
+	tr.Done("disk", "done", false)
+	tr.Complete("completed", map[string]any{"vm": spec.Name})
+	s.finishJob(j.ID, nil)
+
+	req := httptest.NewRequest("GET", "/v1/jobs/"+j.ID+"/events", nil)
+	req.SetPathValue("id", j.ID)
+	rr := httptest.NewRecorder()
+	s.handler().ServeHTTP(rr, req)
+	if rr.Code != 200 || rr.Header().Get("Content-Type") != "application/x-ndjson" {
+		t.Fatalf("events: code=%d ct=%q body=%s", rr.Code, rr.Header().Get("Content-Type"), rr.Body.String())
+	}
+	var evs []progress.Event
+	sc := bufio.NewScanner(rr.Body)
+	for sc.Scan() {
+		var ev progress.Event
+		if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+			t.Fatal(err)
+		}
+		evs = append(evs, ev)
+	}
+	if len(evs) < 3 || evs[len(evs)-1].Type != progress.EventResult || evs[len(evs)-1].Status != "completed" {
+		t.Fatalf("unexpected events: %+v", evs)
+	}
+
+	// Create failure before VM exists must explicitly report vm_created: false.
+	creq := httptest.NewRequest("POST", "/v1/vms", strings.NewReader(`{"name":"newvm","image":"ubuntu:26.04","cpus":999}`))
+	crr := httptest.NewRecorder()
+	s.handler().ServeHTTP(crr, creq)
+	if crr.Code != 400 {
+		t.Fatalf("create invalid cpus: code=%d body=%s", crr.Code, crr.Body.String())
+	}
+	var ae APIError
+	if err := json.Unmarshal(crr.Body.Bytes(), &ae); err != nil {
+		t.Fatal(err)
+	}
+	if ae.VMCreated == nil || *ae.VMCreated {
+		t.Fatalf("expected vm_created=false on pre-create error, got %+v", ae)
 	}
 }

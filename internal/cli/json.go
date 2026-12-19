@@ -21,6 +21,7 @@ func jsonFlag(fs *flag.FlagSet) {
 // scanJSONFlag strips --json before `--` for commands that parse positionals
 // by hand, leaving guest-bound arguments after `--` untouched.
 func scanJSONFlag(args []string) []string {
+	jsonOutput = false
 	out := make([]string, 0, len(args))
 	for i, a := range args {
 		if a == "--" {

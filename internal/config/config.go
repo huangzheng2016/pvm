@@ -11,12 +11,14 @@ import (
 
 	"github.com/huangzheng2016/pvm/internal/fsutil"
 	"github.com/huangzheng2016/pvm/internal/native"
+	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
 type Config struct {
 	Defaults    Defaults `yaml:"defaults"`
 	UpdateCheck bool     `yaml:"update_check"`
 	Backend     string   `yaml:"backend,omitempty"` // auto | native | wsl (Windows host mode)
+	DefaultVM   string   `yaml:"default_vm,omitempty"`
 	// PerfVM is the global switch for the PerfVM CPU profile under WHPX:
 	// auto (the default) gives it to every VM on a build validated for
 	// it, off reverts every VM to the safe profile at its next start.
@@ -90,7 +92,23 @@ func parse(data []byte) (*Config, error) {
 	default:
 		return nil, fmt.Errorf("invalid power %q (want auto or off)", cfg.Power)
 	}
+	if cfg.DefaultVM != "" {
+		if err := vm.ValidateName(cfg.DefaultVM); err != nil {
+			return nil, fmt.Errorf("default_vm: %w", err)
+		}
+	}
 	return cfg, nil
+}
+
+// SetDefaultVM stores name as default_vm, or removes the key when name is
+// empty.
+func SetDefaultVM(path, name string) error {
+	if name != "" {
+		if err := vm.ValidateName(name); err != nil {
+			return err
+		}
+	}
+	return setKey(path, "default_vm", name, func(c *Config) *string { return &c.DefaultVM })
 }
 
 // SetPower stores power (auto or off), or removes the key when mode is

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/huangzheng2016/pvm/internal/progress"
 	"gopkg.in/yaml.v3"
 )
 
@@ -60,6 +61,40 @@ func Get(id string) (App, bool) {
 		}
 	}
 	return App{}, false
+}
+
+// Steps returns the ordered install steps of catalog app id.
+func Steps(id string) []progress.StepSpec {
+	p := "app_install:" + id + ":"
+	switch id {
+	case "claude-code":
+		return []progress.StepSpec{
+			{ID: "repository", Label: "APT repository", HistoryKey: p + "repository"},
+			{ID: "download", Label: "Download packages", HistoryKey: p + "download"},
+			{ID: "install", Label: "Install Claude Code", HistoryKey: p + "install"},
+		}
+	case "claude-desktop":
+		return []progress.StepSpec{
+			{ID: "repository", Label: "APT repository", HistoryKey: p + "repository"},
+			{ID: "download", Label: "Download packages", HistoryKey: p + "download"},
+			{ID: "install", Label: "Install Claude Desktop", HistoryKey: p + "install"},
+		}
+	case "codex":
+		return []progress.StepSpec{
+			{ID: "download", Label: "Download installer", HistoryKey: p + "download"},
+			{ID: "install", Label: "Install Codex CLI", HistoryKey: p + "install"},
+		}
+	case "firefox":
+		return []progress.StepSpec{
+			{ID: "repository", Label: "Package repository", HistoryKey: p + "repository"},
+			{ID: "download", Label: "Download Firefox", HistoryKey: p + "download"},
+			{ID: "install", Label: "Install and connect plugs", HistoryKey: p + "install"},
+		}
+	default:
+		return []progress.StepSpec{
+			{ID: "install", Label: "Install " + id, HistoryKey: p + "install"},
+		}
+	}
 }
 
 // load reads every app folder of fsys; prologue.sh goes before each script.

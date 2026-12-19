@@ -173,14 +173,29 @@ func checkDeclares(d map[string]bool) error {
 }
 
 // DeclaresFor returns the capabilities this pvm declares for a build on
-// this host: a pinned project build's, or a validated official version's.
+// this host: a pinned project build's (build-level merged with host-specific
+// overrides), or a validated official version's.
 func (p *Pins) DeclaresFor(b BuildIdentity) map[string]bool {
 	if b.Source == SourceProject {
 		pb := p.Builds[b.ID]
-		if d, ok := pb.HostDeclares[HostKey()]; ok {
-			return d
+		hd := pb.HostDeclares[HostKey()]
+		if len(hd) == 0 {
+			return pb.Declares
 		}
-		return pb.Declares
+		merged := make(map[string]bool, len(pb.Declares)+len(hd))
+		for k, v := range pb.Declares {
+			if v {
+				merged[k] = true
+			}
+		}
+		for k, v := range hd {
+			if v {
+				merged[k] = true
+			} else {
+				delete(merged, k)
+			}
+		}
+		return merged
 	}
 	for _, o := range p.OfficialValidated {
 		if o.Host == HostKey() && o.Channel == b.Channel && o.Version == b.Version {

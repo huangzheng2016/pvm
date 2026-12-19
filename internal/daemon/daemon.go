@@ -33,6 +33,7 @@ import (
 	"github.com/huangzheng2016/pvm/internal/keepawake"
 	"github.com/huangzheng2016/pvm/internal/native"
 	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/progress"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
@@ -110,10 +111,12 @@ type Server struct {
 	clusterMu     sync.Mutex // guards clusterStatus
 	clusterStatus map[int]*ClusterStatus
 
-	jobsMu   sync.Mutex // guards jobs, vmJob, jobOrder
-	jobs     map[string]*Job
-	vmJob    map[string]string
-	jobOrder []string
+	jobsMu       sync.Mutex // guards jobs, vmJob, jobOrder
+	jobs         map[string]*Job
+	vmJob        map[string]string
+	jobOrder     []string
+	stepHistOnce sync.Once
+	stepHist     *progress.History
 
 	preserveDesiredOnShutdown atomic.Bool
 
@@ -148,6 +151,8 @@ type vmInfo struct {
 	Stage             *lastStage   `json:"stage,omitempty"`
 	ProvisionState    string       `json:"provision_state,omitempty"`
 	LastError         string       `json:"last_error,omitempty"`
+	Recovery          string       `json:"recovery,omitempty"`
+	VMCreated         bool         `json:"vm_created,omitempty"`
 	JobID             string       `json:"job_id,omitempty"`
 	Stages            []StageEvent `json:"stages,omitempty"`
 	// RunningQEMU is the build a running VM's qemu was started with; it
@@ -418,6 +423,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /v1/diag/gateway/{id}", s.handleGatewayDiag)
 	mux.HandleFunc("GET /v1/jobs", s.handleJobList)
 	mux.HandleFunc("GET /v1/jobs/{id}", s.handleJobGet)
+	mux.HandleFunc("GET /v1/jobs/{id}/events", s.handleJobEvents)
 	mux.HandleFunc("GET /v1/dns", s.handleDNSList)
 	mux.HandleFunc("GET /v1/workspaces/{id}/mount", s.handleWorkspaceMountGet)
 	mux.HandleFunc("POST /v1/workspaces/{id}/mount", s.handleWorkspaceMountStart)
@@ -558,6 +564,23 @@ func (s *Server) buildVMInfo(sp *vm.Spec) (vmInfo, error) {
 		}
 		info.Stage = &lastStage{Stage: events[n-1].Stage, Detail: events[n-1].Detail, Since: since}
 	}
+	if sp.Role != "gateway" {
+		st := s.getVMStatus(sp.Name)
+		if info.Running && !info.Ready && st.CurrentJob != "" {
+			if job, ok := s.getJob(st.CurrentJob); ok && job.Status == JobRunning {
+				info.JobID = job.ID
+			}
+		}
+		if !info.Ready && st.ProvisionState == ProvisionFailed {
+			if !info.Running && st.Recovery != "recreate" {
+				info.Recovery = "start"
+			} else if st.Recovery != "" {
+				info.Recovery = st.Recovery
+			} else {
+				info.Recovery = "restart"
+			}
+		}
+	}
 	return info, nil
 }
 
@@ -629,32 +652,65 @@ type createRequest struct {
 	Virgl bool `json:"virgl,omitempty"`
 }
 
+func (s *Server) writeCreateErr(w http.ResponseWriter, code int, vmName string, forceNotCreated bool, err error) {
+	ae := classifyError(code, err)
+	created := false
+	if !forceNotCreated && vmName != "" && s.P != nil {
+		if _, statErr := os.Lstat(s.P.VMDir(vmName)); statErr == nil {
+			created = true
+		}
+	}
+	ae.VMCreated = &created
+	writeJSON(w, code, ae)
+}
+
+func provisionStepSpecs(withDisk bool) []progress.StepSpec {
+	var specs []progress.StepSpec
+	if withDisk {
+		specs = append(specs, progress.StepSpec{ID: "disk", Label: "Disk", HistoryKey: "create:disk"})
+	}
+	specs = append(specs,
+		progress.StepSpec{ID: "gateway", Label: "Gateway and route", HistoryKey: "create:gateway"},
+		progress.StepSpec{ID: "boot", Label: "Boot and cloud-init", HistoryKey: "create:boot"},
+		progress.StepSpec{ID: "agent", Label: "Guest agent", HistoryKey: "create:agent"},
+		progress.StepSpec{ID: "ready", Label: "Ready"},
+	)
+	return specs
+}
+
 func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	var req createRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err)
+		s.writeCreateErr(w, 400, "", true, err)
 		return
 	}
 	if err := vm.ValidateName(req.Name); err != nil {
-		writeErr(w, 400, err)
+		s.writeCreateErr(w, 400, "", true, err)
 		return
 	}
 	lock := qemu.LockVM(req.Name)
 	lock.Lock()
-	defer lock.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			lock.Unlock()
+		}
+	}
+	defer unlock()
 
 	if _, err := os.Lstat(s.P.VMDir(req.Name)); err == nil {
-		writeErr(w, 409, fmt.Errorf("vm %q already exists", req.Name))
+		s.writeCreateErr(w, 409, req.Name, true, fmt.Errorf("vm %q already exists", req.Name))
 		return
 	} else if !errors.Is(err, os.ErrNotExist) {
-		writeErr(w, 500, fmt.Errorf("inspect target VM directory: %w", err))
+		s.writeCreateErr(w, 500, req.Name, true, fmt.Errorf("inspect target VM directory: %w", err))
 		return
 	}
 	if req.ShareMode == "" {
 		req.ShareMode = vm.SharePrivate
 	}
 	if req.ShareMode != vm.SharePrivate && req.ShareMode != vm.ShareGlobal && req.ShareMode != vm.ShareNone {
-		writeErr(w, 400, fmt.Errorf("share_mode must be private, global or none"))
+		s.writeCreateErr(w, 400, req.Name, true, fmt.Errorf("share_mode must be private, global or none"))
 		return
 	}
 	s.resetStages(req.Name)
@@ -671,61 +727,61 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		req.User = "pvm"
 	}
 	if maxCPUs := qemu.MaxCPUs(runtime.GOOS); req.CPUs < 1 || req.CPUs > maxCPUs {
-		writeErr(w, 400, fmt.Errorf("cpus %d out of range [1,%d]", req.CPUs, maxCPUs))
+		s.writeCreateErr(w, 400, req.Name, true, fmt.Errorf("cpus %d out of range [1,%d]", req.CPUs, maxCPUs))
 		return
 	}
 	if err := checkMemMB(req.MemMB, hostMemMB()); err != nil {
-		writeErr(w, 400, err)
+		s.writeCreateErr(w, 400, req.Name, true, err)
 		return
 	}
 	if req.DiskGB < 1 || req.DiskGB > 4096 {
-		writeErr(w, 400, fmt.Errorf("disk_gb %d out of range [1,4096]", req.DiskGB))
+		s.writeCreateErr(w, 400, req.Name, true, fmt.Errorf("disk_gb %d out of range [1,4096]", req.DiskGB))
 		return
 	}
 
 	mounts := []vm.GuestMount{}
 	if req.TZ != "" {
 		if err := vm.ValidateTZ(req.TZ); err != nil {
-			writeErr(w, 400, err)
+			s.writeCreateErr(w, 400, req.Name, true, err)
 			return
 		}
 	}
 	if req.Locale != "" {
 		l, err := vm.NormalizeLocale(req.Locale)
 		if err != nil {
-			writeErr(w, 400, err)
+			s.writeCreateErr(w, 400, req.Name, true, err)
 			return
 		}
 		req.Locale = l
 	}
 	if err := vm.ValidateSpec(&vm.Spec{User: req.User, GitEmail: req.GitEmail, GitName: req.GitName}, mounts); err != nil {
-		writeErr(w, 400, err)
+		s.writeCreateErr(w, 400, req.Name, true, err)
 		return
 	}
 
 	if _, err := image.Resolve(req.Image); err != nil {
-		writeErr(w, 400, err)
+		s.writeCreateErr(w, 400, req.Name, true, err)
 		return
 	}
 	base := filepath.Join(s.P.Images, fmt.Sprintf("%s-%s.qcow2", imageFileStem(req.Image), native.Arch))
 	goldenVer := 0
 	pin := &vm.Spec{Name: req.Name, QEMUBuild: req.QEMUBuild}
 	if req.QEMUBuild != "" && !validBuildID(req.QEMUBuild) {
-		writeErr(w, 400, fmt.Errorf("invalid QEMU build %q (want a pvm-qemu tag or official)", req.QEMUBuild))
+		s.writeCreateErr(w, 400, req.Name, true, fmt.Errorf("invalid QEMU build %q (want a pvm-qemu tag or official)", req.QEMUBuild))
 		return
 	}
 	tc, accel, err := s.qemuFor(pin)
 	if err != nil {
-		writeErr(w, 409, err)
+		s.writeCreateErr(w, 409, req.Name, true, err)
 		return
 	}
 	prof, err := s.cpuProfile(pin, tc, accel)
 	if err != nil {
-		writeErr(w, 500, err)
+		s.writeCreateErr(w, 500, req.Name, true, err)
 		return
 	}
 	if err := checkVirglRequest(req.Virgl, tc); err != nil {
-		writeErr(w, 409, err)
+		s.writeCreateErr(w, 409, req.Name, true, err)
 		return
 	}
 	kernelArgs := prof.KernelArgs()
@@ -735,7 +791,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if distro, version, ok := strings.Cut(req.Image, ":"); ok && !req.NoGolden {
 		g, err := image.LatestGolden(s.P.Images, distro, version)
 		if err != nil {
-			writeErr(w, 500, fmt.Errorf("read golden image catalog: %w", err))
+			s.writeCreateErr(w, 500, req.Name, true, fmt.Errorf("read golden image catalog: %w", err))
 			return
 		}
 		if g != nil {
@@ -745,18 +801,79 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if _, err := os.Stat(base); err != nil {
-		writeErr(w, 400, fmt.Errorf("base image for %s not found; run `pvm image fetch %s`", req.Image, req.Image))
+		s.writeCreateErr(w, 400, req.Name, true, fmt.Errorf("base image for %s not found; run `pvm image fetch %s`", req.Image, req.Image))
 		return
+	}
+
+	streamEvents := r.URL.Query().Get("events") == "1"
+	waitReady := r.URL.Query().Get("wait") != "0"
+	var (
+		job     *Job
+		tr      *progress.Tracker
+		enc     *json.Encoder
+		rc      *http.ResponseController
+		writeMu sync.Mutex
+	)
+	streamSend := func(ev progress.Event) {
+		if job != nil {
+			s.publishJobEvent(job.ID, ev)
+		}
+		if !streamEvents {
+			return
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if enc.Encode(ev) == nil {
+			_ = rc.Flush()
+		}
+	}
+	if streamEvents {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		rc = http.NewResponseController(w)
+		enc = json.NewEncoder(w)
+		job = s.startJob("create", req.Name)
+		specs := []progress.StepSpec{{ID: "disk", Label: "Disk", HistoryKey: "create:disk"}}
+		if req.Start {
+			specs = provisionStepSpecs(true)
+		}
+		tr = progress.NewTracker("create", req.Name, specs, s.stepHistory(), streamSend)
+		tr.SetJobID(job.ID)
+		tr.Start("disk", filepath.Base(base))
+	}
+
+	failCreate := func(httpCode int, stepID string, err error) {
+		ae := classifyError(httpCode, err)
+		created := false
+		if _, statErr := os.Lstat(s.P.VMDir(req.Name)); statErr == nil {
+			created = true
+		}
+		ae.VMCreated = &created
+		ae.FailedStep = stepID
+		if !streamEvents {
+			writeJSON(w, httpCode, ae)
+			return
+		}
+		tr.Fail(stepID, progress.ErrInfo{
+			Code:       ae.Code,
+			Message:    ae.Message,
+			FailedStep: stepID,
+			VMCreated:  &created,
+			Recovery:   ae.Recovery,
+			NextAction: ae.NextAction,
+			Retryable:  ae.Retryable,
+		})
+		s.finishJob(job.ID, err)
 	}
 
 	cl, err := s.Clusters.Ensure(cluster.DefaultClusterID)
 	if err != nil {
-		writeErr(w, 500, err)
+		failCreate(500, "disk", err)
 		return
 	}
 	vnet, err := s.Clusters.AddVM(cl.ID, req.Name)
 	if err != nil {
-		writeErr(w, 500, err)
+		failCreate(500, "disk", err)
 		return
 	}
 	s.stage(req.Name, "cluster", cl.Gateway)
@@ -776,34 +893,109 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	createStart := time.Now()
 	if err := vm.Create(s.P, tc, spec); err != nil {
 		if lerr := s.removeVMMember(cl.ID, req.Name); lerr != nil {
-			writeErr(w, 500, fmt.Errorf("create failed (%v) and membership cleanup is incomplete (%v); retry the same create to finish", err, lerr))
+			failCreate(500, "disk", fmt.Errorf("create failed (%v) and membership cleanup is incomplete (%v); retry the same create to finish", err, lerr))
 			return
 		}
-		writeErr(w, 500, err)
+		failCreate(500, "disk", err)
 		return
 	}
 	s.stage(req.Name, "disk+seed", fmt.Sprintf("%s (%.1fs)", filepath.Base(base), time.Since(createStart).Seconds()))
 	s.mu.Lock()
 	s.vms[spec.Name] = copySpec(spec)
 	s.mu.Unlock()
+	if tr != nil {
+		tr.Done("disk", fmt.Sprintf("overlay + cloud-init (ip=%s)", spec.IP), true)
+	}
 
-	if req.Start {
-		bootStart := time.Now()
-		task := s.beginAgentInstall(spec.Name)
-		_, _, err := s.startVM(task.ctx, spec)
-		s.finishAgentInstall(spec.Name, task)
-		if err != nil {
-			if rerr := s.rollbackFailedCreate(spec, cl); rerr != nil {
-				writeErr(w, 500, fmt.Errorf("start failed (%v) and %v", err, rerr))
-				return
-			}
-			writeErr(w, 500, fmt.Errorf("start failed; create rolled back: %w", err))
+	info := vmInfo{Spec: spec, Running: req.Start, VMCreated: true}
+	if !req.Start {
+		if streamEvents {
+			tr.Complete("completed", info)
+			s.finishJob(job.ID, nil)
 			return
 		}
-		s.stage(req.Name, "boot", fmt.Sprintf("qemu pid up (%.1fs)", time.Since(bootStart).Seconds()))
-		s.ensureAgentAsync(spec)
+		writeJSON(w, 201, info)
+		return
 	}
-	writeJSON(w, 201, vmInfo{Spec: spec, Running: req.Start})
+
+	bootStart := time.Now()
+	task := s.beginAgentInstall(spec.Name)
+	_, _, err = s.startVMWithProgress(task.ctx, spec, tr)
+	s.finishAgentInstall(spec.Name, task)
+	if err != nil {
+		stepID := "boot"
+		if tr != nil && tr.ActiveStep() != "" {
+			stepID = tr.ActiveStep()
+		}
+		if rerr := s.rollbackFailedCreate(spec, cl); rerr != nil {
+			failCreate(500, stepID, fmt.Errorf("start failed (%v) and %v", err, rerr))
+			return
+		}
+		failCreate(500, stepID, fmt.Errorf("start failed; create rolled back: %w", err))
+		return
+	}
+	s.stage(req.Name, "boot", fmt.Sprintf("qemu pid up (%.1fs)", time.Since(bootStart).Seconds()))
+	if !streamEvents {
+		j := s.ensureAgentAsyncWithJob(spec, nil, nil)
+		if j != nil {
+			info.JobID = j.ID
+		}
+		writeJSON(w, 201, info)
+		return
+	}
+
+	// Switch tracker emission to job-only once we hand off to async provisioning
+	// (if waitReady, we stream from the job subscription below).
+	var subCh <-chan progress.Event
+	var unsub func()
+	if waitReady {
+		_, subCh, unsub, _ = s.subscribeJob(job.ID)
+	}
+	// Replace tracker emitter with job publisher so async goroutine never writes to closed ResponseWriter.
+	bgTracker := progress.NewTracker("create", req.Name, provisionStepSpecs(true), s.stepHistory(), func(ev progress.Event) {
+		s.publishJobEvent(job.ID, ev)
+	})
+	bgTracker.SetJobID(job.ID)
+	bgTracker.MergeSteps(tr.Snapshot().Steps, "boot")
+	s.ensureAgentAsyncWithJob(spec, job, bgTracker)
+	if !waitReady {
+		writeMu.Lock()
+		_ = enc.Encode(progress.Event{
+			Type:   progress.EventResult,
+			Op:     "create",
+			Target: req.Name,
+			JobID:  job.ID,
+			Steps:  tr.Snapshot().Steps,
+			Status: "accepted",
+			Data:   map[string]any{"vm": req.Name, "job_id": job.ID, "vm_created": true, "ip": spec.IP, "next_action": "pvm job " + job.ID + " --follow"},
+			At:     time.Now(),
+		})
+		_ = rc.Flush()
+		writeMu.Unlock()
+		return
+	}
+	if unsub != nil {
+		defer unsub()
+	}
+	// Release VM lock while waiting for guest provisioning so stop/logs/status stay responsive.
+	unlock()
+	for subCh != nil {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, ok := <-subCh:
+			if !ok {
+				return
+			}
+			writeMu.Lock()
+			if enc.Encode(ev) != nil {
+				writeMu.Unlock()
+				return
+			}
+			_ = rc.Flush()
+			writeMu.Unlock()
+		}
+	}
 }
 
 // rollbackFailedCreate removes a VM whose start failed after create:
@@ -866,6 +1058,10 @@ func (s *Server) prepareClusterStart(ctx context.Context, spec *vm.Spec) error {
 }
 
 func (s *Server) startVM(ctx context.Context, spec *vm.Spec) (*qemu.Instance, *qemu.SnapshotManifest, error) {
+	return s.startVMWithProgress(ctx, spec, nil)
+}
+
+func (s *Server) startVMWithProgress(ctx context.Context, spec *vm.Spec, tr *progress.Tracker) (*qemu.Instance, *qemu.SnapshotManifest, error) {
 	if spec.Role == "gateway" {
 		if err := s.refreshSockets(spec); err != nil {
 			return nil, nil, err
@@ -886,8 +1082,15 @@ func (s *Server) startVM(ctx context.Context, spec *vm.Spec) (*qemu.Instance, *q
 	if err := s.refreshSockets(spec); err != nil {
 		return nil, nil, err
 	}
+	if tr != nil {
+		tr.Start("gateway", "starting gateway and pushing route")
+	}
 	if err := s.prepareClusterStart(ctx, spec); err != nil {
 		return nil, nil, err
+	}
+	if tr != nil {
+		tr.Done("gateway", "route active", true)
+		tr.Start("boot", "starting QEMU")
 	}
 	if err := s.applyVirglNext(spec); err != nil {
 		return nil, nil, err
@@ -941,12 +1144,22 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 	s.cancelAgentInstall(spec.Name)
 	lock := qemu.LockVM(spec.Name)
 	lock.Lock()
-	defer lock.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			lock.Unlock()
+		}
+	}
+	defer unlock()
 	spec, err = vm.Load(s.P, spec.Name)
 	if err != nil {
 		writeErr(w, 500, err)
 		return
 	}
+	streamEvents := r.URL.Query().Get("events") == "1"
+	waitReady := r.URL.Query().Get("wait") != "0"
+
 	if running, err := s.instance(spec).Running(); err != nil {
 		writeErr(w, 500, err)
 		return
@@ -957,40 +1170,193 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err)
 			return
 		}
+		var job *Job
 		if !s.vmReady(spec.Name) || spec.IdentityReset {
 			s.resetStages(spec.Name)
 			if spec.IdentityReset {
 				s.maybeIdentityReset(spec)
 			} else {
-				s.ensureAgentAsync(spec)
+				job = s.ensureAgentAsyncWithJob(spec, nil, nil)
 			}
 		}
-		writeJSON(w, 200, map[string]any{"started": spec.Name, "already_running": true})
+		if !streamEvents {
+			resp := map[string]any{"started": spec.Name, "already_running": true}
+			if job != nil {
+				resp["job_id"] = job.ID
+			}
+			writeJSON(w, 200, resp)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		rc := http.NewResponseController(w)
+		enc := json.NewEncoder(w)
+		if job == nil || !waitReady {
+			st := "completed"
+			if job != nil {
+				st = "accepted"
+			}
+			_ = enc.Encode(progress.Event{
+				Type: progress.EventResult, Op: "start", Target: spec.Name, Status: st,
+				Data: map[string]any{"started": spec.Name, "already_running": true}, At: time.Now(),
+			})
+			_ = rc.Flush()
+			return
+		}
+		backlog, ch, unsub, err := s.subscribeJob(job.ID)
+		if err != nil {
+			return
+		}
+		defer unsub()
+		unlock()
+		for _, ev := range backlog {
+			if enc.Encode(ev) != nil {
+				return
+			}
+			_ = rc.Flush()
+		}
+		for ch != nil {
+			select {
+			case <-r.Context().Done():
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
+				if enc.Encode(ev) != nil {
+					return
+				}
+				_ = rc.Flush()
+			}
+		}
 		return
 	}
+
 	s.resetStages(spec.Name)
 	s.powerStartHold(spec.Name)
+
+	var (
+		job     *Job
+		tr      *progress.Tracker
+		enc     *json.Encoder
+		rc      *http.ResponseController
+		writeMu sync.Mutex
+	)
+	if streamEvents {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.WriteHeader(http.StatusOK)
+		rc = http.NewResponseController(w)
+		enc = json.NewEncoder(w)
+		job = s.startJob("provision", spec.Name)
+		tr = progress.NewTracker("start", spec.Name, provisionStepSpecs(false), s.stepHistory(), func(ev progress.Event) {
+			s.publishJobEvent(job.ID, ev)
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			if enc.Encode(ev) == nil {
+				_ = rc.Flush()
+			}
+		})
+		tr.SetJobID(job.ID)
+	}
+
 	task := s.beginAgentInstall(spec.Name)
 	defer s.finishAgentInstall(spec.Name, task)
-	inst, man, err := s.startVM(task.ctx, spec)
+	inst, man, err := s.startVMWithProgress(task.ctx, spec, tr)
 	if err != nil {
+		if streamEvents {
+			stepID := tr.ActiveStep()
+			if stepID == "" {
+				stepID = "boot"
+			}
+			tr.Fail(stepID, progress.ErrInfo{Code: "start_failed", Message: err.Error(), FailedStep: stepID, Recovery: "start"})
+			s.finishJob(job.ID, err)
+			return
+		}
 		writeErr(w, 500, err)
 		return
 	}
-	if spec.IdentityReset {
-		s.maybeIdentityReset(spec)
-	} else {
-		s.ensureAgentAsync(spec)
-	}
-	if man != nil {
-		if err := s.finishRestore(spec, inst); err != nil {
-			writeErr(w, 500, err)
+	if !streamEvents {
+		var j *Job
+		if spec.IdentityReset {
+			s.maybeIdentityReset(spec)
+		} else {
+			j = s.ensureAgentAsyncWithJob(spec, nil, nil)
+		}
+		if man != nil {
+			if err := s.finishRestore(spec, inst); err != nil {
+				writeErr(w, 500, err)
+				return
+			}
+			resp := map[string]any{"started": spec.Name, "restored": man.CreatedAt}
+			if j != nil {
+				resp["job_id"] = j.ID
+			}
+			writeJSON(w, 200, resp)
 			return
 		}
-		writeJSON(w, 200, map[string]any{"started": spec.Name, "restored": man.CreatedAt})
+		resp := map[string]any{"started": spec.Name}
+		if j != nil {
+			resp["job_id"] = j.ID
+		}
+		writeJSON(w, 200, resp)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"started": spec.Name})
+
+	if man != nil {
+		if err := s.finishRestore(spec, inst); err != nil {
+			tr.Fail("boot", progress.ErrInfo{Code: "restore_failed", Message: err.Error(), FailedStep: "boot", Recovery: "start"})
+			s.finishJob(job.ID, err)
+			return
+		}
+	}
+	var subCh <-chan progress.Event
+	var unsub func()
+	if waitReady {
+		_, subCh, unsub, _ = s.subscribeJob(job.ID)
+	}
+	bgTracker := progress.NewTracker("start", spec.Name, provisionStepSpecs(false), s.stepHistory(), func(ev progress.Event) {
+		s.publishJobEvent(job.ID, ev)
+	})
+	bgTracker.SetJobID(job.ID)
+	bgTracker.MergeSteps(tr.Snapshot().Steps, "boot")
+	if spec.IdentityReset {
+		s.maybeIdentityReset(spec)
+		s.finishJob(job.ID, nil)
+		return
+	}
+	s.ensureAgentAsyncWithJob(spec, job, bgTracker)
+	if !waitReady {
+		writeMu.Lock()
+		_ = enc.Encode(progress.Event{
+			Type: progress.EventResult, Op: "start", Target: spec.Name, JobID: job.ID,
+			Steps: tr.Snapshot().Steps, Status: "accepted",
+			Data: map[string]any{"started": spec.Name, "job_id": job.ID}, At: time.Now(),
+		})
+		_ = rc.Flush()
+		writeMu.Unlock()
+		return
+	}
+	if unsub != nil {
+		defer unsub()
+	}
+	unlock()
+	for subCh != nil {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, ok := <-subCh:
+			if !ok {
+				return
+			}
+			writeMu.Lock()
+			if enc.Encode(ev) != nil {
+				writeMu.Unlock()
+				return
+			}
+			_ = rc.Flush()
+			writeMu.Unlock()
+		}
+	}
 }
 
 func (s *Server) sshGuest(spec *vm.Spec, remoteCmd string) error {
@@ -1111,7 +1477,14 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
 	s.cancelAgentInstall(spec.Name)
 	lock := qemu.LockVM(spec.Name)
 	lock.Lock()
-	defer lock.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			lock.Unlock()
+		}
+	}
+	defer unlock()
 	spec, err = vm.Load(s.P, spec.Name)
 	if err != nil {
 		writeErr(w, 500, err)

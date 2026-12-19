@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/huangzheng2016/pvm/internal/config"
 	"github.com/huangzheng2016/pvm/internal/fsutil"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/paths"
@@ -34,7 +35,22 @@ func saveDefaults(p *paths.Paths, st defaultsState) error {
 	return fsutil.AtomicWrite(filepath.Join(p.Home, "defaults.json"), data, 0o600)
 }
 
+// effectiveDefaultVM returns the default VM from defaults.json, falling back
+// to legacy default_vm in config.yaml so existing v1.5.x hosts keep working.
+func effectiveDefaultVM(p *paths.Paths) (string, error) {
+	if def := loadDefaults(p).DefaultVM; def != "" {
+		return def, nil
+	}
+	cfg, err := config.Load(p.ConfigFile())
+	if err != nil {
+		return "", err
+	}
+	return cfg.DefaultVM, nil
+}
+
 // CmdDefault shows or sets the host's default VM: `pvm default [<vm>|--clear]`.
+// Also serves the legacy `pvm default-vm` alias and migrates any legacy
+// `default_vm` out of config.yaml when modified.
 func CmdDefault(args []string) int {
 	args = scanJSONFlag(args)
 	p, err := mustPaths()
@@ -43,10 +59,14 @@ func CmdDefault(args []string) int {
 	}
 	st := loadDefaults(p)
 	if len(args) == 0 {
+		defVM, err := effectiveDefaultVM(p)
+		if err != nil {
+			return failErr(err)
+		}
+		st.DefaultVM = defVM
 		if jsonOutput {
 			return failErr(writeJSONOut(map[string]any{"status": "completed", "data": st}))
 		}
-		defVM := st.DefaultVM
 		if defVM == "" {
 			defVM = "(auto: single user VM)"
 		}
@@ -60,8 +80,15 @@ func CmdDefault(args []string) int {
 	if len(args) == 1 && (args[0] == "--clear" || args[0] == "-clear") {
 		st.DefaultVM = ""
 	} else if len(args) == 1 {
-		if _, err := vm.Load(p, args[0]); err != nil {
+		if err := vm.ValidateName(args[0]); err != nil {
+			return failErr(err)
+		}
+		sp, err := vm.Load(p, args[0])
+		if err != nil {
 			return failErr(fmt.Errorf("cannot set default vm %q: %w", args[0], err))
+		}
+		if sp.Role == "gateway" {
+			return failErr(fmt.Errorf("%s is a gateway vm and cannot be the default vm", args[0]))
 		}
 		st.DefaultVM = args[0]
 	} else {
@@ -69,6 +96,9 @@ func CmdDefault(args []string) int {
 	}
 	if err := saveDefaults(p, st); err != nil {
 		return failErr(err)
+	}
+	if cfg, err := config.Load(p.ConfigFile()); err == nil && cfg.DefaultVM != "" {
+		_ = config.SetDefaultVM(p.ConfigFile(), "")
 	}
 	if jsonOutput {
 		return failErr(writeJSONOut(map[string]any{"status": "completed", "data": st}))
@@ -79,6 +109,27 @@ func CmdDefault(args []string) int {
 		fmt.Printf("default vm set to %s\n", st.DefaultVM)
 	}
 	return 0
+}
+
+// ClearDefaultVMIfRemoved keeps defaults.json (and legacy config.yaml)
+// consistent after `pvm rm`. Returns true when name was the default VM.
+func ClearDefaultVMIfRemoved(p *paths.Paths, name string) (bool, error) {
+	cleared := false
+	st := loadDefaults(p)
+	if st.DefaultVM == name {
+		st.DefaultVM = ""
+		if err := saveDefaults(p, st); err != nil {
+			return false, err
+		}
+		cleared = true
+	}
+	if cfg, err := config.Load(p.ConfigFile()); err == nil && cfg.DefaultVM == name {
+		if err := config.SetDefaultVM(p.ConfigFile(), ""); err != nil {
+			return cleared, err
+		}
+		cleared = true
+	}
+	return cleared, nil
 }
 
 func cmdImageDefault(p *paths.Paths, args []string) int {
@@ -135,13 +186,4 @@ func resolveDefaultImage(p *paths.Paths) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("--image is required (e.g. --image ubuntu:26.04 or --image debian:13), or set `pvm image default <distro:version>`")
-}
-
-// ClearDefaultVMIfRemoved keeps defaults.json consistent after `pvm rm`.
-func ClearDefaultVMIfRemoved(p *paths.Paths, name string) {
-	st := loadDefaults(p)
-	if st.DefaultVM == name {
-		st.DefaultVM = ""
-		_ = saveDefaults(p, st)
-	}
 }

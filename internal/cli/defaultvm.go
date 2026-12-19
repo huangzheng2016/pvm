@@ -51,14 +51,18 @@ func resolveVM(c *daemon.Client, p *paths.Paths, explicit string) (name string, 
 		}
 	}
 	sort.Strings(names)
-	if def := loadDefaults(p).DefaultVM; def != "" {
+	defVM, err := effectiveDefaultVM(p)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if defVM != "" {
 		// Falling back to another VM would run the command on a machine
 		// the user did not choose.
-		if !slices.Contains(names, def) {
-			return "", nil, "", fmt.Errorf("default vm %s does not exist; choose another with `pvm default <vm>` or clear it with `pvm default --clear`", def)
+		if !slices.Contains(names, defVM) {
+			return "", nil, "", fmt.Errorf("default vm %s does not exist; choose another with `pvm default <vm>` or clear it with `pvm default --clear`", defVM)
 		}
-		fmt.Fprintf(os.Stderr, "pvm: using the default vm, %s\n", def)
-		return def, ws, rel, nil
+		fmt.Fprintf(os.Stderr, "pvm: using the default vm, %s\n", defVM)
+		return defVM, ws, rel, nil
 	}
 	switch len(names) {
 	case 1:

@@ -206,9 +206,11 @@ func TestAppInstallAndList(t *testing.T) {
 		t.Errorf("requests = %v, want %v", reqs, want)
 	}
 	for _, want := range []string{
-		"installing claude-desktop in dev1...\n        | line from claude-desktop\n",
-		"        | line from codex\n",
-		"pvm: install codex in dev1: the install script failed with exit status 1; not attempted: claude-code\n",
+		"[ok] Xpra app support",
+		"[ok] Claude Desktop",
+		"[!!] Codex CLI",
+		"install codex in dev1: the install script failed with exit status 1; not attempted: claude-code",
+		"line from codex",
 	} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errOut)

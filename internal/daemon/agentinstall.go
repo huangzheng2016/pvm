@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/huangzheng2016/pvm/internal/progress"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
@@ -122,43 +123,103 @@ func (s *Server) resumeAgentInstallIfRunning(name string) {
 // QEMU startup and guest readiness are separate: installation errors remain
 // visible to callers waiting for readiness.
 func (s *Server) ensureAgentAsync(spec *vm.Spec) {
+	s.ensureAgentAsyncWithJob(spec, nil, nil)
+}
+
+func (s *Server) ensureAgentAsyncWithJob(spec *vm.Spec, job *Job, tr *progress.Tracker) *Job {
 	spec = copySpec(spec)
 	task := s.beginAgentInstall(spec.Name)
-	job := s.startJob("provision", spec.Name)
+	if job == nil {
+		job = s.startJob("provision", spec.Name)
+	}
+	if tr == nil {
+		tr = progress.NewTracker("start", spec.Name, provisionStepSpecs(false), s.stepHistory(), func(ev progress.Event) {
+			s.publishJobEvent(job.ID, ev)
+		})
+		tr.SetJobID(job.ID)
+		tr.Done("gateway", "route active", false)
+		tr.Start("boot", "waiting for SSH and cloud-init")
+	}
 	bin := s.P.AgentBin()
 	if _, err := os.Stat(bin); err != nil {
+		s.setVMRecovery(spec.Name, "restart")
 		s.stageIfCurrent(spec.Name, task.seq, "failed", fmt.Sprintf("guest agent asset unavailable; rebuild with script/build.sh, then run `pvm stop %s && pvm start %s`", spec.Name, spec.Name))
+		tr.Fail("agent", progress.ErrInfo{
+			Code:       "agent_asset_missing",
+			Message:    err.Error(),
+			FailedStep: "agent",
+			VMCreated:  progress.BoolPtr(true),
+			Recovery:   "restart",
+			NextAction: fmt.Sprintf("pvm stop %s; pvm start %s", spec.Name, spec.Name),
+		})
 		s.finishJob(job.ID, err)
 		s.finishAgentInstall(spec.Name, task)
 		log.Printf("agent: asset unavailable for %s: %v", spec.Name, err)
-		return
+		return job
 	}
 	go func() {
 		defer s.finishAgentInstall(spec.Name, task)
-		if err := s.installAgentGeneration(task.ctx, spec, bin, task.seq); err != nil {
+		if err := s.installAgentGenerationWithProgress(task.ctx, spec, bin, task.seq, tr); err != nil {
 			if errors.Is(task.ctx.Err(), context.Canceled) {
+				tr.Fail(tr.ActiveStep(), progress.ErrInfo{
+					Code:      "canceled",
+					Message:   err.Error(),
+					VMCreated: progress.BoolPtr(true),
+					Recovery:  "start",
+				})
 				s.finishJob(job.ID, err)
 				return
 			}
 			var ciErr *cloudInitError
+			recovery := "restart"
+			code := "provision_failed"
 			if errors.As(err, &ciErr) {
+				recovery = "recreate"
+				code = "cloud_init_failed"
+				s.setVMRecovery(spec.Name, recovery)
 				s.stageIfCurrent(spec.Name, task.seq, "failed", fmt.Sprintf("agent installation failed: %v\nrebooting will not rerun failed cloud-init steps; inspect with `pvm ssh %s` (see /var/log/cloud-init-output.log) or recreate the VM", err, spec.Name))
 			} else {
+				s.setVMRecovery(spec.Name, recovery)
 				s.stageIfCurrent(spec.Name, task.seq, "failed", fmt.Sprintf("agent installation failed: %v; run `pvm stop %s && pvm start %s`", err, spec.Name, spec.Name))
 			}
+			failedStep := tr.ActiveStep()
+			if failedStep == "" {
+				failedStep = "boot"
+			}
+			tr.Fail(failedStep, progress.ErrInfo{
+				Code:       code,
+				Message:    err.Error(),
+				FailedStep: failedStep,
+				VMCreated:  progress.BoolPtr(true),
+				Recovery:   recovery,
+				Retryable:  recovery != "recreate",
+			})
 			s.finishJob(job.ID, err)
 			log.Printf("agent: install into %s failed: %v", spec.Name, err)
 			return
 		}
+		tr.Done("ready", "SSH, provisioning and guest agent ready", false)
+		tr.Complete("completed", map[string]any{"vm": spec.Name, "ready": true, "ip": spec.IP, "vm_created": true})
 		s.finishJob(job.ID, nil)
 		log.Printf("agent: installed and reachable in %s", spec.Name)
 	}()
+	return job
 }
 
 func (s *Server) installAgentGeneration(ctx context.Context, spec *vm.Spec, bin string, seq uint64) error {
+	return s.installAgentGenerationWithProgress(ctx, spec, bin, seq, nil)
+}
+
+func (s *Server) installAgentGenerationWithProgress(ctx context.Context, spec *vm.Spec, bin string, seq uint64, tr *progress.Tracker) error {
 	s.stageIfCurrent(spec.Name, seq, "provision", "waiting for ssh (cloud-init running)")
+	if tr != nil {
+		tr.Start("boot", "waiting for SSH (cloud-init running)")
+	}
 	if err := s.waitSSHCtx(ctx, spec, 10*time.Minute); err != nil {
 		return err
+	}
+	if tr != nil {
+		tr.Detail("boot", "waiting for cloud-init")
 	}
 	if err := s.waitGuestProvisionedCtx(ctx, spec, seq); err != nil {
 		return err
@@ -168,11 +229,18 @@ func (s *Server) installAgentGeneration(ctx context.Context, spec *vm.Spec, bin 
 	}
 	if spec.RegionPending {
 		s.stageIfCurrent(spec.Name, seq, "provision", "setting the timezone and locale of the VM's exit")
+		if tr != nil {
+			tr.Detail("boot", "setting timezone and locale")
+		}
 		if err := s.withInstallVM(ctx, spec, seq, s.applyPendingRegion); err != nil {
 			return err
 		}
 	}
 	s.stageIfCurrent(spec.Name, seq, "ssh", "SSH and cloud-init ready")
+	if tr != nil {
+		tr.Done("boot", "SSH and cloud-init ready", true)
+		tr.Start("agent", "installing guest agent")
+	}
 	phaseCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	err := s.withInstallVM(phaseCtx, spec, seq, func(fresh *vm.Spec) error {
 		if err := retryTransientSSH(phaseCtx, func() error { return s.configureGuestMountsCtx(phaseCtx, fresh) }); err != nil {
@@ -211,6 +279,10 @@ func (s *Server) installAgentGeneration(ctx context.Context, spec *vm.Spec, bin 
 			return s.withInstallVM(readyCtx, spec, seq, func(fresh *vm.Spec) error {
 				s.stageIfCurrent(spec.Name, seq, "agent", "guest agent installed")
 				s.stageIfCurrent(spec.Name, seq, "ready", "SSH, provisioning and guest agent ready")
+				if tr != nil {
+					tr.Done("agent", "guest agent reachable", true)
+					tr.Start("ready", "ready")
+				}
 				s.ensureControlWatcher(fresh)
 				return nil
 			})

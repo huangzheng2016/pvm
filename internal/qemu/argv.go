@@ -57,6 +57,7 @@ type Network struct {
 	SSHHostPort int
 	LinkSock    string // unix socket or tcp:host:port the gateway listens on
 	MAC         string
+	Restrict    bool // NetSlirp only: restrict=on blocks all guest outbound NAT/DNS
 }
 
 type VMConfig struct {
@@ -394,8 +395,12 @@ func netArgs(n Network) []string {
 		// sockets first, so forwarding the whole map pool up front left
 		// UDP and even ssh unpolled.
 		fwd := fmt.Sprintf("hostfwd=tcp:127.0.0.1:%d-:22", n.SSHHostPort)
+		spec := "user,id=net0,ipv6=off,"
+		if n.Restrict {
+			spec += "restrict=on,"
+		}
 		return []string{
-			"-netdev", "user,id=net0,ipv6=off," + fwd,
+			"-netdev", spec + fwd,
 			"-device", "virtio-net-pci,netdev=net0",
 		}
 	}

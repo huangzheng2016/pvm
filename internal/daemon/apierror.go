@@ -16,6 +16,9 @@ type APIError struct {
 	Code       string `json:"code"`
 	NextAction string `json:"next_action,omitempty"`
 	Retryable  bool   `json:"retryable,omitempty"`
+	VMCreated  *bool  `json:"vm_created,omitempty"`
+	FailedStep string `json:"failed_step,omitempty"`
+	Recovery   string `json:"recovery,omitempty"`
 	HTTPStatus int    `json:"-"`
 }
 

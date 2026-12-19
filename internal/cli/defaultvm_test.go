@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/huangzheng2016/pvm/internal/config"
 	"github.com/huangzheng2016/pvm/internal/daemon"
 	"github.com/huangzheng2016/pvm/internal/paths"
+	"github.com/huangzheng2016/pvm/internal/vm"
 	"github.com/huangzheng2016/pvm/internal/workspace"
 )
 
@@ -147,14 +149,65 @@ func saveWorkspace(t *testing.T, p *paths.Paths, id, vm, host string) {
 
 func setDefaultVM(t *testing.T, p *paths.Paths, name string) {
 	t.Helper()
-	if err := saveDefaults(p, defaultsState{DefaultVM: name}); err != nil {
+	if err := config.SetDefaultVM(p.ConfigFile(), name); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func defaultVM(t *testing.T, p *paths.Paths) string {
 	t.Helper()
-	return loadDefaults(p).DefaultVM
+	def, err := effectiveDefaultVM(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return def
+}
+
+func TestCmdDefaultVM(t *testing.T) {
+	p, _ := fakeVMDaemon(t, "dev1", "dev2")
+	saveSpec := func(name, role string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(p.VMs, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&vm.Spec{Name: name, Role: role, Image: "ubuntu:26.04", User: "dev"}).Save(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saveSpec("dev1", "user")
+	saveSpec("dev2", "user")
+	saveSpec("pvm-gw1", "gateway")
+	if err := os.WriteFile(p.ConfigFile(), []byte("# mine\nupdate_check: true\ndefault_vm: dev1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy config.yaml default_vm is read until defaults.json is written.
+	if code, out := captureStdout(t, func() int { return CmdDefault(nil) }); code != 0 || !strings.Contains(out, "default_vm: dev1") {
+		t.Fatalf("legacy config fallback: %d %q", code, out)
+	}
+	// Setting via CmdDefault writes defaults.json and removes legacy default_vm from config.yaml.
+	if code, out := captureStdout(t, func() int { return CmdDefault([]string{"dev2"}) }); code != 0 || out != "default vm set to dev2\n" {
+		t.Fatalf("set: %d %q", code, out)
+	}
+	if code, out := captureStdout(t, func() int { return CmdDefault(nil) }); code != 0 || !strings.Contains(out, "default_vm: dev2") {
+		t.Fatalf("print: %d %q", code, out)
+	}
+	if data, _ := os.ReadFile(p.ConfigFile()); strings.Contains(string(data), "default_vm") {
+		t.Fatalf("legacy default_vm should be migrated out of config.yaml: %q", data)
+	}
+	for _, bad := range [][]string{{"gone"}, {"pvm-gw1"}, {"a/b"}, {"dev1", "dev2"}, {"--clear", "dev1"}} {
+		if code := CmdDefault(bad); code == 0 {
+			t.Errorf("CmdDefault(%q) = 0, want non-zero", bad)
+		}
+	}
+	if got := defaultVM(t, p); got != "dev2" {
+		t.Fatalf("a rejected call changed the default vm to %q", got)
+	}
+	if code, out := captureStdout(t, func() int { return CmdDefault([]string{"--clear"}) }); code != 0 || out != "cleared default vm\n" {
+		t.Fatalf("clear: %d %q", code, out)
+	}
+	if data, _ := os.ReadFile(p.ConfigFile()); string(data) != "# mine\nupdate_check: true\n" {
+		t.Fatalf("config = %q", data)
+	}
 }
 
 func TestRmClearsDefaultVM(t *testing.T) {
@@ -167,7 +220,7 @@ func TestRmClearsDefaultVM(t *testing.T) {
 		t.Fatalf("default vm = %q", got)
 	}
 	code, out := captureStdout(t, func() int { return CmdRm([]string{"dev1", "-y"}) })
-	if code != 0 || out != "removed dev1\n" {
+	if code != 0 || !strings.Contains(out, "dev1 was the default vm; the setting is cleared") {
 		t.Fatalf("rm of the default vm: %d %q", code, out)
 	}
 	if got := defaultVM(t, p); got != "" {

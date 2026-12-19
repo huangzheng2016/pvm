@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,9 +13,10 @@ import (
 	"time"
 
 	"github.com/huangzheng2016/pvm/internal/daemon"
+	"github.com/huangzheng2016/pvm/internal/progress"
 )
 
-const jobUsage = "usage: pvm job <id> [--wait [duration]] [--json] | pvm job ls [--vm NAME] [--json]"
+const jobUsage = "usage: pvm job <id> [--wait [duration]] [--follow] [--json] | pvm job ls [--vm NAME] [--json]"
 
 func CmdJob(args []string) int {
 	args = scanJSONFlag(args)
@@ -71,8 +75,43 @@ func CmdJob(args []string) int {
 	fs := flag.NewFlagSet("job", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	wait := fs.Duration("wait", 0, "wait up to this duration for completion")
+	follow := fs.Bool("follow", false, "stream job progress events until completion")
+	followShort := fs.Bool("f", false, "shorthand for --follow")
 	if err := fs.Parse(rest); err != nil || fs.NArg() != 0 {
 		return failErr(fmt.Errorf("%s", jobUsage))
+	}
+	if *follow || *followShort {
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if hasWait && *wait > 0 {
+			ctx, cancel = context.WithTimeout(ctx, *wait)
+			defer cancel()
+		}
+		resp, err := c.GetStreamContext(ctx, "/v1/jobs/"+url.PathEscape(id)+"/events")
+		if err != nil {
+			return failErr(err)
+		}
+		defer resp.Body.Close()
+		renderer := NewProgressRenderer("Job "+id, jsonOutput)
+		dec := json.NewDecoder(resp.Body)
+		var failed bool
+		for {
+			var ev progress.Event
+			if err := dec.Decode(&ev); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return failErr(err)
+			}
+			renderer.Emit(ev)
+			if ev.Type == progress.EventError {
+				failed = true
+			}
+		}
+		if failed {
+			return 1
+		}
+		return 0
 	}
 
 	deadline := time.Now().Add(*wait)

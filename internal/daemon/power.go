@@ -16,7 +16,7 @@ import (
 // The power controller schedules each running VM's qemu by load on
 // Windows: an idle VM runs in eco (efficiency cores, power throttling,
 // qemu's 1 ms timer resolution ignored), a busy one in perf (performance
-// cores, no throttling). Measured on Windows 11 with WHPX: eco takes an
+// cores, no throttling). Measured in docs/design/qemu.md: eco takes an
 // idle VM's qemu from about a quarter of a core to under a tenth.
 const (
 	powerTick = time.Second

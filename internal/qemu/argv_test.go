@@ -100,6 +100,20 @@ func TestBuildArgsNativeHVF(t *testing.T) {
 	}
 }
 
+func TestBuildArgsSlirpRestrict(t *testing.T) {
+	cfg := testCfg(AccelHVF)
+	cfg.Network.Restrict = true
+	args, err := BuildArgs(&Toolchain{FirmwareDir: "/fw"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := joined(args)
+	want := "user,id=net0,ipv6=off,restrict=on,hostfwd=tcp:127.0.0.1:10022-:22"
+	if !strings.Contains(j, want) {
+		t.Errorf("args missing %q\nargs: %s", want, j)
+	}
+}
+
 func TestBuildArgsNativeTCG(t *testing.T) {
 	tc := &Toolchain{FirmwareDir: "/fw"}
 	args, err := BuildArgs(tc, testCfg(AccelTCG))

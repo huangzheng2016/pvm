@@ -26,7 +26,7 @@ import (
 // still runs `pvm exit-agent` after `pvm upgrade` logs this, so journalctl
 // shows the way out.
 func CmdExitAgent(args []string) int {
-	return fatalf("pvm exit-agent was removed; move this VPS to pvm-exit, keeping its token, certificate and peers: install pvm-exit and run pvm-exit init --migrate (or from a client: pvm exit deploy <exit> --ssh root@vps.example.com --migrate); or go back: pvm upgrade --rollback")
+	return fatalf("pvm exit-agent was removed in v1.5.0; move this VPS to pvm-exit, keeping its token, certificate and peers: install pvm-exit and run pvm-exit init --migrate (or from a client: pvm exit deploy <exit> --ssh root@vps.example.com --migrate); or go back: pvm upgrade --rollback")
 }
 
 func CmdExit(args []string) int {

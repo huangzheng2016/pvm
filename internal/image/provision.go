@@ -13,7 +13,7 @@ var GoldenPackages = []string{
 	"build-essential", "git", "curl", "jq", "python3-pip",
 	"htop", "vim", "unzip", "ca-certificates",
 	"fonts-noto-cjk", "fonts-noto-core", "fonts-noto-color-emoji",
-	"sshfs", "gedit",
+	"sshfs", "gedit", "xdg-utils",
 }
 
 // Firefox is each distribution's own: the snap on Ubuntu, firefox-esr on
@@ -73,6 +73,7 @@ func prefetchScript(distro string) string {
   # a stalled transfer must fail over to apt rather than block xargs
   if curl -fsSL --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 60 -o "$tmp" "$1" && echo "$4  $tmp" | "$sum" -c --status; then
     mv -f "$tmp" "$dest/$2"
+    echo "[pvm:prefetch-done] ${5:-0}"
   else
     rm -f "$tmp"
     echo "$2" >> "$pvm_prefetch_failed"
@@ -97,8 +98,18 @@ pvm_prefetch() {
     xargs -r apt-cache show --no-all-versions 2>/dev/null |
     awk '/^Package: /{p = $2} /^Architecture: /{a = $2} /^Version: /{v = $2; gsub(/:/, "%3a", v)} /^SHA256: /{print p "_" v "_" a ".deb", $2}' > "$list.sha256"
   awk 'FILENAME == ARGV[1] {s[$1] = $2; next} $3 != "SHA256" && $3 != "SHA512" && ($2 in s) {$3 = "SHA256"; $4 = s[$2]} {print}' "$list.sha256" "$list" > "$list.new" && mv -f "$list.new" "$list"
-  echo "[provision] $(wc -l < "$list") packages, $(awk '{s+=$5} END {printf "%.0f", s/1048576}' "$list") MiB"
-  cut -d' ' -f1-4 "$list" | xargs -r -n 4 -P ` + strconv.Itoa(prefetchDownloads) + ` bash -c 'pvm_fetch_one "$@"' _
+  local total_pkgs total_bytes cached_pkgs=0 cached_bytes=0
+  total_pkgs=$(wc -l < "$list")
+  total_bytes=$(awk '{s+=$5} END {printf "%.0f", s+0}' "$list")
+  while read -r _ f _ _ sz; do
+    if [ -e "/var/cache/apt/archives/$f" ]; then
+      cached_pkgs=$((cached_pkgs + 1))
+      cached_bytes=$((cached_bytes + ${sz:-0}))
+    fi
+  done < "$list"
+  echo "[pvm:prefetch-plan] $total_pkgs $total_bytes $cached_pkgs $cached_bytes"
+  echo "[provision] $total_pkgs packages, $(awk '{s+=$5} END {printf "%.0f", s/1048576}' "$list") MiB"
+  cut -d' ' -f1-5 "$list" | xargs -r -n 5 -P ` + strconv.Itoa(prefetchDownloads) + ` bash -c 'pvm_fetch_one "$@"' _
   if [ -s "$pvm_prefetch_failed" ]; then
     echo "[provision] $(wc -l < "$pvm_prefetch_failed") packages were not prefetched; apt downloads them itself:" >&2
     sed 's/^/  /' "$pvm_prefetch_failed" >&2
@@ -116,12 +127,56 @@ func firefoxSnapScript(distro string, proxy ProxyConfig) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString(`echo "[provision] installing the Firefox snap..."
+	b.WriteString(`echo "[pvm:step] firefox_snap"
+echo "[provision] installing the Firefox snap..."
 apt-get -y install snapd
 snap wait system seed.loaded
 `)
 	proxy.writeSnapProxy(&b)
+	b.WriteString(`pvm_snap_watch_pid=
+pvm_stop_snap_watch() {
+  if [ -n "${pvm_snap_watch_pid:-}" ]; then
+    kill "$pvm_snap_watch_pid" 2>/dev/null || true
+    wait "$pvm_snap_watch_pid" 2>/dev/null || true
+    pvm_snap_watch_pid=
+  fi
+}
+trap pvm_stop_snap_watch EXIT
+(
+  while sleep 1; do
+    curl --unix-socket /run/snapd.socket -fsS 'http://snapd/v2/changes?select=in-progress' 2>/dev/null | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+done = total = 0
+summary = ""
+for ch in d.get("result") or []:
+    for t in ch.get("tasks") or []:
+        p = t.get("progress") or {}
+        if t.get("kind") == "download-snap":
+            td, tt = int(p.get("done") or 0), int(p.get("total") or 0)
+            if tt > 1:
+                done += td
+                total += tt
+                if t.get("status") == "Doing" and not summary:
+                    summary = t.get("summary") or ""
+        elif t.get("status") == "Doing" and not summary:
+            summary = t.get("summary") or ""
+if total > 0:
+    print(f"[pvm:snap] {done} {total} {summary}", flush=True)
+elif summary:
+    print(f"[pvm:snap] 0 0 {summary}", flush=True)
+' 2>/dev/null || true
+  done
+) &
+pvm_snap_watch_pid=$!
+`)
 	b.WriteString("snap install firefox\n")
+	b.WriteString(SnapContentFunc + "snap_content firefox\n")
+	b.WriteString("snap connect firefox:u2f-devices || true\n")
+	b.WriteString("pvm_stop_snap_watch\ntrap - EXIT\n")
 	return b.String()
 }
 
@@ -174,6 +229,7 @@ fi
 		proxy.writeProvisionEnv(&b)
 		return b.String()
 	}() + `
+echo "[pvm:step] prefetch"
 echo "[provision] adding the xpra APT repository..."
 ` + XpraRepoScript + `
 echo "[provision] updating package lists..."
@@ -184,13 +240,17 @@ apt-cache show ` + strings.Join(XpraPackages, " ") + ` >/dev/null 2>&1 || { echo
 ` + prefetchScript(distro) + `
 echo "[provision] downloading packages in parallel..."
 pvm_prefetch
+` + firefoxSnapScript(distro, proxy) + `echo "[pvm:step] apt"
+pvm_apt_total=$({ apt-get -s upgrade; apt-get -s install ` + goldenInstallArgs(distro) + `; apt-get -s install --no-install-recommends ` + strings.Join(XpraPackages, " ") + `; } 2>/dev/null | awk '/^Conf / {seen[$2]=1} END {print length(seen)+0}')
+echo "[pvm:apt-total] $pvm_apt_total"
 echo "[provision] upgrading system packages (this may take 5-10 minutes)..."
 apt-get -y upgrade
-` + firefoxSnapScript(distro, proxy) + `echo "[provision] installing docker, build tools, and desktop packages (this may take 10-15 minutes)..."
+echo "[provision] installing docker, build tools, and desktop packages (this may take 10-15 minutes)..."
 apt-get -y install ` + goldenInstallArgs(distro) + `
 # without recommends: they pull in CUPS and a web client
 apt-get -y install --no-install-recommends ` + strings.Join(XpraPackages, " ") + `
 ` + XpraMaskScript + `
+echo "[pvm:step] config"
 echo "[provision] configuring desktop environment..."
 cat > /etc/environment.d/ibus.conf <<'EOF'
 GTK_IM_MODULE=ibus
@@ -254,6 +314,10 @@ install -d -m 0755 /etc/ssh/sshd_config.d
 printf 'MaxStartups 64:30:128\n' > /etc/ssh/sshd_config.d/10-pvm-max-startups.conf
 chmod 0644 /etc/ssh/sshd_config.d/10-pvm-max-startups.conf
 
+install -d -m 0755 /etc/modules-load.d
+printf 'uhid\n' > /etc/modules-load.d/pvm-uhid.conf
+chmod 0644 /etc/modules-load.d/pvm-uhid.conf
+
 echo "[provision] cleaning up and preparing image for cloning..."
 # scrub machine-specific state so clones re-run cloud-init cleanly
 apt-get clean
@@ -281,6 +345,7 @@ echo "[provision] finalizing golden image (removing build user)..."
 		return b.String()
 	}() + `userdel -rf ` + buildUser + `
 getent passwd ` + buildUser + ` >/dev/null && { echo "build user ` + buildUser + ` still exists; refusing to seal the golden image" >&2; exit 1; } || true
+echo "[pvm:sealed]"
 echo "[provision] golden image provisioning complete"
 fstrim -av || true
 sync
