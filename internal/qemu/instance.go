@@ -266,5 +266,7 @@ func firstLine(s string) string {
 // accelerator fails the same way, so it is no reason to fall back.
 func socketBindFailed(err error) bool {
 	msg := err.Error()
-	return strings.Contains(msg, "Failed to bind socket") || strings.Contains(msg, "Could not set up host forwarding rule")
+	return strings.Contains(msg, "Failed to bind socket") ||
+		strings.Contains(msg, "Could not set up host forwarding rule") ||
+		strings.Contains(msg, "Failed to find an available port")
 }

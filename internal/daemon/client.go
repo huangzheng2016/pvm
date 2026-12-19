@@ -139,6 +139,17 @@ func ensureReady(c *Client) error {
 
 // The stop marker prevents an explicit daemon stop from being undone by autospawn.
 func Ensure(p *paths.Paths) (*Client, error) {
+	return ensureDaemon(p, false)
+}
+
+// EnsureAtLogin starts the daemon with --at-login when it is not already
+// running, so login tasks (such as Windows Task Scheduler) keep background
+// gateway pre-warming and autostart VMs in eco mode.
+func EnsureAtLogin(p *paths.Paths) (*Client, error) {
+	return ensureDaemon(p, true)
+}
+
+func ensureDaemon(p *paths.Paths, atLogin bool) (*Client, error) {
 	c := NewClient(p)
 	if c.Healthy() {
 		return c, ensureReady(c)
@@ -168,7 +179,11 @@ func Ensure(p *paths.Paths) (*Client, error) {
 		return nil, err
 	}
 	defer logf.Close()
-	cmd := exec.Command(exe, "daemon", "run")
+	args := []string{"daemon", "run"}
+	if atLogin {
+		args = append(args, "--at-login")
+	}
+	cmd := exec.Command(exe, args...)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	fsutil.ConfigureDaemonCmd(cmd)

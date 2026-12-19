@@ -48,6 +48,7 @@ func setupGatewayDeployTest(t *testing.T, content string) (*Server, string, stri
 printf '%s\n' "$*" >> "$PVM_TEST_GW_LOG"
 case "$*" in
   *sha256sum*) printf '%s /usr/local/bin/pvm-gateway\n' "$PVM_TEST_GW_SHA" ;;
+  */proc/cmdline*) printf '%s\n' "${PVM_TEST_GW_CMDLINE:-BOOT_IMAGE=/vmlinuz}" ;;
   *cloud-init*)
     if [ -n "${PVM_TEST_GW_BLOCKED:-}" ]; then
       printf blocked > "$PVM_TEST_GW_BLOCKED"
@@ -104,10 +105,64 @@ func TestGatewayAgentDeploymentRestartsForNewBinary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"cloud-init", "install -m 0755", "systemctl restart"} {
+	for _, want := range []string{"cloud-init", "install -m 0755", "05-pvm-uplink.network", "20-pvm-cluster-links.network", "/etc/netplan/50-cloud-init.yaml", "systemctl restart"} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("missing %q in gateway deployment:\n%s", want, data)
 		}
+	}
+}
+
+func TestEnsureGatewayKernelArgsSkipsCloudInitWhenCmdlineMatches(t *testing.T) {
+	s, log, _ := setupGatewayDeployTest(t, "current gateway")
+	cl := s.Clusters.Get(1)
+	spec, err := s.getSpec(cl.Gateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.KernelArgs = "noxsave"
+	spec.KernelArgsPending = false
+	if err := spec.Save(s.P); err != nil {
+		t.Fatal(err)
+	}
+	s.cacheSpec(spec)
+	s.TC = &qemu.Toolchain{Build: &qemu.BuildIdentity{ID: "official", Source: "official", Version: "11.1.3"}}
+	s.Accel = qemu.AccelWHPX
+
+	proc := exec.Command("/bin/sleep", "30")
+	if err := proc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proc.Process.Kill(); _, _ = proc.Process.Wait() }()
+	ident, err := qemu.IdentityOf(proc.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := json.Marshal(qemu.RunState{PID: proc.Process.Pid, Ident: ident, Accel: qemu.AccelWHPX, Started: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.P.VMDir(spec.Name), "run.json"), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PVM_TEST_GW_CMDLINE", "BOOT_IMAGE=/vmlinuz-7.0.0-48-generic ro console=ttyS0 noxsave")
+	t.Setenv("PVM_TEST_GW_CLOUD_INIT_FAIL", "1")
+
+	restarted, err := s.ensureGatewayKernelArgs(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("ensureGatewayKernelArgs failed when cmdline already matches: %v", err)
+	}
+	if restarted {
+		t.Fatal("expected no restart when cmdline already matches")
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "cat /proc/cmdline") {
+		t.Fatalf("expected /proc/cmdline check:\n%s", data)
+	}
+	if strings.Contains(string(data), "cloud-init") {
+		t.Fatalf("must not wait on cloud-init when /proc/cmdline already matches:\n%s", data)
 	}
 }
 

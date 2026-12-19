@@ -137,6 +137,46 @@ func (s *Server) powerEcoBoot(name string) {
 	p.mu.Unlock()
 }
 
+func (s *Server) isPowerEcoBoot(name string) bool {
+	p := &s.power
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	v := p.vms[name]
+	return v != nil && v.ecoBoot && time.Now().Before(v.ecoBootEnd)
+}
+
+func (s *Server) vmPowerReady(sp *vm.Spec) bool {
+	if sp == nil {
+		return false
+	}
+	if sp.Role == "gateway" {
+		if sp.ClusterID == 0 {
+			return true
+		}
+		return s.isGatewayAgentReady(sp.ClusterID)
+	}
+	return s.vmReady(sp.Name)
+}
+
+// seedPowerThreads records vCPU thread IDs obtained while the caller holds the
+// VM lock (for example during parallel cold boot), so the next powerStep tick
+// applies eco/perf core placement immediately instead of waiting for LockVM.
+func (s *Server) seedPowerThreads(name string, st *qemu.RunState, cpus int, tids []int) {
+	if !qemu.PowerSupported() || st == nil || len(tids) == 0 {
+		return
+	}
+	now := time.Now()
+	s.power.mu.Lock()
+	v := s.power.vm(name)
+	if v.pid != st.PID || !v.started.Equal(st.Started) {
+		v.pid, v.started, v.cpus = st.PID, st.Started, cpus
+		v.applied, v.lastAt, v.load, v.busyTicks, v.idleSince, v.err = "", time.Time{}, 0, 0, time.Time{}, ""
+		v.mode, v.since, v.reason = "", now, reasonUnknown
+	}
+	v.tids = append([]int(nil), tids...)
+	s.power.mu.Unlock()
+}
+
 // decidePower picks v's mode from its load sample and holds. It updates
 // v's counters but not v.mode.
 func decidePower(v *powerVM, now time.Time, auto, ready bool) (qemu.PowerMode, string) {
@@ -249,7 +289,7 @@ func (s *Server) powerStep(now time.Time) {
 			continue
 		}
 		seen[sp.Name] = true
-		ready := sp.Role == "gateway" || s.vmReady(sp.Name)
+		ready := s.vmPowerReady(sp)
 		s.power.mu.Lock()
 		v := s.power.vm(sp.Name)
 		if v.pid != st.PID || !v.started.Equal(st.Started) {

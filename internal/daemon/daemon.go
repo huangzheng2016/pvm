@@ -130,6 +130,13 @@ type Server struct {
 	syncForwards func(clusterID int) error
 	// applyWait replaces waitGatewayApplied in tests without a gateway agent.
 	applyWait func(ctx context.Context, gw *vm.Spec, sum string) error
+	// Optional hooks for unit-testing parallel cold-boot ordering without QEMU.
+	ensureLinkFn    func(ctx context.Context, cl *cluster.Cluster, vmName string) error
+	finishClusterFn func(ctx context.Context, cl *cluster.Cluster) error
+	setNICLinkFn    func(spec *vm.Spec, inst *qemu.Instance, up bool) error
+	startInstFn     func(inst *qemu.Instance) error
+	stopInstFn      func(inst *qemu.Instance) error
+	prewarmWG       sync.WaitGroup
 
 	wsMountOnce sync.Once
 	wsMount     *mountSupervisor
@@ -1033,26 +1040,61 @@ func (s *Server) rollbackFailedCreate(spec *vm.Spec, cl *cluster.Cluster) error 
 	return nil
 }
 
-func (s *Server) prepareClusterStart(ctx context.Context, spec *vm.Spec) error {
-	if spec.Role == "gateway" || spec.ClusterID == 0 {
-		return nil
-	}
-	cl, err := s.ensureCluster(spec.ClusterID)
-	if err != nil {
-		return err
-	}
-	if err := s.ensureLinkRetry(ctx, cl, spec.Name); err != nil {
-		return err
+func (s *Server) finishClusterStart(ctx context.Context, cl *cluster.Cluster) error {
+	if s.finishClusterFn != nil {
+		return s.finishClusterFn(ctx, cl)
 	}
 	// Provision the agent before pushing its first config: a gateway under
 	// TCG may need several minutes for cloud-init, longer than the retry loop.
 	if err := s.deployGatewayAgentCtx(ctx, cl); err != nil {
 		return fmt.Errorf("deploy gateway agent: %w", err)
 	}
-	// The gateway agent and DHCP mapping must both be ready before the user
-	// VM boots; slow TCG starts can exhaust networkd-wait-online otherwise.
 	if err := s.pushGatewayConfigRetryCtx(ctx, cl.ID); err != nil {
 		return err
+	}
+	return nil
+}
+
+func (s *Server) prepareClusterStart(ctx context.Context, spec *vm.Spec) error {
+	if spec.Role == "gateway" || spec.ClusterID == 0 {
+		return nil
+	}
+	cl, _, err := s.ensureClusterWithMode(spec.ClusterID, s.isPowerEcoBoot(spec.Name))
+	if err != nil {
+		return err
+	}
+	if err := s.ensureLinkRetry(ctx, cl, spec.Name); err != nil {
+		return err
+	}
+	return s.finishClusterStart(ctx, cl)
+}
+
+func (s *Server) setVMNICLink(spec *vm.Spec, inst *qemu.Instance, up bool) error {
+	if s.setNICLinkFn != nil {
+		return s.setNICLinkFn(spec, inst, up)
+	}
+	var q *qemu.QMP
+	var err error
+	for i := 0; i < 10; i++ {
+		q, err = qemu.DialQMP(s.P.QMPSock(spec.Name))
+		if err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil {
+		return fmt.Errorf("qmp dial %s: %w", spec.Name, err)
+	}
+	defer q.Close()
+	if err := q.SetLink("nic0", up); err != nil {
+		return fmt.Errorf("set_link nic0 up=%v: %w", up, err)
+	}
+	if !up {
+		if tids, terr := q.VCPUThreads(); terr == nil && len(tids) > 0 {
+			if st, rerr := inst.Running(); rerr == nil && st != nil {
+				s.seedPowerThreads(spec.Name, st, spec.CPUs, tids)
+			}
+		}
 	}
 	return nil
 }
@@ -1063,15 +1105,19 @@ func (s *Server) startVM(ctx context.Context, spec *vm.Spec) (*qemu.Instance, *q
 
 func (s *Server) startVMWithProgress(ctx context.Context, spec *vm.Spec, tr *progress.Tracker) (*qemu.Instance, *qemu.SnapshotManifest, error) {
 	if spec.Role == "gateway" {
+		cl := s.clustersByGatewayName(spec.Name)
+		preRunning := s.runningClusterMembers(cl)
 		if err := s.refreshSockets(spec); err != nil {
 			return nil, nil, err
 		}
+		s.powerStartHold(spec.Name)
 		inst := s.instance(spec)
 		if err := inst.Start(); err != nil {
 			return nil, nil, err
 		}
-		if cl := s.clustersByGatewayName(spec.Name); cl != nil {
-			go s.onGatewayStarted(cl)
+		if cl != nil {
+			s.updateClusterStatus(cl.ID, func(cs *ClusterStatus) { cs.GatewayRunning = true; cs.GatewayAgentReady = false })
+			go s.onGatewayStarted(cl, preRunning)
 		}
 		s.watchVM(spec)
 		return inst, nil, nil
@@ -1082,16 +1128,36 @@ func (s *Server) startVMWithProgress(ctx context.Context, spec *vm.Spec, tr *pro
 	if err := s.refreshSockets(spec); err != nil {
 		return nil, nil, err
 	}
-	if tr != nil {
-		tr.Start("gateway", "starting gateway and pushing route")
+
+	var (
+		cl          *cluster.Cluster
+		gwSpec      *vm.Spec
+		gwPIDBefore int
+	)
+	if spec.ClusterID > 0 {
+		if tr != nil {
+			tr.Start("gateway", "starting gateway and pushing route")
+		}
+		var err error
+		cl, _, err = s.ensureClusterWithMode(spec.ClusterID, s.isPowerEcoBoot(spec.Name))
+		if err != nil {
+			return nil, nil, err
+		}
+		if gs, gerr := s.getSpec(cl.Gateway); gerr == nil {
+			gwSpec = gs
+			if gst, rerr := s.instance(gs).Running(); rerr == nil && gst != nil {
+				gwPIDBefore = gst.PID
+			}
+		}
+		if s.ensureLinkFn != nil {
+			if err := s.ensureLinkFn(ctx, cl, spec.Name); err != nil {
+				return nil, nil, err
+			}
+		} else if err := s.ensureLinkRetry(ctx, cl, spec.Name); err != nil {
+			return nil, nil, err
+		}
 	}
-	if err := s.prepareClusterStart(ctx, spec); err != nil {
-		return nil, nil, err
-	}
-	if tr != nil {
-		tr.Done("gateway", "route active", true)
-		tr.Start("boot", "starting QEMU")
-	}
+
 	if err := s.applyVirglNext(spec); err != nil {
 		return nil, nil, err
 	}
@@ -1100,8 +1166,94 @@ func (s *Server) startVMWithProgress(ctx context.Context, spec *vm.Spec, tr *pro
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := inst.Start(); err != nil {
-		return nil, nil, err
+
+	startInst := func() error {
+		if s.startInstFn != nil {
+			return s.startInstFn(inst)
+		}
+		return inst.Start()
+	}
+	stopInst := func() {
+		if s.stopInstFn != nil {
+			_ = s.stopInstFn(inst)
+			return
+		}
+		_ = inst.Stop()
+	}
+
+	// Hardware-accelerated cold boots overlap user VM UEFI/kernel boot with
+	// gateway boot + config push while keeping nic0 carrier down until
+	// pvm-gateway confirms routes and kill-switch rules are active.
+	parallelBoot := spec.ClusterID > 0 && man == nil && inst.Cfg.Accel != qemu.AccelTCG && gwSpec != nil && !gwSpec.KernelArgsPending
+	if parallelBoot {
+		if err := startInst(); err != nil {
+			return nil, nil, err
+		}
+		if err := s.setVMNICLink(spec, inst, false); err != nil {
+			stopInst()
+			return nil, nil, fmt.Errorf("gate cluster link before route ready: %w", err)
+		}
+		if tr != nil {
+			tr.Detail("gateway", "booting VM and gateway in parallel")
+		}
+		if err := s.finishClusterStart(ctx, cl); err != nil {
+			stopInst()
+			return nil, nil, err
+		}
+		if s.startInstFn == nil {
+			st, rerr := inst.Running()
+			if rerr != nil {
+				stopInst()
+				return nil, nil, rerr
+			}
+			if st == nil {
+				return nil, nil, fmt.Errorf("vm %s exited during gateway setup", spec.Name)
+			}
+			gwStAfter, gerr := s.instance(gwSpec).Running()
+			if gerr != nil {
+				stopInst()
+				return nil, nil, gerr
+			}
+			if gwStAfter == nil {
+				stopInst()
+				return nil, nil, fmt.Errorf("gateway %s stopped during setup", cl.Gateway)
+			}
+			if gwPIDBefore != 0 && gwStAfter.PID != gwPIDBefore {
+				if err := s.ensureLinkRetry(ctx, cl, spec.Name); err != nil {
+					stopInst()
+					return nil, nil, err
+				}
+				if err := s.repairClientLinkNoLock(cl, spec); err != nil {
+					stopInst()
+					return nil, nil, fmt.Errorf("repair cluster link after gateway restart: %w", err)
+				}
+			} else if err := s.setVMNICLink(spec, inst, true); err != nil {
+				stopInst()
+				return nil, nil, fmt.Errorf("enable cluster link: %w", err)
+			}
+		} else if err := s.setVMNICLink(spec, inst, true); err != nil {
+			stopInst()
+			return nil, nil, fmt.Errorf("enable cluster link: %w", err)
+		}
+		if tr != nil {
+			tr.Done("gateway", "route active", true)
+			tr.Start("boot", "starting QEMU")
+		}
+	} else {
+		if spec.ClusterID > 0 {
+			if err := s.finishClusterStart(ctx, cl); err != nil {
+				return nil, nil, err
+			}
+			if tr != nil {
+				tr.Done("gateway", "route active", true)
+				tr.Start("boot", "starting QEMU")
+			}
+		} else if tr != nil {
+			tr.Start("boot", "starting QEMU")
+		}
+		if err := startInst(); err != nil {
+			return nil, nil, err
+		}
 	}
 	s.setDesiredRunning(spec.Name, true)
 	s.watchVM(spec)
@@ -1678,11 +1830,30 @@ func (s *Server) recoverClusters(ctx ...context.Context) {
 	}
 }
 
+func (s *Server) clusterHasActiveUserVM(cl *cluster.Cluster) bool {
+	if cl == nil {
+		return false
+	}
+	for _, vn := range cl.VMs {
+		spec, err := s.getSpec(vn.Name)
+		if err != nil || spec.Role == "gateway" {
+			continue
+		}
+		if st, err := s.instance(spec).Running(); err == nil && st != nil {
+			return true
+		}
+		if s.getVMStatus(spec.Name).DesiredRunning {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) recoverClustersOnce() bool {
 	healthy := true
 	for _, cl := range s.Clusters.List() {
 		s.updateClusterStatus(cl.ID, func(cs *ClusterStatus) { cs.GatewayRunning = false; cs.GatewayAgentReady = false })
-		if _, err := s.ensureCluster(cl.ID); err != nil {
+		if _, _, err := s.ensureClusterWithMode(cl.ID, !s.clusterHasActiveUserVM(cl)); err != nil {
 			// Without a usable QEMU the gateway cannot start. The cluster
 			// waits (nothing forwards its traffic, so its VMs stay cut
 			// off) without making the daemon unready: pvm ls, rm and

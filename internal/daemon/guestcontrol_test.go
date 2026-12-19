@@ -390,14 +390,11 @@ func TestControlWatchLoopConnectReconnectStop(t *testing.T) {
 	s.watchVM(dev1) // bumps the watch generation like a real start
 	s.ensureControlWatcher(dev1)
 
-	waitFor(t, 5*time.Second, func() bool { return fake.connections() == 1 })
-	if got := cachedAgentCount(s, "dev1"); got != 1 {
-		t.Fatalf("cached agent clients = %d", got)
-	}
+	waitFor(t, 5*time.Second, func() bool { return fake.connections() == 1 && cachedAgentCount(s, "dev1") == 1 })
 
 	// Dropping the channel makes the watcher redial, not stack.
 	dropCachedAgent(s, "dev1")
-	waitFor(t, 5*time.Second, func() bool { return fake.connections() == 1 })
+	waitFor(t, 5*time.Second, func() bool { return fake.connections() == 1 && cachedAgentCount(s, "dev1") == 1 })
 	if fake.maxConnections() > 1 {
 		t.Fatalf("watcher leaked parallel connections, max %d", fake.maxConnections())
 	}

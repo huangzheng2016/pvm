@@ -2,6 +2,7 @@ package qemu
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,5 +83,20 @@ func TestRunningRejectsInvalidIdentity(t *testing.T) {
 		if _, err := in.Running(); err == nil {
 			t.Fatalf("invalid identity accepted: %s", state)
 		}
+	}
+}
+
+func TestSocketBindFailed(t *testing.T) {
+	for _, msg := range []string{
+		"qemu: Failed to bind socket: Address already in use",
+		"qemu: Could not set up host forwarding rule 'tcp:127.0.0.1:10024-:22'",
+		"qemu: -chardev socket,id=pvmagent,host=127.0.0.1,port=57619,server=on: Failed to find an available port: address in use",
+	} {
+		if !socketBindFailed(errors.New(msg)) {
+			t.Errorf("expected socketBindFailed=true for %q", msg)
+		}
+	}
+	if socketBindFailed(errors.New("WHPX: No accelerator found")) {
+		t.Error("expected socketBindFailed=false for WHPX accelerator error")
 	}
 }

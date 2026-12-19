@@ -347,7 +347,17 @@ func (a *Agent) Run() error {
 				}
 			}
 		}
-		a.reconcileLinks()
+		if a.reconcileLinks() && len(lastCfg) > 0 {
+			var c Config
+			if err := json.Unmarshal(lastCfg, &c); err == nil {
+				log.Printf("uplink interface changed; reapplying network")
+				if err := a.applyNetwork(&c); err != nil {
+					log.Printf("apply network after uplink change: %v", err)
+				} else {
+					lastReconcile = time.Now()
+				}
+			}
+		}
 		a.exits.SweepLearned(time.Now())
 		select {
 		case <-a.stop:

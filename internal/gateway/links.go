@@ -3,10 +3,25 @@ package gateway
 import (
 	"fmt"
 	"log"
+	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+)
+
+const slirpDefaultMAC = "52:54:00:12:34:56"
+
+var (
+	uplinkIfaceFn  = uplinkIface
+	listIfacesFn   = listIfaces
+	ifaceMasterFn  = ifaceMaster
+	ifaceMACFn     = ifaceMAC
+	ifaceHasIPv4Fn = ifaceHasIPv4
+	isRootBusNICFn = isRootBusNIC
+	runLinkCmd     = run
 )
 
 // fake-ip policy routing: the fakeip chain marks matching flows (UDP is
@@ -24,9 +39,15 @@ const (
 // applyNetwork creates br0, assigns the gateway address, enables
 // forwarding and renders the nftables ruleset from the config.
 func (a *Agent) applyNetwork(c *Config) error {
-	upl, err := uplinkIface()
+	upl, err := uplinkIfaceFn()
 	if err != nil {
 		return fmt.Errorf("uplink: %w", err)
+	}
+	if master, _ := ifaceMasterFn(upl); master == a.br {
+		log.Printf("detach uplink %s from %s", upl, a.br)
+		if err := runLinkCmd("ip", "link", "set", upl, "nomaster"); err != nil {
+			return fmt.Errorf("detach uplink %s from %s: %w", upl, a.br, err)
+		}
 	}
 	a.mu.Lock()
 	a.upl = upl
@@ -65,12 +86,17 @@ func (a *Agent) checkNFT(c *Config) error {
 	if err != nil {
 		return fmt.Errorf("list pvm table: %w", err)
 	}
-	upl := a.upl
-	if upl == "" {
-		upl, err = uplinkIface()
-		if err != nil {
-			return err
+	a.mu.Lock()
+	cachedUpl := a.upl
+	a.mu.Unlock()
+	upl := cachedUpl
+	if curUpl, err := uplinkIfaceFn(); err == nil {
+		if cachedUpl != "" && curUpl != cachedUpl {
+			return fmt.Errorf("uplink changed from %s to %s", cachedUpl, curUpl)
 		}
+		upl = curUpl
+	} else if upl == "" {
+		return fmt.Errorf("uplink: %w", err)
 	}
 	// nft pads marks to 8 hex digits and flattens single-element oifname
 	// sets; each required rule lists the accepted spellings.
@@ -191,38 +217,147 @@ func uplinkIface() (string, error) {
 	return "", fmt.Errorf("no default route in %q", out)
 }
 
-// reconcileLinks enslaves hot-plugged NICs into br0. Any non-uplink,
-// non-bridge physical interface is assumed to be a VM link.
-func (a *Agent) reconcileLinks() {
+// reconcileLinks enslaves hot-plugged VM NICs into br0, detaches any uplink
+// interface that was previously enslaved by mistake, and reports whether the
+// active default-route uplink changed name since applyNetwork last ran.
+func (a *Agent) reconcileLinks() bool {
 	a.mu.Lock()
 	upl, br := a.upl, a.br
 	a.mu.Unlock()
-	if upl == "" {
-		return
+	if br == "" {
+		return false
 	}
-	entries, err := listIfaces()
+	liveUpl, _ := uplinkIfaceFn()
+	if upl == "" && liveUpl == "" {
+		return false
+	}
+	entries, err := listIfacesFn()
 	if err != nil {
-		return
+		return liveUpl != "" && upl != "" && liveUpl != upl
 	}
-	known := map[string]bool{"lo": true, upl: true, br: true}
 	sort.Strings(entries)
 	for _, ifname := range entries {
-		if known[ifname] || strings.HasPrefix(ifname, "veth") || strings.HasPrefix(ifname, "docker") || strings.HasPrefix(ifname, "pvmwg") {
+		if ifname == "lo" || ifname == br || strings.HasPrefix(ifname, "veth") || strings.HasPrefix(ifname, "docker") || strings.HasPrefix(ifname, "pvmwg") {
 			continue
 		}
-		master, _ := ifaceMaster(ifname)
+		master, _ := ifaceMasterFn(ifname)
+		if isProtectedUplink(ifname, upl, liveUpl) {
+			if master == br {
+				log.Printf("detach uplink %s from %s", ifname, br)
+				if err := runLinkCmd("ip", "link", "set", ifname, "nomaster"); err != nil {
+					log.Printf("detach uplink %s: %v", ifname, err)
+				}
+			}
+			continue
+		}
 		if master == br {
 			continue
 		}
 		log.Printf("enslave %s into %s", ifname, br)
-		if err := run("ip", "link", "set", ifname, "master", br); err != nil {
+		if err := runLinkCmd("ip", "link", "set", ifname, "master", br); err != nil {
 			log.Printf("enslave %s: %v", ifname, err)
 			continue
 		}
-		if err := run("ip", "link", "set", ifname, "up"); err != nil {
+		if err := runLinkCmd("ip", "link", "set", ifname, "up"); err != nil {
 			log.Printf("link up %s: %v", ifname, err)
 		}
 	}
+	return liveUpl != "" && upl != "" && liveUpl != upl
+}
+
+func isProtectedUplink(ifname, cachedUpl, liveUpl string) bool {
+	if ifname == cachedUpl || (liveUpl != "" && ifname == liveUpl) {
+		return true
+	}
+	if strings.EqualFold(ifaceMACFn(ifname), slirpDefaultMAC) {
+		return true
+	}
+	if isRootBusNICFn(ifname) {
+		return true
+	}
+	return ifaceHasIPv4Fn(ifname)
+}
+
+func ifaceMAC(ifname string) string {
+	b, err := os.ReadFile("/sys/class/net/" + ifname + "/address")
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(string(b)))
+}
+
+func ifaceHasIPv4(ifname string) bool {
+	ifi, err := net.InterfaceByName(ifname)
+	if err != nil {
+		return false
+	}
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		switch v := addr.(type) {
+		case *net.IPNet:
+			if v.IP != nil && v.IP.To4() != nil {
+				return true
+			}
+		case *net.IPAddr:
+			if v.IP != nil && v.IP.To4() != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isRootBusNIC reports whether ifname sits directly on PCI root bus 0000:00
+// (where QEMU places the boot SLIRP NIC) rather than behind a hotplug
+// pcie-root-port bridge (0000:00:XX.Y/0000:BB:00.0).
+func isRootBusNIC(ifname string) bool {
+	target, err := filepath.EvalSymlinks("/sys/class/net/" + ifname + "/device")
+	if err != nil {
+		return false
+	}
+	return isRootBusPCIDevicePath(target)
+}
+
+func isRootBusPCIDevicePath(sysPath string) bool {
+	var bdfs []string
+	for _, seg := range strings.Split(filepath.ToSlash(sysPath), "/") {
+		if isPCIBDF(seg) {
+			bdfs = append(bdfs, seg)
+		}
+	}
+	if len(bdfs) != 1 {
+		return false
+	}
+	bdf := bdfs[0]
+	bus := bdf[len(bdf)-7 : len(bdf)-5]
+	return bus == "00"
+}
+
+func isPCIBDF(seg string) bool {
+	n := len(seg)
+	if n < 12 {
+		return false
+	}
+	if seg[n-2] != '.' || seg[n-5] != ':' || seg[n-8] != ':' {
+		return false
+	}
+	return isHex(seg[:n-8]) && isHex(seg[n-7:n-5]) && isHex(seg[n-4:n-2]) && isHex(seg[n-1:])
+}
+
+func isHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func listIfaces() ([]string, error) {

@@ -149,6 +149,13 @@ func (s *Server) updateClusterStatus(id int, update func(*ClusterStatus)) {
 	cs.UpdatedAt = time.Now()
 }
 
+func (s *Server) isGatewayAgentReady(id int) bool {
+	s.clusterMu.Lock()
+	defer s.clusterMu.Unlock()
+	cs := s.clusterStatus[id]
+	return cs != nil && cs.GatewayRunning && cs.GatewayAgentReady
+}
+
 func (s *Server) markClusterError(id int, err error) {
 	msg := ""
 	if err != nil {

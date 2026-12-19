@@ -57,15 +57,23 @@ func (s *Server) handleAutostartRun(w http.ResponseWriter, r *http.Request) {
 
 // autostartVMs starts every stopped VM with autostart in the background,
 // in eco until it is ready so that it stays out of the way of a login,
-// and returns their names.
+// pre-warms stopped cluster gateways in eco when user VMs exist, and
+// returns the user VM names being started.
 func (s *Server) autostartVMs() []string {
 	specs, err := vm.ListAll(s.P)
 	if err != nil {
 		log.Printf("autostart: %v", err)
 	}
 	names := []string{}
+	clusters := map[int]bool{}
 	for _, sp := range specs {
-		if !sp.Autostart || sp.Role == "gateway" {
+		if sp.Role == "gateway" {
+			continue
+		}
+		if sp.ClusterID > 0 {
+			clusters[sp.ClusterID] = true
+		}
+		if !sp.Autostart {
 			continue
 		}
 		if st, err := s.instance(sp).Running(); err != nil || st != nil {
@@ -74,7 +82,22 @@ func (s *Server) autostartVMs() []string {
 		names = append(names, sp.Name)
 		go s.autostartVM(sp.Name)
 	}
+	if s.Clusters != nil {
+		for cid := range clusters {
+			s.prewarmWG.Add(1)
+			go func(id int) {
+				defer s.prewarmWG.Done()
+				s.prewarmClusterEco(id)
+			}(cid)
+		}
+	}
 	return names
+}
+
+func (s *Server) prewarmClusterEco(clusterID int) {
+	if _, _, err := s.ensureClusterWithMode(clusterID, true); err != nil && !qemu.IsUnusable(err) {
+		log.Printf("autostart: prewarm cluster %d gateway: %v", clusterID, err)
+	}
 }
 
 func (s *Server) autostartVM(name string) {

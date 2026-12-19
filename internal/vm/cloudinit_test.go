@@ -48,6 +48,34 @@ func TestGatewayUserDataDoesNotNeedPackageDownloads(t *testing.T) {
 	}
 }
 
+func TestGatewayUserDataNetworkdIsolation(t *testing.T) {
+	ud, err := gatewayUserData(&Spec{Name: "pvm-gw1", User: "pvmgw", Role: "gateway", GuestUID: 1000, ClusterID: 1}, "ssh-ed25519 AAAA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(ud)
+	for _, want := range []string{
+		GatewayCloudInitNetCfgPath,
+		"config: disabled",
+		GatewayUplinkNetworkPath,
+		"MACAddress=52:54:00:12:34:56",
+		"DHCP=ipv4",
+		GatewayClusterLinksNetworkPath,
+		"Unmanaged=yes",
+		"RequiredForOnline=no",
+		"After=network.target",
+		"/etc/netplan/50-cloud-init.yaml",
+		"networkctl reload || true",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("gateway user-data missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "network-online.target") {
+		t.Errorf("pvm-gateway.service must not block on network-online.target:\n%s", out)
+	}
+}
+
 func TestUserDataRegionProfile(t *testing.T) {
 	plain := &Spec{Name: "dev1", User: "u", GuestUID: 501}
 	ud, err := userData(plain, "ssh-ed25519 AAAA", nil)

@@ -78,7 +78,12 @@ func CmdDaemon(args []string) int {
 			return fatalf("usage: pvm daemon start [--at-login]")
 		}
 		os.Remove(p.DaemonStopMark())
-		c, err := daemon.Ensure(p)
+		var c *daemon.Client
+		if atLogin {
+			c, err = daemon.EnsureAtLogin(p)
+		} else {
+			c, err = daemon.Ensure(p)
+		}
 		if err != nil {
 			return fatalf("%v", err)
 		}

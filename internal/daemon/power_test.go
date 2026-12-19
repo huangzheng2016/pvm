@@ -105,4 +105,28 @@ func TestDecidePower(t *testing.T) {
 			t.Fatalf("eco boot ends after ecoBootMax: %s", m)
 		}
 	})
+
+	t.Run("gateway eco prewarm stays eco until ready then idle", func(t *testing.T) {
+		v := &powerVM{cpus: 1, ecoBoot: true, ecoBootEnd: at(600)}
+		for s := 0; s < 5; s++ {
+			if m := step(v, at(s), 0.95, true, false); m != qemu.PowerEco || v.reason != reasonLogin {
+				t.Fatalf("booting eco gateway left eco at %ds: %s %s", s, m, v.reason)
+			}
+		}
+		if m := step(v, at(5), 0.02, true, true); m != qemu.PowerEco || v.reason != reasonIdle {
+			t.Fatalf("ready idle gateway should remain eco: %s %s", m, v.reason)
+		}
+	})
+
+	t.Run("gateway eco prewarm promotes to perf on manual start", func(t *testing.T) {
+		v := &powerVM{cpus: 1, ecoBoot: true, ecoBootEnd: at(600)}
+		if m := step(v, at(0), 0.95, true, false); m != qemu.PowerEco || v.reason != reasonLogin {
+			t.Fatalf("initial eco prewarm: %s %s", m, v.reason)
+		}
+		// powerStartHold flips startHold=true, ecoBoot=false.
+		v.startHold, v.ecoBoot = true, false
+		if m := step(v, at(1), 0.95, true, false); m != qemu.PowerPerf || v.reason != reasonStart {
+			t.Fatalf("promoted gateway must enter perf(start): %s %s", m, v.reason)
+		}
+	})
 }

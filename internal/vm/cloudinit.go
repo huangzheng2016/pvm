@@ -202,14 +202,28 @@ func grubKernelArgsFile(spec *Spec) map[string]any {
 	}
 }
 
-func gatewayUserData(spec *Spec, sshPub string) ([]byte, error) {
-	if err := ValidateKernelArgs(spec.KernelArgs); err != nil {
-		return nil, err
-	}
-	unit := `[Unit]
+const (
+	// GatewayCloudInitNetCfgPath disables cloud-init netplan regeneration so
+	// PCI slot shifts cannot leave a stale set-name rule renaming the live
+	// SLIRP uplink mid-boot.
+	GatewayCloudInitNetCfgPath    = "/etc/cloud/cloud.cfg.d/99-pvm-network.cfg"
+	GatewayCloudInitNetCfgContent = "network: {config: disabled}\n"
+
+	// GatewayUplinkNetworkPath configures the gateway's SLIRP uplink by its
+	// fixed QEMU default MAC regardless of PCI slot name.
+	GatewayUplinkNetworkPath    = "/etc/systemd/network/05-pvm-uplink.network"
+	GatewayUplinkNetworkContent = "[Match]\nMACAddress=52:54:00:12:34:56\n\n[Network]\nDHCP=ipv4\nIPv6AcceptRA=no\n\n[DHCPv4]\nRouteMetric=100\n"
+
+	// GatewayClusterLinksNetworkPath keeps hot-plugged VM NICs unmanaged by
+	// systemd-networkd so dracut's catch-all DHCP rule does not run on them or
+	// stall systemd-networkd-wait-online.
+	GatewayClusterLinksNetworkPath    = "/etc/systemd/network/20-pvm-cluster-links.network"
+	GatewayClusterLinksNetworkContent = "[Match]\nType=ether\nKind=!*\n\n[Link]\nUnmanaged=yes\nRequiredForOnline=no\n"
+
+	GatewayServiceUnitPath    = "/etc/systemd/system/pvm-gateway.service"
+	GatewayServiceUnitContent = `[Unit]
 Description=pvm gateway agent
-After=network-online.target
-Wants=network-online.target
+After=network.target
 
 [Service]
 ExecStart=/usr/local/bin/pvm-gateway -config /etc/pvm/gateway.json
@@ -219,6 +233,14 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 `
+
+	GatewayNetplanCleanupCmd = "rm -f /etc/netplan/50-cloud-init.yaml /run/systemd/network/10-netplan-*.link /run/systemd/network/10-netplan-*.network /run/systemd/generator.late/systemd-networkd-wait-online.service.d/10-netplan.conf"
+)
+
+func gatewayUserData(spec *Spec, sshPub string) ([]byte, error) {
+	if err := ValidateKernelArgs(spec.KernelArgs); err != nil {
+		return nil, err
+	}
 	doc := map[string]any{
 		"hostname":       spec.Name,
 		"ssh_pwauth":     false,
@@ -227,6 +249,8 @@ WantedBy=multi-user.target
 			"install -d -m 0700 /etc/pvm",
 			"printf 'net.ipv4.ip_forward=1\\nnet.ipv4.conf.all.rp_filter=2\\nnet.ipv4.conf.default.rp_filter=2\\nnet.ipv6.conf.all.disable_ipv6=1\\n' > /etc/sysctl.d/99-pvm.conf",
 			"sysctl --system",
+			GatewayNetplanCleanupCmd,
+			"networkctl reload || true",
 			"systemctl daemon-reload",
 			"systemctl enable pvm-gateway.service",
 			reloadSSHDCmd,
@@ -240,11 +264,29 @@ WantedBy=multi-user.target
 			"uid":                 spec.GuestUID,
 			"ssh_authorized_keys": []string{strings.TrimSpace(sshPub)},
 		}},
-		"write_files": []map[string]any{{
-			"path":        "/etc/systemd/system/pvm-gateway.service",
-			"content":     unit,
-			"permissions": "0644",
-		}, sshdMaxStartupsFile()},
+		"write_files": []map[string]any{
+			{
+				"path":        GatewayServiceUnitPath,
+				"content":     GatewayServiceUnitContent,
+				"permissions": "0644",
+			},
+			sshdMaxStartupsFile(),
+			{
+				"path":        GatewayCloudInitNetCfgPath,
+				"content":     GatewayCloudInitNetCfgContent,
+				"permissions": "0644",
+			},
+			{
+				"path":        GatewayUplinkNetworkPath,
+				"content":     GatewayUplinkNetworkContent,
+				"permissions": "0644",
+			},
+			{
+				"path":        GatewayClusterLinksNetworkPath,
+				"content":     GatewayClusterLinksNetworkContent,
+				"permissions": "0644",
+			},
+		},
 	}
 	if runtime.GOOS == "windows" {
 		doc["write_files"] = append(doc["write_files"].([]map[string]any), map[string]any{

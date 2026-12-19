@@ -385,6 +385,15 @@ func (q *QMP) DeviceAddNet(id, netdevID, mac, bus string) error {
 	return err
 }
 
+// SetLink sets the virtual carrier state of a NIC (for example "nic0").
+func (q *QMP) SetLink(name string, up bool) error {
+	_, err := q.Execute("set_link", map[string]any{
+		"name": name,
+		"up":   up,
+	})
+	return err
+}
+
 // DeviceAddVirtFS attaches a front-end to a pre-created 9p backend.
 func (q *QMP) DeviceAddVirtFS(slot int, tag string) error {
 	id := VirtFSID(slot)

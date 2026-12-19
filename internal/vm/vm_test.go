@@ -113,6 +113,36 @@ func TestListAllRejectsCorruptSpec(t *testing.T) {
 	}
 }
 
+func TestListAllSkipsDotStagingDir(t *testing.T) {
+	p := paths.New(t.TempDir())
+	if err := os.MkdirAll(filepath.Join(p.VMs, ".creating-bake-ubuntu-2404"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(p.VMs, ".creating-dev1.lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(p.VMDir("dev1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Spec{Name: "dev1"}).Save(p); err != nil {
+		t.Fatal(err)
+	}
+	specs, err := ListAll(p)
+	if err != nil {
+		t.Fatalf("ListAll should skip dot-prefixed staging dirs, got error: %v", err)
+	}
+	if len(specs) != 1 || specs[0].Name != "dev1" {
+		t.Fatalf("ListAll = %+v, want [dev1]", specs)
+	}
+	// A non-dot VM directory missing vm.json must still fail loudly.
+	if err := os.MkdirAll(p.VMDir("dev-broken"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ListAll(p); err == nil {
+		t.Fatal("expected ListAll to reject non-dot directory missing vm.json")
+	}
+}
+
 // A VM whose disk has not booted with its kernel args yet must start on
 // the CPU model that is safe without them.
 func TestQEMUConfigKernelArgsPending(t *testing.T) {

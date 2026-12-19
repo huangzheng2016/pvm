@@ -3,6 +3,8 @@ package daemon
 import (
 	"testing"
 	"time"
+
+	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
 func TestDecideBalloonPressureAndIdlePolicy(t *testing.T) {
@@ -35,6 +37,26 @@ func TestDecideBalloonPressureAndIdlePolicy(t *testing.T) {
 	st.current = 2 * gib
 	if got := decideBalloon(now.Add(44*time.Second), st, balloonSample{ProbeOK: false, BootID: "b1"}); got != 4*gib {
 		t.Fatalf("probe failure restore = %d", got)
+	}
+}
+
+func TestWatchBalloonSkippedOnWindows(t *testing.T) {
+	cases := []struct {
+		goos string
+		spec *vm.Spec
+		want bool
+	}{
+		{"windows", &vm.Spec{Balloon: true, Role: "user"}, false},
+		{"linux", &vm.Spec{Balloon: true, Role: "user"}, true},
+		{"darwin", &vm.Spec{Balloon: true, Role: "user"}, true},
+		{"linux", &vm.Spec{Balloon: false, Role: "user"}, false},
+		{"linux", &vm.Spec{Balloon: true, Role: "gateway"}, false},
+		{"linux", nil, false},
+	}
+	for _, tc := range cases {
+		if got := watchBalloonSupported(tc.goos, tc.spec); got != tc.want {
+			t.Errorf("watchBalloonSupported(%q, %+v) = %v, want %v", tc.goos, tc.spec, got, tc.want)
+		}
 	}
 }
 
