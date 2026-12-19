@@ -169,6 +169,12 @@ func (s *Server) handleExitImport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Errorf("invalid exit name %q", req.Name))
 		return
 	}
+	if !req.List {
+		if err := s.checkTargetNamespace("exit", req.Name); err != nil {
+			writeErr(w, 400, err)
+			return
+		}
+	}
 	if (req.Content == "") == (req.Subscription == "") {
 		writeErr(w, 400, errors.New("give a config file or a subscription link"))
 		return

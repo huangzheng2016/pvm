@@ -77,11 +77,11 @@ func TestSetRulesRestoresSnapshot(t *testing.T) {
 	if _, err := s.Ensure(1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AddRule(1, rules.Rule{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Direct}); err != nil {
+	if err := s.SetRules(1, []rules.Rule{{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Direct}}); err != nil {
 		t.Fatal(err)
 	}
 	before := s.Get(1).Rules
-	if _, err := s.AddRule(1, rules.Rule{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Proxy, Exit: "my-exit"}); err != nil {
+	if err := s.SetRules(1, []rules.Rule{{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Proxy, Exit: "my-exit"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetRules(1, before); err != nil {
@@ -90,5 +90,11 @@ func TestSetRulesRestoresSnapshot(t *testing.T) {
 	got := s.Get(1).Rules
 	if len(got) != 1 || got[0].Action != rules.Direct || got[0].Exit != "" {
 		t.Fatalf("restored rules = %+v, want direct rule", got)
+	}
+	if err := s.SetRules(1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get(1).Rules; got != nil {
+		t.Fatalf("cleared rules = %#v, want nil", got)
 	}
 }

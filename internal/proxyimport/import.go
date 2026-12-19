@@ -444,29 +444,75 @@ const TestPortBase = 26000
 // chain has more than one hop. Nothing else leaves through the core: a
 // connection no listener names is rejected.
 func BuildMihomoTestConfig(src *Source, chain []string) (cfg []byte, ports int, err error) {
+	cfg, tested, hasChain, err := BuildMihomoSubsetTestConfig(src, nil, false, chain)
+	if err != nil {
+		return nil, 0, err
+	}
+	ports = len(tested)
+	if hasChain {
+		ports++
+	}
+	return cfg, ports, nil
+}
+
+// BuildMihomoSubsetTestConfig renders a test-core config for a selected subset
+// of nodes and/or the multi-hop chain. When chainOnly is true, only the exit's
+// active chain (or single selected node when len(chain) == 1) is tested. When
+// nodes is non-empty, only those named nodes are tested. When both are empty/false,
+// every node plus the multi-hop chain (if len(chain) > 1) is tested.
+func BuildMihomoSubsetTestConfig(src *Source, nodes []string, chainOnly bool, chain []string) (cfg []byte, testedNodes []string, hasChain bool, err error) {
 	if len(src.Proxies) == 0 {
-		return nil, 0, fmt.Errorf("no nodes to test")
+		return nil, nil, false, fmt.Errorf("no nodes to test")
 	}
 	byName := map[string]map[string]any{}
 	for _, p := range src.Proxies {
 		byName[p["name"].(string)] = p
 	}
+	wantChain := false
+	switch {
+	case chainOnly:
+		if len(chain) > 1 {
+			wantChain = true
+		} else if len(chain) == 1 {
+			if byName[chain[0]] == nil {
+				return nil, nil, false, fmt.Errorf("chain node %q not found", chain[0])
+			}
+			testedNodes = []string{chain[0]}
+		} else {
+			return nil, nil, false, fmt.Errorf("no active chain to test")
+		}
+	case len(nodes) > 0:
+		seen := map[string]bool{}
+		for _, n := range nodes {
+			if byName[n] == nil {
+				return nil, nil, false, fmt.Errorf("node %q not found", n)
+			}
+			if !seen[n] {
+				seen[n] = true
+				testedNodes = append(testedNodes, n)
+			}
+		}
+	default:
+		testedNodes = src.Names()
+		wantChain = len(chain) > 1
+	}
+
 	proxies := slices.Clone(src.Proxies)
 	var listeners []map[string]any
-	for i, name := range src.Names() {
+	for i, name := range testedNodes {
 		listeners = append(listeners, map[string]any{
 			"name": "pvm-test-" + strconv.Itoa(i), "type": "socks", "listen": "127.0.0.1",
-			"port": TestPortBase + i, "udp": false, "proxy": name,
+			"port": TestPortBase + i, "udp": true, "proxy": name,
 		})
 	}
-	if len(chain) > 1 {
+	if wantChain && len(chain) > 1 {
 		// copies of the hops, each dialing through the one before it, so
 		// that the nodes themselves are still tested alone
 		prev := ""
 		for i, hop := range chain {
 			p := byName[hop]
 			if p == nil {
-				return nil, 0, fmt.Errorf("chain node %q not found", hop)
+				return nil, nil, false, fmt.Errorf("chain node %q not found", hop)
 			}
 			cp := maps.Clone(p)
 			cp["name"] = "pvm-test-hop-" + strconv.Itoa(i)
@@ -478,8 +524,9 @@ func BuildMihomoTestConfig(src *Source, chain []string) (cfg []byte, ports int, 
 		}
 		listeners = append(listeners, map[string]any{
 			"name": "pvm-test-chain", "type": "socks", "listen": "127.0.0.1",
-			"port": TestPortBase + len(src.Proxies), "udp": false, "proxy": prev,
+			"port": TestPortBase + len(testedNodes), "udp": true, "proxy": prev,
 		})
+		hasChain = true
 	}
 	out, err := yaml.Marshal(map[string]any{
 		"allow-lan":           false,
@@ -497,5 +544,5 @@ func BuildMihomoTestConfig(src *Source, chain []string) (cfg []byte, ports int, 
 			"nameserver":         []string{"https://1.1.1.1/dns-query", "https://dns.google/dns-query"},
 		},
 	})
-	return out, len(listeners), err
+	return out, testedNodes, hasChain, err
 }

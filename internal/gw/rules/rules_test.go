@@ -59,14 +59,33 @@ func TestDomainRuleClasses(t *testing.T) {
 	}
 }
 
-func TestDomainRulesBeatCIDR(t *testing.T) {
+func TestStrictTopToBottomOrder(t *testing.T) {
+	// CIDR above domain wins when both are provided.
 	e := newTestEngine(t)
 	mustAdd(t, e, Rule{Type: CIDR, Pattern: "10.0.0.0/8", Action: Direct})
-	mustAdd(t, e, Rule{Type: DomainSuffix, Pattern: "example.com", Action: Proxy, Exit: "jp"})
+	mustAdd(t, e, Rule{Type: DomainSuffix, Pattern: "example.com", Action: Proxy, Exit: "my-exit"})
 
 	d, ok := e.Match("a.example.com", net.ParseIP("10.1.2.3"))
-	if !ok || d.Action != Proxy || d.Exit != "jp" {
-		t.Fatalf("domain rule must win over CIDR: %+v ok=%v", d, ok)
+	if !ok || d.Action != Direct {
+		t.Fatalf("earlier CIDR rule must win: %+v ok=%v", d, ok)
+	}
+	// Domain above CIDR wins when domain is earlier.
+	e2, err := NewGroupEngine([]Rule{
+		{Type: DomainSuffix, Pattern: "example.com", Action: Proxy, Exit: "my-exit"},
+		{Type: CIDR, Pattern: "10.0.0.0/8", Action: Direct},
+		{Type: Any, Pattern: "*", Action: Proxy, Exit: "fallback-exit"},
+	}, DefaultInternal())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := e2.Match("a.example.com", net.ParseIP("10.1.2.3")); !ok || d.Action != Proxy || d.Exit != "my-exit" {
+		t.Fatalf("earlier domain rule must win: %+v ok=%v", d, ok)
+	}
+	if d, ok := e2.Match("other.org", nil); !ok || d.Action != Proxy || d.Exit != "fallback-exit" {
+		t.Fatalf("any rule must catch unmatched domain: %+v ok=%v", d, ok)
+	}
+	if d, ok := e2.Match("", net.ParseIP("203.0.113.5")); !ok || d.Action != Proxy || d.Exit != "fallback-exit" {
+		t.Fatalf("any rule must catch unmatched IP: %+v ok=%v", d, ok)
 	}
 }
 

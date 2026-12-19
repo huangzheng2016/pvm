@@ -23,18 +23,21 @@ func (r Route) String() string {
 }
 
 type Decision struct {
-	Route Route
-	Exit  string // exit-node name when Route == Proxy
+	Route        Route
+	Exit         string // exit-node or exit-group name when Route == Proxy
+	DNS          string // designated resolver for internal rules
+	InternalRule bool   // explicit internal-domain rule (allows private direct)
 }
 
 type Engine struct {
 	rules *rules.Engine
 	pool  *dns.Pool
 
-	mu      sync.RWMutex
-	vmExit  map[string]string // vmID -> default exit name, "" = direct
-	defExit string            // cluster-wide default exit, "" = direct
-	paused  map[string]bool
+	mu         sync.RWMutex
+	ruleGroups map[string]*rules.Engine
+	vmExit     map[string]string // vmID -> default target name, "" = direct
+	defExit    string            // cluster-wide default target, "" = direct
+	paused     map[string]bool
 	// unverified holds require-check VMs without a valid lease; like
 	// paused, they lose all external egress.
 	unverified map[string]bool
@@ -89,16 +92,61 @@ func (e *Engine) ExitForVM(vmID string) string {
 	return exit
 }
 
+// SetRuleGroups installs named split-rule groups. A VM (or cluster default)
+// routed to a rule group evaluates that group strictly top-to-bottom with an
+// immutable terminal noexit fallback at the bottom.
+func (e *Engine) SetRuleGroups(groups map[string]*rules.Engine) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.ruleGroups = make(map[string]*rules.Engine, len(groups))
+	for k, v := range groups {
+		if v != nil {
+			e.ruleGroups[k] = v
+		}
+	}
+}
+
+// RuleGroupForVM returns the named split-rule group assigned to vmID (or via
+// the cluster default), or nil when vmID is not routed through a rule group.
+func (e *Engine) RuleGroupForVM(vmID string) *rules.Engine {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	target, ok := e.vmExit[vmID]
+	if !ok {
+		target = e.defExit
+	}
+	if target == "" || target == "direct" || target == "noexit" {
+		return nil
+	}
+	return e.ruleGroups[target]
+}
+
 func (e *Engine) DecideFlow(domain string, dstIP net.IP, vmID string) Decision {
 	if domain == "" && dstIP != nil && e.pool.Contains(dstIP) {
 		domain, _ = e.pool.Lookup(dstIP)
 	}
-	if d, ok := e.rules.Match(domain, dstIP); ok {
+	if grp := e.RuleGroupForVM(vmID); grp != nil {
+		d, ok := grp.Match(domain, dstIP)
+		if !ok {
+			// Immutable terminal noexit fallback at the bottom of every rule group.
+			return Decision{Route: Proxy, Exit: "noexit"}
+		}
 		if d.Internal || d.Action == rules.Direct || d.Action == rules.Internal {
-			// internal-rule traffic goes direct like its DNS path
-			return Decision{Route: Direct}
+			return Decision{Route: Direct, DNS: d.DNS, InternalRule: !d.Internal && d.Action == rules.Internal}
 		}
 		return Decision{Route: Proxy, Exit: d.Exit}
+	}
+	if e.rules != nil {
+		if d, ok := e.rules.Match(domain, dstIP); ok {
+			if d.Internal || d.Action == rules.Direct || d.Action == rules.Internal {
+				// internal-rule traffic goes direct like its DNS path
+				return Decision{Route: Direct, DNS: d.DNS, InternalRule: !d.Internal && d.Action == rules.Internal}
+			}
+			return Decision{Route: Proxy, Exit: d.Exit}
+		}
 	}
 	if exit := e.ExitForVM(vmID); exit != "" {
 		return Decision{Route: Proxy, Exit: exit}
@@ -146,14 +194,27 @@ func (e *Engine) EgressBlocked(vmID string) bool {
 // explicit direct/internal CIDR rule permits direct egress to a private or
 // reserved address. Built-in cluster-internal suffixes never allow it.
 func (e *Engine) AllowsPrivateDirect(domain string, ip net.IP) bool {
-	if e == nil || e.rules == nil {
+	return e.AllowsPrivateDirectForVM("", domain, ip)
+}
+
+// AllowsPrivateDirectForVM evaluates private-direct permission using vmID's
+// assigned rule group when present, else the legacy cluster rule engine.
+func (e *Engine) AllowsPrivateDirectForVM(vmID, domain string, ip net.IP) bool {
+	if e == nil {
 		return false
 	}
-	if d, ok := e.rules.Match(domain, nil); ok && !d.Internal && d.Action == rules.Internal {
+	eng := e.RuleGroupForVM(vmID)
+	if eng == nil {
+		eng = e.rules
+	}
+	if eng == nil {
+		return false
+	}
+	if d, ok := eng.Match(domain, nil); ok && !d.Internal && d.Action == rules.Internal {
 		return true
 	}
 	if ip != nil {
-		if d, ok := e.rules.Match("", ip); ok && (d.Action == rules.Direct || d.Action == rules.Internal) {
+		if d, ok := eng.Match("", ip); ok && (d.Action == rules.Direct || d.Action == rules.Internal) {
 			return true
 		}
 	}

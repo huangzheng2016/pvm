@@ -130,6 +130,8 @@ type Server struct {
 	syncForwards func(clusterID int) error
 	// applyWait replaces waitGatewayApplied in tests without a gateway agent.
 	applyWait func(ctx context.Context, gw *vm.Spec, sum string) error
+	eventsOnce sync.Once
+	events     *eventHub
 	// Optional hooks for unit-testing parallel cold-boot ordering without QEMU.
 	ensureLinkFn    func(ctx context.Context, cl *cluster.Cluster, vmName string) error
 	finishClusterFn func(ctx context.Context, cl *cluster.Cluster) error
@@ -393,11 +395,19 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /v1/maps", s.handleMapAdd)
 	mux.HandleFunc("DELETE /v1/maps/{port}/{proto}", s.handleMapRemove)
 	mux.HandleFunc("GET /v1/routes", s.handleRouteList)
-	mux.HandleFunc("POST /v1/routes", s.handleRouteAdd)
+	mux.HandleFunc("DELETE /v1/routes", s.handleLegacyRoutesClear)
 	mux.HandleFunc("POST /v1/routes/default", s.handleDefaultRoute)
 	mux.HandleFunc("POST /v1/routes/pause", s.handleRoutePause(false))
 	mux.HandleFunc("POST /v1/routes/resume", s.handleRoutePause(true))
-	mux.HandleFunc("DELETE /v1/routes/{index}", s.handleRouteRemove)
+	mux.HandleFunc("POST /v1/route-groups", s.handleRouteGroupCreate)
+	mux.HandleFunc("PUT /v1/route-groups/{name}", s.handleRouteGroupSet)
+	mux.HandleFunc("DELETE /v1/route-groups/{name}", s.handleRouteGroupRemove)
+	mux.HandleFunc("POST /v1/route-groups/{name}/rules", s.handleRouteGroupAddRule)
+	mux.HandleFunc("POST /v1/route-groups/{name}/move", s.handleRouteGroupMoveRule)
+	mux.HandleFunc("DELETE /v1/route-groups/{name}/rules/{index}", s.handleRouteGroupRemoveRule)
+	mux.HandleFunc("GET /v1/exit-groups", s.handleExitGroupList)
+	mux.HandleFunc("PUT /v1/exit-groups/{name}", s.handleExitGroupSet)
+	mux.HandleFunc("DELETE /v1/exit-groups/{name}", s.handleExitGroupRemove)
 	mux.HandleFunc("POST /v1/vms/{name}/route", s.handleVMRoute)
 	mux.HandleFunc("POST /v1/vms/{name}/require-check", s.handleRequireCheck)
 	mux.HandleFunc("POST /v1/vms/{name}/desktop", s.handleDesktop)

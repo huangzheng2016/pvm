@@ -95,7 +95,7 @@ func (s *Server) applyPendingRegion(spec *vm.Spec) error {
 		via = cl.VMExits[spec.Name]
 	}
 	var note string
-	if regionVia := regionExit(via); regionVia == "" {
+	if regionVia := s.regionExit(via); regionVia == "" {
 		note = s.restoreRegion(spec)
 	} else {
 		note = s.applyRegionProfile(spec, regionVia)

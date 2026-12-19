@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"text/tabwriter"
 
@@ -20,10 +21,11 @@ type ruleView struct {
 }
 
 type routeListView struct {
-	Rules       []ruleView        `json:"rules"`
-	VMExits     map[string]string `json:"vm_exits"`
-	DefaultExit string            `json:"default_exit"`
-	Paused      map[string]bool   `json:"paused"`
+	LegacyRules []ruleView            `json:"legacy_rules"`
+	RuleGroups  map[string][]ruleView `json:"rule_groups"`
+	VMExits     map[string]string     `json:"vm_exits"`
+	DefaultExit string                `json:"default_exit"`
+	Paused      map[string]bool       `json:"paused"`
 }
 
 func CmdRoute(args []string) int {
@@ -52,34 +54,67 @@ func CmdRoute(args []string) int {
 			return failErr(writeJSONOut(map[string]any{"status": "completed", "data": v}))
 		}
 		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "INDEX\tTYPE\tPATTERN\tACTION\tVIA")
-		for i, r := range v.Rules {
-			via := r.Exit
-			if r.Action == "internal" {
-				via = r.DNS
-				if via == "" {
-					via = "(host dns)"
+		fmt.Fprintln(tw, "GROUP/SCOPE\tINDEX\tTYPE\tPATTERN\tACTION\tVIA")
+		groupNames := make([]string, 0, len(v.RuleGroups))
+		for g := range v.RuleGroups {
+			groupNames = append(groupNames, g)
+		}
+		sort.Strings(groupNames)
+		for _, g := range groupNames {
+			for i, r := range v.RuleGroups[g] {
+				via := r.Exit
+				if r.Action == "internal" {
+					via = r.DNS
+					if via == "" {
+						via = "(host dns)"
+					}
 				}
+				action := r.Action
+				if r.Action == "proxy" {
+					action = routeAction(r.Exit)
+				}
+				fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\n", g, i, r.Type, r.Pattern, action, via)
 			}
-			action := string(r.Action)
-			if r.Action == "proxy" {
-				action = routeAction(r.Exit)
-			}
-			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", i, r.Type, r.Pattern, action, via)
+			fmt.Fprintf(tw, "%s\t[terminal]\tany\t*\tblocked\t%s\n", g, exit.RouteNoExit)
 		}
 		for vm, via := range v.VMExits {
-			fmt.Fprintf(tw, "\tvm\t%s\t%s\t%s\n", vm, routeAction(via), via)
+			fmt.Fprintf(tw, "vm\t\t%s\t\t%s\t%s\n", vm, routeAction(via), via)
 		}
 		def := v.DefaultExit
 		if def == "" {
 			def = exit.RouteDirect
 		}
-		fmt.Fprintf(tw, "\tcluster-default\t*\troute\t%s\n", def)
+		fmt.Fprintf(tw, "cluster-default\t\t*\t\troute\t%s\n", def)
 		for target := range v.Paused {
-			fmt.Fprintf(tw, "\tpaused\t%s\tegress\tblocked\n", target)
+			fmt.Fprintf(tw, "paused\t\t%s\t\tegress\tblocked\n", target)
 		}
 		tw.Flush()
+		if len(v.LegacyRules) > 0 {
+			fmt.Println()
+			fmt.Println("Legacy global rules (deprecated; still active until cleared with `pvm route legacy clear -y`, after which they stop applying):")
+			ltw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(ltw, "INDEX\tTYPE\tPATTERN\tACTION\tVIA")
+			for i, r := range v.LegacyRules {
+				via := r.Exit
+				if r.Action == "internal" {
+					via = r.DNS
+					if via == "" {
+						via = "(host dns)"
+					}
+				}
+				action := r.Action
+				if r.Action == "proxy" {
+					action = routeAction(r.Exit)
+				}
+				fmt.Fprintf(ltw, "%d\t%s\t%s\t%s\t%s\n", i, r.Type, r.Pattern, action, via)
+			}
+			ltw.Flush()
+		}
 		return 0
+	case "group":
+		return cmdRouteGroup(c, args[1:])
+	case "legacy":
+		return cmdRouteLegacy(c, args[1:])
 	case "pause", "resume":
 		if len(args) > 2 {
 			return fatalf("usage: pvm route %s [vm]", args[0])
@@ -117,19 +152,9 @@ func CmdRoute(args []string) int {
 		fmt.Printf("require-check for %s: %v\n", fs.Arg(0), out["require_check"])
 		return 0
 	case "add":
-		return routeAdd(c, args[1:])
+		return fatalf("cluster-global `pvm route add` was retired; create a split-rule group with `pvm route group create <group>`, add rules with `pvm route group add <group> ...`, and attach it with `pvm route <vm> --via <group>` (or clear remaining legacy global rules with `pvm route legacy clear -y`)")
 	case "rm":
-		if len(args) < 2 {
-			return routeUsage()
-		}
-		if _, err := strconv.Atoi(args[1]); err != nil {
-			return fatalf("index must be a number")
-		}
-		if err := c.Delete("/v1/routes/"+args[1], nil); err != nil {
-			return fatalf("%v", err)
-		}
-		fmt.Printf("removed rule %s\n", args[1])
-		return 0
+		return fatalf("cluster-global `pvm route rm` was retired; use `pvm route group remove-rule <group> <index>` or `pvm route group rm <group>`, or clear remaining legacy global rules all at once with `pvm route legacy clear -y`")
 	case "default":
 		fs := flag.NewFlagSet("route default", flag.ContinueOnError)
 		via := fs.String("via", "", "exit-node name, direct or noexit")
@@ -196,55 +221,230 @@ func vmRouteOutcome(name string, resp map[string]any) string {
 	return "config pushed; the gateway converges within a few seconds. Live connections whose route changed have been reset and will reconnect via the new route."
 }
 
-func routeAdd(c *daemon.Client, args []string) int {
-	if len(args) < 1 || (args[0] != "direct" && args[0] != "proxy" && args[0] != "internal") {
+func cmdRouteGroup(c *daemon.Client, args []string) int {
+	if len(args) == 0 {
 		return routeUsage()
 	}
-	action := args[0]
-	fs := flag.NewFlagSet("route add", flag.ContinueOnError)
-	suffix := fs.String("domain-suffix", "", "match domain suffix (example.com covers a.example.com)")
-	prefix := fs.String("domain-prefix", "", "match domain prefix")
-	keyword := fs.String("domain-keyword", "", "match domain substring")
-	cidr := fs.String("cidr", "", "match destination CIDR (10.0.0.0/8)")
-	via := fs.String("via", "", "exit-node name, or noexit to block (required for proxy)")
-	dns := fs.String("dns", "", "internal resolver host[:port] (required for internal)")
-	if err := fs.Parse(args[1:]); err != nil {
-		return fatalf("%v", err)
-	}
-	typ, pattern := "", ""
-	for _, e := range []struct{ t, v string }{
-		{"domain-suffix", *suffix}, {"domain-prefix", *prefix},
-		{"domain-keyword", *keyword}, {"cidr", *cidr},
-	} {
-		if e.v != "" {
+	switch args[0] {
+	case "ls", "list":
+		var v routeListView
+		if err := c.Get("/v1/routes", &v); err != nil {
+			return fatalf("%v", err)
+		}
+		filter := ""
+		if len(args) == 2 {
+			filter = args[1]
+		} else if len(args) > 2 {
+			return routeUsage()
+		}
+		if filter != "" {
+			rs, ok := v.RuleGroups[filter]
+			if !ok {
+				return fatalf("rule group %q not found", filter)
+			}
+			if jsonOutput {
+				return failErr(writeJSONOut(map[string]any{"status": "completed", "data": map[string]any{"name": filter, "rules": rs}}))
+			}
+			tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+			fmt.Fprintln(tw, "INDEX\tTYPE\tPATTERN\tACTION\tVIA")
+			for i, r := range rs {
+				via := r.Exit
+				if r.Action == "internal" {
+					via = r.DNS
+					if via == "" {
+						via = "(host dns)"
+					}
+				}
+				action := r.Action
+				if r.Action == "proxy" {
+					action = routeAction(r.Exit)
+				}
+				fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", i, r.Type, r.Pattern, action, via)
+			}
+			fmt.Fprintf(tw, "[terminal]\tany\t*\tblocked\t%s\n", exit.RouteNoExit)
+			tw.Flush()
+			return 0
+		}
+		if jsonOutput {
+			return failErr(writeJSONOut(map[string]any{"status": "completed", "data": v.RuleGroups}))
+		}
+		if len(v.RuleGroups) == 0 {
+			fmt.Println("no split-rule groups configured")
+			return 0
+		}
+		names := make([]string, 0, len(v.RuleGroups))
+		for g := range v.RuleGroups {
+			names = append(names, g)
+		}
+		sort.Strings(names)
+		tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "GROUP\tRULES")
+		for _, g := range names {
+			fmt.Fprintf(tw, "%s\t%d (+ terminal noexit)\n", g, len(v.RuleGroups[g]))
+		}
+		tw.Flush()
+		return 0
+	case "create":
+		if len(args) != 2 {
+			return routeUsage()
+		}
+		var resp map[string]any
+		if err := c.Post("/v1/route-groups", map[string]string{"name": args[1]}, &resp); err != nil {
+			return fatalf("%v", err)
+		}
+		if jsonOutput {
+			return failErr(writeJSONOut(map[string]any{"status": "completed", "data": resp}))
+		}
+		fmt.Printf("created rule group %s (terminal fallback: noexit)\n", args[1])
+		return 0
+	case "rm", "del":
+		if len(args) != 2 {
+			return routeUsage()
+		}
+		if err := c.Delete("/v1/route-groups/"+args[1], nil); err != nil {
+			return fatalf("%v", err)
+		}
+		if jsonOutput {
+			return failErr(writeJSONOut(map[string]any{"status": "completed", "data": map[string]string{"removed": args[1]}}))
+		}
+		fmt.Printf("removed rule group %s\n", args[1])
+		return 0
+	case "clear":
+		if len(args) != 2 {
+			return routeUsage()
+		}
+		var resp map[string]any
+		if err := c.Put("/v1/route-groups/"+args[1], map[string]any{"rules": []any{}}, &resp); err != nil {
+			return fatalf("%v", err)
+		}
+		fmt.Printf("cleared rule group %s (terminal fallback: noexit)\n", args[1])
+		return 0
+	case "add":
+		if len(args) < 3 {
+			return routeUsage()
+		}
+		group := args[1]
+		action := args[2]
+		if action != "direct" && action != "proxy" && action != "internal" {
+			return routeUsage()
+		}
+		fs := flag.NewFlagSet("route group add", flag.ContinueOnError)
+		suffix := fs.String("domain-suffix", "", "match domain suffix")
+		prefix := fs.String("domain-prefix", "", "match domain prefix")
+		keyword := fs.String("domain-keyword", "", "match domain substring")
+		cidr := fs.String("cidr", "", "match destination CIDR (10.0.0.0/8)")
+		anyMatch := fs.Bool("any", false, "match any remaining destination (*)")
+		via := fs.String("via", "", "exit, exit group, or noexit (required for proxy)")
+		dns := fs.String("dns", "", "internal resolver host[:port] (for internal)")
+		at := fs.Int("at", -1, "insert at 0-based index (default: append)")
+		if err := fs.Parse(args[3:]); err != nil {
+			return fatalf("%v", err)
+		}
+		typ, pattern := "", ""
+		for _, e := range []struct{ t, v string }{
+			{"domain-suffix", *suffix}, {"domain-prefix", *prefix},
+			{"domain-keyword", *keyword}, {"cidr", *cidr},
+		} {
+			if e.v != "" {
+				if typ != "" {
+					return fatalf("only one match type per rule")
+				}
+				typ, pattern = e.t, e.v
+			}
+		}
+		if *anyMatch {
 			if typ != "" {
 				return fatalf("only one match type per rule")
 			}
-			typ, pattern = e.t, e.v
+			typ, pattern = "any", "*"
 		}
-	}
-	if typ == "" {
+		if typ == "" {
+			return routeUsage()
+		}
+		if action == "proxy" && *via == "" {
+			return fatalf("proxy rules need --via <exit|exit-group|noexit>")
+		}
+		body := map[string]any{"type": typ, "pattern": pattern, "action": action, "via": *via, "dns": *dns}
+		if *at >= 0 {
+			body["at"] = *at
+		}
+		var resp map[string]any
+		if err := c.Post("/v1/route-groups/"+group+"/rules", body, &resp); err != nil {
+			return fatalf("%v", err)
+		}
+		target := *via
+		if action == "internal" {
+			target = *dns
+			if target == "" {
+				target = "(host dns)"
+			}
+		}
+		if action == "proxy" && target == exit.RouteNoExit {
+			action = "blocked"
+		}
+		fmt.Printf("%s[%v]: %s %s -> %s %s\n", group, resp["index"], typ, pattern, action, target)
+		return 0
+	case "move":
+		if len(args) != 4 {
+			return routeUsage()
+		}
+		from, err1 := strconv.Atoi(args[2])
+		to, err2 := strconv.Atoi(args[3])
+		if err1 != nil || err2 != nil {
+			return fatalf("from and to indices must be numbers")
+		}
+		var resp map[string]any
+		if err := c.Post("/v1/route-groups/"+args[1]+"/move", map[string]int{"from": from, "to": to}, &resp); err != nil {
+			return fatalf("%v", err)
+		}
+		fmt.Printf("%s: moved rule %d -> %d\n", args[1], from, to)
+		return 0
+	case "remove-rule", "rule-rm":
+		if len(args) != 3 {
+			return routeUsage()
+		}
+		if _, err := strconv.Atoi(args[2]); err != nil {
+			return fatalf("index must be a number")
+		}
+		if err := c.Delete("/v1/route-groups/"+args[1]+"/rules/"+args[2], nil); err != nil {
+			return fatalf("%v", err)
+		}
+		fmt.Printf("%s: removed rule %s\n", args[1], args[2])
+		return 0
+	default:
 		return routeUsage()
 	}
-	if action == "proxy" && *via == "" {
-		return fatalf("proxy rules need --via <exit> or --via noexit")
+}
+
+func cmdRouteLegacy(c *daemon.Client, args []string) int {
+	if len(args) < 1 || args[0] != "clear" {
+		return fatalf("usage: pvm route legacy clear [-y]")
 	}
-	body := map[string]string{"type": typ, "pattern": pattern, "action": action, "via": *via, "dns": *dns}
-	var resp map[string]any
-	if err := c.Post("/v1/routes", body, &resp); err != nil {
-		return fatalf("%v", err)
+	fs := flag.NewFlagSet("route legacy clear", flag.ContinueOnError)
+	yes := fs.Bool("y", false, "skip confirmation prompt")
+	yesLong := fs.Bool("yes", false, "skip confirmation prompt")
+	if err := fs.Parse(partitionFlags(args[1:])); err != nil || fs.NArg() != 0 {
+		return fatalf("usage: pvm route legacy clear [-y]")
 	}
-	target := *via
-	if action == "internal" {
-		target = *dns
-		if target == "" {
-			target = "(host dns)"
+	confirmed := *yes || *yesLong
+	if !confirmed {
+		if !stdinIsTTY() {
+			return fatalf("refusing to clear legacy global rules without confirmation; pass -y (`pvm route legacy clear -y`)")
+		}
+		if !confirmAction(os.Stdin, os.Stderr, "Clear all deprecated legacy global rules? Once cleared, they stop applying.") {
+			return fatalf("aborted; pass -y to skip confirmation")
 		}
 	}
-	if action == "proxy" && target == exit.RouteNoExit {
-		action = "blocked"
+	var out struct {
+		Cleared int `json:"cleared"`
 	}
-	fmt.Printf("rule %v: %s %s -> %s %s\n", resp["index"], typ, pattern, action, target)
+	if err := c.Delete("/v1/routes", &out); err != nil {
+		return fatalf("%v", err)
+	}
+	if jsonOutput {
+		return failErr(writeJSONOut(map[string]any{"status": "completed", "data": map[string]any{"cleared": out.Cleared}}))
+	}
+	fmt.Printf("cleared %d legacy global rule(s)\n", out.Cleared)
 	return 0
 }
 
@@ -252,12 +452,17 @@ func routeUsage() int {
 	fmt.Fprintln(os.Stderr, `usage:
   pvm route ls
   pvm route explain <vm> <domain-or-ip>
-  pvm route add direct|proxy [--domain-suffix|--domain-prefix|--domain-keyword|--cidr] <value> [--via <exit|noexit>]
-  pvm route add internal [--domain-suffix|--domain-prefix|--domain-keyword] <value> [--dns <host[:port]>]  (no --dns = resolve via host DNS)
-  pvm route rm <index>
-  pvm route <vm> --via <exit|direct|noexit|default>  (default: follow the cluster default again)
-  pvm route default --via <exit|direct|noexit>  (cluster-wide fallback for unmatched traffic)
-  noexit cuts off external egress through the host and every exit; SSH, mounts and host port maps stay up;
-  as a proxy rule's --via it blocks just the matched domains or CIDR`)
+  pvm route group ls [group] [--json]
+  pvm route group create <group>
+  pvm route group rm <group>
+  pvm route group clear <group>
+  pvm route group add <group> direct|proxy [--domain-suffix|--domain-prefix|--domain-keyword|--cidr] <value> | --any [--via <exit|exit-group|noexit>] [--at N]
+  pvm route group add <group> internal [--domain-suffix|--domain-prefix|--domain-keyword] <value> [--dns <host[:port]>] [--at N]
+  pvm route group move <group> <from> <to>
+  pvm route group remove-rule <group> <index>
+  pvm route legacy clear [-y]
+  pvm route <vm> --via <exit|exit-group|rule-group|direct|noexit|default>
+  pvm route default --via <exit|exit-group|rule-group|direct|noexit>
+  every rule group ends in an immutable terminal noexit fallback; rule groups cannot nest other rule groups`)
 	return 2
 }

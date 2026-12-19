@@ -164,9 +164,16 @@ func TestRouteRuleTargets(t *testing.T) {
 			t.Fatalf("via %s: %v", via, err)
 		}
 	}
+	// POST /v1/routes is retired; rules are added via named rule groups.
+	if rr := postRoute(s, "/v1/routes", `{"type":"domain-suffix","pattern":"example.com","action":"direct"}`); rr.Code != 405 && rr.Code != 404 {
+		t.Fatalf("POST /v1/routes must be retired: %d %s", rr.Code, rr.Body.String())
+	}
+	if err := s.Clusters.CreateRuleGroup(1, "g1"); err != nil {
+		t.Fatal(err)
+	}
 	// refused before anything is saved or pushed
 	for _, via := range []string{"", "direct", "default", "gone-exit"} {
-		rr := postRoute(s, "/v1/routes", `{"type":"domain-suffix","pattern":"example.com","action":"proxy","via":"`+via+`"}`)
+		rr := postRoute(s, "/v1/route-groups/g1/rules", `{"type":"domain-suffix","pattern":"example.com","action":"proxy","via":"`+via+`"}`)
 		if rr.Code != 400 {
 			t.Fatalf("via %q must be refused: %d %s", via, rr.Code, rr.Body.String())
 		}

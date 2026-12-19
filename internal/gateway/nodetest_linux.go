@@ -47,7 +47,7 @@ var coreError = regexp.MustCompile(`(?i)(fatal|error)[^\n]*`)
 // it moves out of the way first, waits for its SOCKS listeners on ports
 // and measures the node behind each. The core and its files are gone when
 // it returns.
-func RunNodeTest(ctx context.Context, binary, cfgPath string, ports []int, speed bool) ([]NodeTest, error) {
+func RunNodeTest(ctx context.Context, binary, cfgPath string, ports []int, speed bool, concurrency int) ([]NodeTest, error) {
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return nil, err
@@ -110,5 +110,5 @@ func RunNodeTest(ctx context.Context, binary, cfgPath string, ports []int, speed
 			}
 		}
 	}
-	return TestNodes(ctx, ports, speed), nil
+	return TestNodesWithConcurrency(ctx, ports, speed, concurrency), nil
 }

@@ -280,6 +280,8 @@ type nodeHealth struct {
 	Name      string    `json:"name,omitempty"`
 	Reachable bool      `json:"reachable"`
 	LatencyMS int       `json:"latency_ms,omitempty"`
+	UDP       bool      `json:"udp"`
+	UDPError  string    `json:"udp_error,omitempty"`
 	Error     string    `json:"error,omitempty"`
 	TestedAt  time.Time `json:"tested_at"`
 	Mbps      float64   `json:"mbps,omitempty"`
@@ -287,17 +289,23 @@ type nodeHealth struct {
 }
 
 type nodeTestView struct {
-	Name        string       `json:"name"`
-	TestedAt    time.Time    `json:"tested_at"`
-	Chain       []string     `json:"chain"`
-	Nodes       []nodeHealth `json:"nodes"`
-	ChainHealth *nodeHealth  `json:"chain_health,omitempty"`
+	Name          string       `json:"name"`
+	TestedAt      time.Time    `json:"tested_at"`
+	Chain         []string     `json:"chain"`
+	ICMPSupported bool         `json:"icmp_supported"`
+	Nodes         []nodeHealth `json:"nodes"`
+	ChainHealth   *nodeHealth  `json:"chain_health,omitempty"`
 }
 
-func (h nodeHealth) cells(testedAt time.Time) (state, latency, speed, note string) {
-	state, latency, speed = "unreachable", "-", "-"
+func (h nodeHealth) cells(testedAt time.Time) (state, latency, udp, speed, note string) {
+	state, latency, udp, speed = "unreachable", "-", "-", "-"
 	if h.Reachable {
 		state, latency = "ok", fmt.Sprintf("%d ms", h.LatencyMS)
+		if h.UDP {
+			udp = "ok"
+		} else if h.UDPError != "" {
+			udp = "no"
+		}
 	}
 	if !h.SpeedAt.IsZero() && h.Mbps > 0 {
 		speed = fmt.Sprintf("%.1f Mbit/s", h.Mbps)
@@ -305,34 +313,37 @@ func (h nodeHealth) cells(testedAt time.Time) (state, latency, speed, note strin
 			speed += " (" + h.SpeedAt.Local().Format("01-02 15:04") + ")"
 		}
 	}
-	return state, latency, speed, sanitizeText(h.Error)
+	note = sanitizeText(h.Error)
+	if note == "" && h.Reachable && !h.UDP && h.UDPError != "" {
+		note = "udp: " + sanitizeText(h.UDPError)
+	}
+	return state, latency, udp, speed, note
 }
 
-// printNodeHealth lists each node with its reachability, latency and
-// bandwidth, and the chain as a whole after them.
+// printNodeHealth lists each node with its reachability, latency, UDP support
+// and bandwidth, and the chain as a whole after them.
 func printNodeHealth(v *nodeTestView, kept []string) {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "  NODE\tROLE\tSTATE\tLATENCY\tBANDWIDTH\tNOTE")
+	fmt.Fprintln(tw, "  NODE\tROLE\tTCP\tLATENCY\tUDP\tBANDWIDTH\tNOTE")
 	for _, h := range v.Nodes {
-		state, latency, speed, note := h.cells(v.TestedAt)
+		state, latency, udp, speed, note := h.cells(v.TestedAt)
 		role := nodeRole(h.Name, v.Chain, kept)
 		if role == "" {
 			role = "-"
 		}
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n", sanitizeText(h.Name), role, state, latency, speed, note)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\n", sanitizeText(h.Name), role, state, latency, udp, speed, note)
 	}
 	if c := v.ChainHealth; c != nil {
-		state, latency, speed, note := c.cells(v.TestedAt)
-		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\n", sanitizeText(strings.Join(v.Chain, " -> ")), "whole chain", state, latency, speed, note)
+		state, latency, udp, speed, note := c.cells(v.TestedAt)
+		fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%s\t%s\n", sanitizeText(strings.Join(v.Chain, " -> ")), "whole chain", state, latency, udp, speed, note)
 	}
 	tw.Flush()
 }
 
-// exitTestMihomo tests every node of a Mihomo exit through a test core on
-// the gateway: reachability and latency, then bandwidth one node at a
-// time. It fails when the exit's own path, its node or its chain, is
-// unreachable.
-func exitTestMihomo(name string, speed bool) int {
+// exitTestMihomo tests the nodes of a Mihomo exit through a test core on
+// the gateway: reachability (TCP latency + UDP associate) in parallel, then
+// bandwidth one node at a time when speed is set.
+func exitTestMihomo(name string, speed bool, filterNodes []string, chainOnly bool, concurrency int) int {
 	p, err := paths.Default()
 	if err != nil {
 		return fatalf("%v", err)
@@ -348,15 +359,31 @@ func exitTestMihomo(name string, speed bool) int {
 	if err := c.Get("/v1/exits/"+url.PathEscape(name)+"/nodes", &nodes); err != nil {
 		return fatalf("%v", err)
 	}
-	what := "reachability and latency"
+	what := "reachability (TCP + UDP) and latency"
 	if speed {
 		what += ", then bandwidth one node at a time (up to about 15 s each)"
 	}
+	targetDesc := fmt.Sprintf("the %d nodes of %s", len(nodes.Nodes), name)
+	if chainOnly {
+		targetDesc = fmt.Sprintf("the active chain of %s", name)
+	} else if len(filterNodes) > 0 {
+		targetDesc = fmt.Sprintf("%d selected node(s) of %s", len(filterNodes), name)
+	}
 	if !jsonOutput {
-		fmt.Printf("testing the %d nodes of %s through a test core on the gateway: %s...\n", len(nodes.Nodes), name, what)
+		fmt.Printf("testing %s through a test core on the gateway: %s...\n", targetDesc, what)
+	}
+	reqBody := map[string]any{"speed": speed}
+	if len(filterNodes) > 0 {
+		reqBody["nodes"] = filterNodes
+	}
+	if chainOnly {
+		reqBody["chain_only"] = true
+	}
+	if concurrency > 0 {
+		reqBody["concurrency"] = concurrency
 	}
 	var v nodeTestView
-	if err := c.Post("/v1/exits/"+url.PathEscape(name)+"/nodes/test", map[string]any{"speed": speed}, &v); err != nil {
+	if err := c.Post("/v1/exits/"+url.PathEscape(name)+"/nodes/test", reqBody, &v); err != nil {
 		return fatalf("%v", err)
 	}
 	// the exit's own path: the chain as a whole, or its one node
@@ -370,21 +397,40 @@ func exitTestMihomo(name string, speed bool) int {
 		_ = writeJSONOut(map[string]any{"status": "completed", "data": v})
 	} else {
 		printNodeHealth(&v, nil)
-		up, best := 0, -1
+		up, udpUp, best := 0, 0, -1
 		for i, h := range v.Nodes {
 			if !h.Reachable {
 				continue
 			}
 			up++
+			if h.UDP {
+				udpUp++
+			}
 			if best < 0 || h.LatencyMS < v.Nodes[best].LatencyMS {
 				best = i
 			}
 		}
-		fmt.Printf("%d of %d nodes reachable", up, len(v.Nodes))
+		fmt.Printf("%d of %d nodes reachable (UDP: %d/%d)", up, len(v.Nodes), udpUp, len(v.Nodes))
 		if best >= 0 {
 			fmt.Printf("; lowest latency: %s (%d ms)", sanitizeText(v.Nodes[best].Name), v.Nodes[best].LatencyMS)
 		}
 		fmt.Println()
+		fmt.Println("icmp: not supported by proxy protocol")
+	}
+	if len(filterNodes) > 0 && !chainOnly {
+		for _, fn := range filterNodes {
+			found := false
+			for _, h := range v.Nodes {
+				if h.Name == fn && h.Reachable {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fatalf("node %q of exit %s is unreachable", fn, name)
+			}
+		}
+		return 0
 	}
 	if own == nil || !own.Reachable {
 		return fatalf("exit %s is unreachable through %s; pick another node: pvm exit set %s --chain NODE", name, sanitizeText(strings.Join(v.Chain, " -> ")), name)

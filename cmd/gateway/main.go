@@ -61,6 +61,7 @@ func main() {
 		cfgPath := fs.String("config", "", "test core config, removed once read")
 		portList := fs.String("ports", "", "comma-separated SOCKS ports of the test core, one per node")
 		speed := fs.Bool("speed", false, "also measure bandwidth")
+		concurrency := fs.Int("concurrency", 0, "parallel reachability probes")
 		_ = fs.Parse(os.Args[2:])
 		var ports []int
 		for _, f := range strings.Split(*portList, ",") {
@@ -72,7 +73,7 @@ func main() {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		res, err := gateway.RunNodeTest(ctx, "/usr/local/bin/pvm-mihomo", *cfgPath, ports, *speed)
+		res, err := gateway.RunNodeTest(ctx, "/usr/local/bin/pvm-mihomo", *cfgPath, ports, *speed, *concurrency)
 		if err != nil {
 			log.Fatal(err)
 		}

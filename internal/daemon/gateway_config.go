@@ -52,23 +52,31 @@ func gatewayConfigFromCluster(s *Server, cl *cluster.Cluster) []byte {
 		Policy       *netcheck.ExitPolicy `json:"policy,omitempty"`
 	}
 	doc := struct {
-		CIDR         string             `json:"cidr"`
-		GwIP         string             `json:"gw_ip"`
-		DNSUpstream  string             `json:"dns_upstream"`
-		VMs          []vmEntry          `json:"vms"`
-		Maps         []mapEntry         `json:"maps"`
-		Rules        []rules.Rule       `json:"rules,omitempty"`
-		VMExits      map[string]string  `json:"vm_exits,omitempty"`
-		DefaultExit  string             `json:"default_exit,omitempty"`
-		Paused       map[string]bool    `json:"paused,omitempty"`
-		RequireCheck map[string]bool    `json:"require_check,omitempty"`
-		Exits        map[string]exitDef `json:"exits,omitempty"`
-		PoolBase     int                `json:"pool_base,omitempty"`
-		PoolSize     int                `json:"pool_size,omitempty"`
+		CIDR         string                  `json:"cidr"`
+		GwIP         string                  `json:"gw_ip"`
+		DNSUpstream  string                  `json:"dns_upstream"`
+		VMs          []vmEntry               `json:"vms"`
+		Maps         []mapEntry              `json:"maps"`
+		Rules        []rules.Rule            `json:"rules,omitempty"`
+		RuleGroups   map[string][]rules.Rule `json:"rule_groups,omitempty"`
+		ExitGroups   map[string][]string     `json:"exit_groups,omitempty"`
+		VMExits      map[string]string       `json:"vm_exits,omitempty"`
+		DefaultExit  string                  `json:"default_exit,omitempty"`
+		Paused       map[string]bool         `json:"paused,omitempty"`
+		RequireCheck map[string]bool         `json:"require_check,omitempty"`
+		Exits        map[string]exitDef      `json:"exits,omitempty"`
+		PoolBase     int                     `json:"pool_base,omitempty"`
+		PoolSize     int                     `json:"pool_size,omitempty"`
 	}{
 		CIDR: cl.CIDR, GwIP: cl.GwIP, DNSUpstream: gatewayDNSUpstream(runtime.GOOS),
-		Rules: cl.Rules, VMExits: cl.VMExits, DefaultExit: cl.DefaultExit, Paused: cl.Paused, RequireCheck: cl.RequireCheck,
+		Rules: cl.Rules, RuleGroups: cl.RuleGroups, VMExits: cl.VMExits, DefaultExit: cl.DefaultExit, Paused: cl.Paused, RequireCheck: cl.RequireCheck,
 		PoolBase: cl.PoolBase, PoolSize: cl.PoolSize,
+	}
+	allGroups := map[string][]string{}
+	if gs, err := exit.LoadGroups(s.P.ExitGroupsFile()); err == nil {
+		for _, g := range gs {
+			allGroups[g.Name] = append([]string(nil), g.Members...)
+		}
 	}
 	for _, v := range cl.VMs {
 		doc.VMs = append(doc.VMs, vmEntry{Name: v.Name, MAC: v.MAC, IP: v.IP})
@@ -79,7 +87,11 @@ func gatewayConfigFromCluster(s *Server, cl *cluster.Cluster) []byte {
 		}
 		doc.Maps = append(doc.Maps, mapEntry{HostPort: m.PoolPort, VMIP: m.VMIP, GuestPort: m.GuestPort, Proto: m.Proto})
 	}
-	for name := range referencedExits(cl) {
+	refExits, refGroups := referencedExitsAndGroups(cl, allGroups)
+	if len(refGroups) > 0 {
+		doc.ExitGroups = refGroups
+	}
+	for name := range refExits {
 		e, err := exit.LoadEntry(filepath.Join(s.P.Home, "exits"), name)
 		if err != nil {
 			continue // Unregistered exits stay absent so their flows fail closed.
@@ -102,7 +114,7 @@ func gatewayConfigFromCluster(s *Server, cl *cluster.Cluster) []byte {
 		}
 		doc.Exits[name] = def
 	}
-	doc.Paused = egressPaused(cl, doc.Exits)
+	doc.Paused = egressPausedWithGroups(cl, doc.Exits, doc.ExitGroups, doc.RuleGroups)
 	data, _ := json.MarshalIndent(doc, "", "  ")
 	return data
 }
@@ -113,6 +125,10 @@ func gatewayConfigFromCluster(s *Server, cl *cluster.Cluster) []byte {
 // exit; paused, it loses external egress through the host and every
 // exit, and its names do not resolve.
 func egressPaused[T any](cl *cluster.Cluster, exits map[string]T) map[string]bool {
+	return egressPausedWithGroups(cl, exits, nil, cl.RuleGroups)
+}
+
+func egressPausedWithGroups[T any](cl *cluster.Cluster, exits map[string]T, exitGroups map[string][]string, ruleGroups map[string][]rules.Rule) map[string]bool {
 	var out map[string]bool
 	pause := func(name string) {
 		if out == nil {
@@ -123,6 +139,14 @@ func egressPaused[T any](cl *cluster.Cluster, exits map[string]T) map[string]boo
 		}
 		out[name] = true
 	}
+	hasLiveMember := func(members []string) bool {
+		for _, m := range members {
+			if _, ok := exits[m]; ok {
+				return true
+			}
+		}
+		return false
+	}
 	for _, v := range cl.VMs {
 		via, own := cl.VMExits[v.Name]
 		if !own {
@@ -131,7 +155,20 @@ func egressPaused[T any](cl *cluster.Cluster, exits map[string]T) map[string]boo
 		if via == "" || via == exit.RouteDirect {
 			continue
 		}
-		if _, ok := exits[via]; via == exit.RouteNoExit || !ok {
+		if via == exit.RouteNoExit {
+			pause(v.Name)
+			continue
+		}
+		if _, isRG := ruleGroups[via]; isRG {
+			continue
+		}
+		if members, isEG := exitGroups[via]; isEG {
+			if !hasLiveMember(members) {
+				pause(v.Name)
+			}
+			continue
+		}
+		if _, ok := exits[via]; !ok {
 			pause(v.Name)
 		}
 	}
@@ -145,19 +182,46 @@ func egressPaused[T any](cl *cluster.Cluster, exits map[string]T) map[string]boo
 // rule uses. Only these reach the gateway, so unrelated credentials stay
 // off it.
 func referencedExits(cl *cluster.Cluster) map[string]bool {
-	want := map[string]bool{}
-	for _, exitName := range cl.VMExits {
-		if exitName != "" && !exit.Reserved(exitName) {
-			want[exitName] = true
-		}
-	}
-	if cl.DefaultExit != "" && !exit.Reserved(cl.DefaultExit) {
-		want[cl.DefaultExit] = true
-	}
-	for _, r := range cl.Rules {
-		if r.Action == rules.Proxy && r.Exit != "" {
-			want[r.Exit] = true
-		}
-	}
+	want, _ := referencedExitsAndGroups(cl, nil)
 	return want
+}
+
+func referencedExitsAndGroups(cl *cluster.Cluster, allGroups map[string][]string) (map[string]bool, map[string][]string) {
+	want := map[string]bool{}
+	wantGroups := map[string][]string{}
+	addTarget := func(target string) {
+		if target == "" || exit.Reserved(target) {
+			return
+		}
+		if _, isRG := cl.RuleGroups[target]; isRG {
+			return
+		}
+		if members, isEG := allGroups[target]; isEG {
+			wantGroups[target] = append([]string(nil), members...)
+			for _, m := range members {
+				if m != "" && !exit.Reserved(m) {
+					want[m] = true
+				}
+			}
+			return
+		}
+		want[target] = true
+	}
+	for _, target := range cl.VMExits {
+		addTarget(target)
+	}
+	addTarget(cl.DefaultExit)
+	for _, r := range cl.Rules {
+		if r.Action == rules.Proxy {
+			addTarget(r.Exit)
+		}
+	}
+	for _, rs := range cl.RuleGroups {
+		for _, r := range rs {
+			if r.Action == rules.Proxy {
+				addTarget(r.Exit)
+			}
+		}
+	}
+	return want, wantGroups
 }

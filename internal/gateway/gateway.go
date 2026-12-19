@@ -45,10 +45,12 @@ type Config struct {
 	Maps        []MapEntry `json:"maps"`
 	// PoolBase and PoolSize give the cluster's map pool ports. Packets to a
 	// pool port without a map are dropped before conntrack.
-	PoolBase int               `json:"pool_base,omitempty"`
-	PoolSize int               `json:"pool_size,omitempty"`
-	Rules    []rules.Rule      `json:"rules,omitempty"`    // routing rules (fake-ip engine)
-	VMExits  map[string]string `json:"vm_exits,omitempty"` // vm name -> exit name; ""/absent = direct
+	PoolBase   int                     `json:"pool_base,omitempty"`
+	PoolSize   int                     `json:"pool_size,omitempty"`
+	Rules      []rules.Rule            `json:"rules,omitempty"`       // legacy routing rules
+	RuleGroups map[string][]rules.Rule `json:"rule_groups,omitempty"` // named split-rule groups
+	ExitGroups map[string][]string     `json:"exit_groups,omitempty"` // named ordered failover exit groups
+	VMExits    map[string]string       `json:"vm_exits,omitempty"`    // vm name -> target; ""/absent = direct
 	// DefaultExit is the cluster-wide fallback when neither a rule nor a
 	// per-VM route matches ("" or absent = direct).
 	DefaultExit string `json:"default_exit,omitempty"`
@@ -69,6 +71,8 @@ func routingConfigEqual(a, b *Config) bool {
 		a.DefaultExit == b.DefaultExit &&
 		slices.Equal(a.VMs, b.VMs) &&
 		slices.Equal(a.Rules, b.Rules) &&
+		maps.EqualFunc(a.RuleGroups, b.RuleGroups, slices.Equal[[]rules.Rule]) &&
+		maps.EqualFunc(a.ExitGroups, b.ExitGroups, slices.Equal[[]string]) &&
 		maps.Equal(a.VMExits, b.VMExits) &&
 		maps.Equal(a.Paused, b.Paused) &&
 		maps.EqualFunc(a.Exits, b.Exits, sameExitPeer)
@@ -265,6 +269,18 @@ func (a *Agent) Run() error {
 				// previously learned bypass IPs.
 				a.exits.ReconcileLearned(fdns.Rules())
 				pol = gwpolicy.New(fdns.Rules(), fdns.Pool())
+				if len(c.RuleGroups) > 0 {
+					compiled := make(map[string]*rules.Engine, len(c.RuleGroups))
+					for gName, rs := range c.RuleGroups {
+						eng, err := rules.NewGroupEngine(rs, rules.DefaultInternal())
+						if err != nil {
+							fail("rule group "+gName, err)
+							continue
+						}
+						compiled[gName] = eng
+					}
+					pol.SetRuleGroups(compiled)
+				}
 				for name, exit := range c.VMExits {
 					pol.SetVMExit(name, exit)
 				}
@@ -290,6 +306,7 @@ func (a *Agent) Run() error {
 			}
 			if !routingUnchanged {
 				a.syncExits(&c)
+				writeExitGroupStatus(a.exits.GroupActiveSnapshot())
 			}
 			if !applyErr {
 				lastCfg = raw
@@ -307,7 +324,13 @@ func (a *Agent) Run() error {
 			} else {
 				a.syncExits(&c)
 				mihomoChanged := a.exits.probeMihomo()
-				if a.exits.checkExitPolicies(&c) || mihomoChanged {
+				policyChanged := a.exits.checkExitPolicies(&c)
+				groupChanged := a.exits.ReconcileGroups(time.Now())
+				if groupChanged {
+					a.syncExits(&c)
+				}
+				writeExitGroupStatus(a.exits.GroupActiveSnapshot())
+				if policyChanged || mihomoChanged || groupChanged {
 					if fproxy != nil {
 						fproxy.SetExitHooks(a.exits.MarkForExit, a.exits.DomainConnectAddr, a.exits.TunnelDNSAddr)
 					}
@@ -406,7 +429,7 @@ func (a *Agent) syncExits(c *Config) {
 			directCIDRs = append(directCIDRs, r.Pattern)
 		}
 	}
-	a.exits.Sync(c.Exits, c.VMExits, vmIPs, proxiedCIDRs, directCIDRs, c.CIDR, c.DefaultExit)
+	a.exits.SyncWithGroups(c.Exits, c.ExitGroups, c.RuleGroups, c.VMExits, vmIPs, proxiedCIDRs, directCIDRs, c.CIDR, c.DefaultExit)
 }
 
 // vmNameByIP maps a cluster source IP back to the VM name from config.

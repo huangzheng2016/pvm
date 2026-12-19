@@ -53,10 +53,12 @@ type Cluster struct {
 	PoolSize int               `json:"pool_size"`
 	VMs      map[string]*VMNet `json:"vms"`
 	Maps     []*PortMap        `json:"maps"`
-	// Rules is the routing rule set (fake-ip engine input); VMExits pins
-	// a VM's default route to an exit-node name.
-	Rules   []rules.Rule      `json:"rules,omitempty"`
-	VMExits map[string]string `json:"vm_exits,omitempty"`
+	// Rules is the legacy flat routing rule set; RuleGroups holds named
+	// ordered split-rule groups usable as --via targets. VMExits pins a
+	// VM's default route to an exit, exit group, rule group, direct, or noexit.
+	Rules      []rules.Rule            `json:"rules,omitempty"`
+	RuleGroups map[string][]rules.Rule `json:"rule_groups,omitempty"`
+	VMExits    map[string]string       `json:"vm_exits,omitempty"`
 	// DefaultExit is the cluster-wide fallback route used when neither a
 	// rule nor a per-VM exit matches ("" = direct).
 	DefaultExit string `json:"default_exit,omitempty"`
@@ -185,6 +187,12 @@ func (c *Cluster) deepCopy() *Cluster {
 		out.Maps[i] = &mm
 	}
 	out.Rules = append([]rules.Rule(nil), c.Rules...)
+	if c.RuleGroups != nil {
+		out.RuleGroups = make(map[string][]rules.Rule, len(c.RuleGroups))
+		for k, v := range c.RuleGroups {
+			out.RuleGroups[k] = append([]rules.Rule(nil), v...)
+		}
+	}
 	out.VMExits = make(map[string]string, len(c.VMExits))
 	for k, v := range c.VMExits {
 		out.VMExits[k] = v

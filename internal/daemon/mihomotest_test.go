@@ -96,6 +96,22 @@ func TestMihomoNodeTest(t *testing.T) {
 		t.Fatalf("nodes after a test = %d %v", code, out)
 	}
 
+	// subset test (--node) updates only the requested node and preserves other nodes
+	code, out = f.call("POST", "/v1/exits/my-sub/nodes/test", map[string]any{"nodes": []string{"JP 01"}, "speed": false})
+	if code != 200 {
+		t.Fatalf("subset test = %d %v", code, out)
+	}
+	if out["icmp_supported"] != false {
+		t.Fatalf("expected icmp_supported=false, got %v", out["icmp_supported"])
+	}
+	rep = f.s.loadNodeReport("my-sub")
+	if rep.Nodes["HK 01"].Mbps != 50 {
+		t.Fatalf("subset test lost untouched node HK 01: %+v", rep.Nodes["HK 01"])
+	}
+	if !rep.Nodes["JP 01"].Reachable {
+		t.Fatalf("subset test did not update JP 01: %+v", rep.Nodes["JP 01"])
+	}
+
 	// removing the exit removes its test
 	f.call("DELETE", "/v1/exits/my-sub/mihomo", nil)
 	if f.s.loadNodeReport("my-sub") != nil {

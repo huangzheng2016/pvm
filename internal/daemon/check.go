@@ -302,7 +302,7 @@ func (s *Server) runVMCheck(ctx context.Context, spec *vm.Spec) (*netcheck.Repor
 	}
 	counterCheck("metadata_boundary", "Cloud metadata and link-local are blocked", "pvm_drop_meta", g.Meta, "block 169.254.0.0/16 on the gateway")
 	counterCheck("dot_boundary", "Direct DNS-over-TLS (853) is blocked", "pvm_drop_dot_tcp", g.DoT, "use gateway DNS instead of hardcoded DoT")
-	counterCheck("private_boundary", "Host LAN and private ranges are blocked on direct egress", "pvm_drop_private", g.Private, "only allow private access via explicit `pvm route add direct --cidr`")
+	counterCheck("private_boundary", "Host LAN and private ranges are blocked on direct egress", "pvm_drop_private", g.Private, "only allow private access via explicit `pvm route group add <group> direct --cidr <subnet>`")
 
 	// 3. IPv6 confinement
 	if g.V6Global == 0 {

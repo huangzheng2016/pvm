@@ -37,8 +37,11 @@ exit 0
 	}
 	release := func() { _ = os.WriteFile(filepath.Join(bin, "release"), nil, 0600) }
 	defer release()
+	if err := s.Clusters.CreateRuleGroup(1, "g1"); err != nil {
+		t.Fatal(err)
+	}
 	run := func(pattern string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest("POST", "/v1/routes", strings.NewReader(`{"type":"domain-suffix","pattern":"`+pattern+`","action":"direct"}`))
+		req := httptest.NewRequest("POST", "/v1/route-groups/g1/rules", strings.NewReader(`{"type":"domain-suffix","pattern":"`+pattern+`","action":"direct"}`))
 		rr := httptest.NewRecorder()
 		s.handler().ServeHTTP(rr, req)
 		return rr
@@ -60,7 +63,7 @@ exit 0
 	// The pending push keeps the first transaction open. A concurrent
 	// handler must not mutate the rule set before the rollback completes.
 	time.Sleep(30 * time.Millisecond)
-	if got := len(s.Clusters.Get(1).Rules); got != 1 {
+	if got := len(s.Clusters.Get(1).RuleGroups["g1"]); got != 1 {
 		t.Errorf("concurrent request mutated pending transaction: %d rules", got)
 	}
 	release()
@@ -78,7 +81,7 @@ exit 0
 			t.Fatal("route transaction hung")
 		}
 	}
-	rs := s.Clusters.Get(1).Rules
+	rs := s.Clusters.Get(1).RuleGroups["g1"]
 	if len(rs) != 1 || rs[0].Pattern != "second.example.com" {
 		t.Fatalf("successful concurrent rule lost: %#v", rs)
 	}

@@ -180,6 +180,22 @@ func RenderNFT(c *Config, uplink, br string, bypassIPs, privateBypassIPs []strin
 	// keep them off the host LAN, slirp loopback and link-local unless an
 	// explicit internal-domain rule or direct CIDR opted into that range.
 	fmt.Fprintf(&b, "    iifname %q oifname %q ip daddr @private_bypass4 accept\n", br, uplink)
+	for _, v := range c.VMs {
+		target, hasOwn := c.VMExits[v.Name]
+		if !hasOwn {
+			target = c.DefaultExit
+		}
+		if rg, isRG := c.RuleGroups[target]; isRG {
+			for _, r := range rg {
+				if r.Type == rules.Any {
+					break
+				}
+				if r.Type == rules.CIDR && (r.Action == rules.Direct || r.Action == rules.Internal) && isBlockedDirectCIDR(r.Pattern) {
+					fmt.Fprintf(&b, "    iifname %q ip saddr %s ip daddr %s oifname %q accept\n", br, v.IP, r.Pattern, uplink)
+				}
+			}
+		}
+	}
 	fmt.Fprintf(&b, "    iifname %q oifname %q ip daddr @blocked_direct4 counter name pvm_drop_private drop\n", br, uplink)
 	// br0 -> uplink is default-deny: bypass destinations (direct CIDRs and
 	// learned direct-domain IPs) pass for every VM, then each direct VM's
@@ -189,15 +205,35 @@ func RenderNFT(c *Config, uplink, br string, bypassIPs, privateBypassIPs []strin
 	fmt.Fprintf(&b, "    iifname %q oifname %q ip daddr @bypass4 accept\n", br, uplink)
 	for _, v := range c.VMs {
 		exitName, via := c.VMExits[v.Name]
+		target := exitName
+		if !via {
+			target = c.DefaultExit
+		}
+		mac := ""
+		if v.MAC != "" {
+			mac = " ether saddr " + v.MAC
+		}
+		if rg, isRG := c.RuleGroups[target]; isRG {
+			anyDirect := false
+			for _, r := range rg {
+				if r.Type == rules.Any {
+					anyDirect = r.Action == rules.Direct
+					break
+				}
+				if r.Type == rules.CIDR && (r.Action == rules.Direct || r.Action == rules.Internal) {
+					fmt.Fprintf(&b, "    iifname %q%s ip saddr %s ip daddr %s oifname %q accept\n", br, mac, v.IP, r.Pattern, uplink)
+				}
+			}
+			if anyDirect {
+				fmt.Fprintf(&b, "    iifname %q%s ip saddr %s oifname %q accept\n", br, mac, v.IP, uplink)
+			}
+			continue
+		}
 		if c.DefaultExit != "" && !via {
 			continue // unmatched VMs inherit the default exit
 		}
 		if via && exitName != "" && exitName != "direct" {
 			continue // exit-routed VMs only get bypass + tunnel
-		}
-		mac := ""
-		if v.MAC != "" {
-			mac = " ether saddr " + v.MAC
 		}
 		fmt.Fprintf(&b, "    iifname %q%s ip saddr %s oifname %q accept\n", br, mac, v.IP, uplink)
 	}
@@ -314,8 +350,15 @@ func ApplyNFT(ruleset string) error {
 func proxyRuleCIDRs(c *Config) []string {
 	var out []string
 	for _, r := range c.Rules {
-		if r.Type == rules.CIDR && r.Action == rules.Proxy && r.Exit != "" {
+		if r.Type == rules.CIDR && r.Action == rules.Proxy && r.Exit != "" && r.Exit != exit.RouteNoExit {
 			out = append(out, r.Pattern)
+		}
+	}
+	for _, rg := range c.RuleGroups {
+		for _, r := range rg {
+			if r.Type == rules.CIDR && r.Action == rules.Proxy && r.Exit != "" && r.Exit != exit.RouteNoExit {
+				out = append(out, r.Pattern)
+			}
 		}
 	}
 	sort.Strings(out)

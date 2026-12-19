@@ -1,12 +1,15 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -30,6 +33,8 @@ const nodeCheckEvery = 30 * time.Minute
 type NodeHealth struct {
 	Reachable bool      `json:"reachable"`
 	LatencyMS int       `json:"latency_ms,omitempty"`
+	UDP       bool      `json:"udp"`
+	UDPError  string    `json:"udp_error,omitempty"`
 	Error     string    `json:"error,omitempty"`
 	TestedAt  time.Time `json:"tested_at"`
 	// Mbps is the bandwidth measured at SpeedAt, which a later check of
@@ -64,7 +69,7 @@ func (s *Server) loadNodeReport(name string) *NodeReport {
 }
 
 func toHealth(t gateway.NodeTest, now time.Time, speed bool, prev *NodeHealth) NodeHealth {
-	h := NodeHealth{Reachable: t.Reachable, LatencyMS: t.LatencyMS, Error: t.Error, TestedAt: now}
+	h := NodeHealth{Reachable: t.Reachable, LatencyMS: t.LatencyMS, UDP: t.UDP, UDPError: t.UDPError, Error: t.Error, TestedAt: now}
 	switch {
 	case speed && t.Reachable:
 		h.Mbps, h.SpeedAt = t.Mbps, now
@@ -74,10 +79,18 @@ func toHealth(t gateway.NodeTest, now time.Time, speed bool, prev *NodeHealth) N
 	return h
 }
 
-// testMihomoNodes tests every node of exit name, and its chain, through a
-// test core on the gateway, records the result and returns it. Nodes the
-// exit does not use are tested too, so that a better one can be picked.
-func (s *Server) testMihomoNodes(ctx context.Context, name string, speed bool) (*NodeReport, error) {
+type mihomoTestOpts struct {
+	Speed       bool
+	Nodes       []string
+	ChainOnly   bool
+	Concurrency int
+}
+
+// testMihomoNodes tests every node of exit name (or the requested subset), and
+// its chain, through a test core on the gateway, records the result and returns
+// it. Partial tests merge into the existing report so untested nodes keep their
+// last measurements.
+func (s *Server) testMihomoNodes(ctx context.Context, name string, opts mihomoTestOpts) (*NodeReport, error) {
 	s.mihomoTestMu.Lock()
 	defer s.mihomoTestMu.Unlock()
 	s.mihomoMu.Lock()
@@ -87,21 +100,30 @@ func (s *Server) testMihomoNodes(ctx context.Context, name string, speed bool) (
 		src, err = s.loadMihomoSource(name)
 	}
 	var cfg []byte
-	var ports int
+	var testedNodes []string
+	var hasChain bool
 	var hops []string
 	if err == nil {
 		hops = e.Mihomo.Hops()
-		cfg, ports, err = proxyimport.BuildMihomoTestConfig(src, hops)
+		cfg, testedNodes, hasChain, err = proxyimport.BuildMihomoSubsetTestConfig(src, opts.Nodes, opts.ChainOnly, hops)
+		if err != nil {
+			err = errCode(400, "%v", err)
+		}
 	}
 	s.mihomoMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	run := s.mihomoNodeTest
-	if run == nil {
-		run = s.runNodeTestOnGateway
+	ports := len(testedNodes)
+	if hasChain {
+		ports++
 	}
-	results, err := run(ctx, cfg, ports, speed)
+	var results []gateway.NodeTest
+	if s.mihomoNodeTest != nil {
+		results, err = s.mihomoNodeTest(ctx, cfg, ports, opts.Speed)
+	} else {
+		results, err = s.runNodeTestOnGateway(ctx, cfg, ports, opts.Speed, opts.Concurrency)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -110,22 +132,29 @@ func (s *Server) testMihomoNodes(ctx context.Context, name string, speed bool) (
 	}
 	now := time.Now().UTC()
 	prev := s.loadNodeReport(name)
+	partial := len(opts.Nodes) > 0 || opts.ChainOnly
 	rep := &NodeReport{TestedAt: now, Nodes: map[string]NodeHealth{}}
-	for i, n := range src.Names() {
+	if partial && prev != nil {
+		for k, v := range prev.Nodes {
+			rep.Nodes[k] = v
+		}
+		rep.Chain = prev.Chain
+	}
+	for i, n := range testedNodes {
 		var p *NodeHealth
 		if prev != nil {
 			if h, ok := prev.Nodes[n]; ok {
 				p = &h
 			}
 		}
-		rep.Nodes[n] = toHealth(results[i], now, speed, p)
+		rep.Nodes[n] = toHealth(results[i], now, opts.Speed, p)
 	}
-	if len(hops) > 1 {
+	if hasChain {
 		var p *NodeHealth
 		if prev != nil {
 			p = prev.Chain
 		}
-		h := toHealth(results[len(results)-1], now, speed, p)
+		h := toHealth(results[len(results)-1], now, opts.Speed, p)
 		rep.Chain = &h
 	}
 	b, err := json.MarshalIndent(rep, "", "  ")
@@ -139,11 +168,13 @@ func (s *Server) testMihomoNodes(ctx context.Context, name string, speed bool) (
 }
 
 // runNodeTestOnGateway hands the test config to pvm-gateway, which runs a
-// short-lived core as nobody and measures each of its listeners.
-func (s *Server) runNodeTestOnGateway(ctx context.Context, cfg []byte, ports int, speed bool) ([]gateway.NodeTest, error) {
+// short-lived core as nobody and measures each of its listeners. When no
+// cluster gateway exists yet (e.g. testing an exit before creating the first
+// VM), it runs the pinned host Mihomo binary locally instead.
+func (s *Server) runNodeTestOnGateway(ctx context.Context, cfg []byte, ports int, speed bool, concurrency int) ([]gateway.NodeTest, error) {
 	gw, clusterID, err := s.mihomoGateway()
 	if err != nil {
-		return nil, err
+		return s.runNodeTestOnHost(ctx, cfg, ports, speed, concurrency)
 	}
 	// an older pvm-gateway does not know the test
 	if cl := s.Clusters.Get(clusterID); cl != nil {
@@ -170,6 +201,9 @@ func (s *Server) runNodeTestOnGateway(ctx context.Context, cfg []byte, ports int
 	if speed {
 		args = append(args, "--speed")
 	}
+	if concurrency > 0 {
+		args = append(args, "--concurrency", strconv.Itoa(concurrency))
+	}
 	out, err := s.sshRunCtx(ctx, gw, s.gatewayBinCmd("__mihomo-test", args...))
 	if err != nil {
 		_, _ = s.sshRun(gw, "rm -f "+remote)
@@ -187,6 +221,66 @@ func (s *Server) runNodeTestOnGateway(ctx context.Context, cfg []byte, ports int
 		return nil, fmt.Errorf("read the node test: %w", err)
 	}
 	return res, nil
+}
+
+func (s *Server) runNodeTestOnHost(ctx context.Context, cfg []byte, ports int, speed bool, concurrency int) ([]gateway.NodeTest, error) {
+	if s.P == nil {
+		return nil, fmt.Errorf("no gateway VM is running and host runtime path is unavailable")
+	}
+	bin, err := mihomo.EnsureHostBinary(s.P.Runtime, nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("prepare host Mihomo core: %w", err)
+	}
+	dir, err := os.MkdirTemp("", "pvm-mihomo-test-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	cfgPath := filepath.Join(dir, "test.yaml")
+	if err := os.WriteFile(cfgPath, cfg, 0o600); err != nil {
+		return nil, err
+	}
+
+	var stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, bin, "-d", dir, "-f", cfgPath)
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start host Mihomo core: %w", err)
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	portList := make([]int, ports)
+	for i := range portList {
+		portList[i] = proxyimport.TestPortBase + i
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", portList[0])
+	deadline := time.Now().Add(15 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		conn, derr := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+		if derr == nil {
+			conn.Close()
+			ready = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !ready {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = "listener did not become ready"
+		}
+		return nil, fmt.Errorf("host Mihomo core failed to start: %s", msg)
+	}
+	return gateway.TestNodesWithConcurrency(ctx, portList, speed, concurrency), nil
 }
 
 func lastLine(s string) string {
@@ -217,10 +311,11 @@ func (s *Server) installMihomoBinary(gw *vm.Spec) error {
 // nodeTestView is what `pvm exit test` and `pvm exit nodes` show of a
 // report, in the order of the exit's nodes.
 type nodeTestView struct {
-	Name     string            `json:"name"`
-	TestedAt time.Time         `json:"tested_at"`
-	Chain    []string          `json:"chain"`
-	Nodes    []nodeHealthEntry `json:"nodes"`
+	Name          string            `json:"name"`
+	TestedAt      time.Time         `json:"tested_at"`
+	Chain         []string          `json:"chain"`
+	ICMPSupported bool              `json:"icmp_supported"`
+	Nodes         []nodeHealthEntry `json:"nodes"`
 	// ChainHealth is the chain as a whole, for more than one hop.
 	ChainHealth *NodeHealth `json:"chain_health,omitempty"`
 }
@@ -237,7 +332,10 @@ func (s *Server) handleMihomoTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Speed bool `json:"speed"`
+		Speed       bool     `json:"speed"`
+		Nodes       []string `json:"nodes,omitempty"`
+		ChainOnly   bool     `json:"chain_only,omitempty"`
+		Concurrency int      `json:"concurrency,omitempty"`
 	}
 	if r.ContentLength != 0 {
 		dec := json.NewDecoder(r.Body)
@@ -249,7 +347,12 @@ func (s *Server) handleMihomoTest(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	rep, err := s.testMihomoNodes(ctx, name, req.Speed)
+	rep, err := s.testMihomoNodes(ctx, name, mihomoTestOpts{
+		Speed:       req.Speed,
+		Nodes:       req.Nodes,
+		ChainOnly:   req.ChainOnly,
+		Concurrency: req.Concurrency,
+	})
 	if err != nil {
 		writeCodeErr(w, err)
 		return
@@ -268,7 +371,7 @@ func (s *Server) handleMihomoTest(w http.ResponseWriter, r *http.Request) {
 }
 
 func healthView(name string, hops, nodes []string, rep *NodeReport) nodeTestView {
-	v := nodeTestView{Name: name, Chain: hops, TestedAt: rep.TestedAt, ChainHealth: rep.Chain}
+	v := nodeTestView{Name: name, Chain: hops, TestedAt: rep.TestedAt, ICMPSupported: false, ChainHealth: rep.Chain}
 	for _, n := range nodes {
 		if h, ok := rep.Nodes[n]; ok {
 			v.Nodes = append(v.Nodes, nodeHealthEntry{Name: n, NodeHealth: h})
@@ -300,7 +403,7 @@ func (s *Server) checkDueNodes(ctx context.Context, now time.Time) {
 			}
 		}
 		tctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		rep, err := s.testMihomoNodes(tctx, e.Name, false)
+		rep, err := s.testMihomoNodes(tctx, e.Name, mihomoTestOpts{})
 		cancel()
 		if err != nil {
 			log.Printf("exit %s: node check failed: %v", e.Name, err)

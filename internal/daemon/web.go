@@ -83,7 +83,11 @@ func (s *Server) dashboardHandler() http.Handler {
 		routes := map[string]any{}
 		if s.Clusters != nil {
 			if cl := s.Clusters.Get(1); cl != nil {
-				routes["rules"] = cl.Rules
+				routes["rule_groups"] = cl.RuleGroups
+				if len(cl.Rules) > 0 {
+					routes["legacy_rules"] = cl.Rules
+					routes["legacy_rules_notice"] = "Deprecated legacy global rules: still active until cleared with `pvm route legacy clear -y` (stop applying once cleared)"
+				}
 				routes["vm_exits"] = cl.VMExits
 				routes["default_exit"] = cl.DefaultExit
 				routes["paused"] = cl.Paused

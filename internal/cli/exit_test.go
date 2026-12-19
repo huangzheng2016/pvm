@@ -315,3 +315,36 @@ func TestExitSetAuto(t *testing.T) {
 		t.Fatal("a bad time zone must be refused")
 	}
 }
+
+func TestExitTestJSONOutput(t *testing.T) {
+	ownAgentEntry(t)
+	prevJSON := jsonOutput
+	defer func() { jsonOutput = prevJSON }()
+	code, out := captureStdout(t, func() int { return exitTest([]string{"my-exit", "--json"}) })
+	if code != 0 {
+		t.Fatalf("exitTest --json code = %d, output:\n%s", code, out)
+	}
+	for _, want := range []string{`"kind": "agent"`, `"icmp_supported": true`, `"handshake_ok": true`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("json output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestExitSetTransport(t *testing.T) {
+	e, dir := ownAgentEntry(t)
+	code, out := captureStdout(t, func() int { return exitSet([]string{"my-exit", "--transport", "udp"}) })
+	if code != 0 || !strings.Contains(out, `exit "my-exit" transport: udp`) {
+		t.Fatalf("exitSet --transport udp code = %d, output:\n%s", code, out)
+	}
+	got, err := exit.LoadEntry(dir, e.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Transport != "udp" {
+		t.Fatalf("transport = %q, want udp", got.Transport)
+	}
+	if code := exitSet([]string{"my-exit", "--transport", "bogus"}); code == 0 {
+		t.Fatal("invalid transport must be refused")
+	}
+}

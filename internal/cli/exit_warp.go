@@ -66,6 +66,11 @@ func exitAddWARP(args []string) int {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fatalf("load exit: %v", err)
 	}
+	if p, err := mustPaths(); err == nil {
+		if err := checkExitNameFree(p, name); err != nil {
+			return fatalf("%v", err)
+		}
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fatalf("prepare exit state: %v", err)
 	}

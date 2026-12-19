@@ -1,8 +1,7 @@
 // Package rules implements the gateway split-routing rule engine.
 //
-// Match priority: internal suffixes > user domain rules > user CIDR
-// rules > caller's default. User rules are first-match-wins in
-// insertion order within their class.
+// Match priority: internal suffixes > user rules strictly top-to-bottom
+// (domain-suffix, domain-prefix, domain-keyword, cidr, any) > caller's default.
 package rules
 
 import (
@@ -23,6 +22,7 @@ const (
 	DomainPrefix  Type = "domain-prefix"
 	DomainKeyword Type = "domain-keyword"
 	CIDR          Type = "cidr"
+	Any           Type = "any"
 )
 
 type Action string
@@ -105,10 +105,24 @@ func normalizeDomain(d string) string {
 	return strings.TrimSuffix(d, ".")
 }
 
+// NewGroupEngine compiles an ordered rule list without deduplicating,
+// preserving the exact top-to-bottom order of a named rule group.
+func NewGroupEngine(rs []Rule, internalSuffixes []string) (*Engine, error) {
+	e := &Engine{internal: normalizeList(internalSuffixes)}
+	for _, r := range rs {
+		en, err := compile(r)
+		if err != nil {
+			return nil, err
+		}
+		e.entries = append(e.entries, en)
+	}
+	return e, nil
+}
+
 func compile(r Rule) (entry, error) {
 	en := entry{Rule: r}
 	switch r.Type {
-	case DomainSuffix, DomainPrefix, DomainKeyword, CIDR:
+	case DomainSuffix, DomainPrefix, DomainKeyword, CIDR, Any:
 	default:
 		return en, fmt.Errorf("invalid rule type %q", r.Type)
 	}
@@ -116,6 +130,17 @@ func compile(r Rule) (entry, error) {
 	case Direct, Proxy, Internal:
 	default:
 		return en, fmt.Errorf("invalid rule action %q", r.Action)
+	}
+	if r.Action == Internal && (r.Type == CIDR || r.Type == Any) {
+		return en, fmt.Errorf("internal rules need a domain match type")
+	}
+	if r.Type == Any {
+		p := strings.TrimSpace(r.Pattern)
+		if p != "" && p != "*" {
+			return en, fmt.Errorf("any rule pattern must be * (got %q)", r.Pattern)
+		}
+		en.Pattern = "*"
+		return en, nil
 	}
 	if normalizeDomain(r.Pattern) == "" {
 		return en, fmt.Errorf("rule pattern must not be empty")
@@ -156,19 +181,18 @@ func (e *Engine) Match(domain string, ip net.IP) (Decision, bool) {
 			return Decision{Action: Direct, Internal: true}, true
 		}
 	}
-	if domain != "" {
-		for _, en := range e.entries {
-			if en.Type == CIDR {
-				continue
-			}
-			if matchDomain(en.Type, en.Pattern, domain) {
+	for _, en := range e.entries {
+		switch en.Type {
+		case DomainSuffix, DomainPrefix, DomainKeyword:
+			if domain != "" && matchDomain(en.Type, en.Pattern, domain) {
 				return Decision{Action: en.Action, Exit: en.Exit, DNS: en.DNS}, true
 			}
-		}
-	}
-	if ip != nil {
-		for _, en := range e.entries {
-			if en.cidr != nil && en.cidr.Contains(ip) {
+		case CIDR:
+			if ip != nil && en.cidr != nil && en.cidr.Contains(ip) {
+				return Decision{Action: en.Action, Exit: en.Exit}, true
+			}
+		case Any:
+			if domain != "" || ip != nil {
 				return Decision{Action: en.Action, Exit: en.Exit}, true
 			}
 		}

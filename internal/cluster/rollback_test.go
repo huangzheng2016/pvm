@@ -17,16 +17,13 @@ func TestMutationsRollBackOnSaveFailure(t *testing.T) {
 		"add-map":    func(s *Store) error { _, err := s.AddMap(1, "dev1", "100.99.1.10", 18081, 81, "tcp"); return err },
 		"remove-map": func(s *Store) error { _, err := s.RemoveMap(1, 18080, "tcp"); return err },
 		"set-maps":   func(s *Store) error { return s.SetMaps(1, nil) },
-		"add-rule": func(s *Store) error {
-			_, err := s.AddRule(1, rules.Rule{Type: rules.DomainSuffix, Pattern: "example.org", Action: rules.Direct})
+		"create-rule-group": func(s *Store) error { return s.CreateRuleGroup(1, "other-rules") },
+		"add-group-rule": func(s *Store) error {
+			_, err := s.AddGroupRule(1, "work-rules", rules.Rule{Type: rules.DomainSuffix, Pattern: "example.org", Action: rules.Direct}, -1)
 			return err
 		},
-		"replace-rule": func(s *Store) error {
-			_, err := s.AddRule(1, rules.Rule{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Direct})
-			return err
-		},
-		"remove-rule":  func(s *Store) error { return s.RemoveRule(1, 0) },
-		"set-rules":    func(s *Store) error { return s.SetRules(1, nil) },
+		"remove-group-rule": func(s *Store) error { return s.RemoveGroupRule(1, "work-rules", 0) },
+		"set-rules":         func(s *Store) error { return s.SetRules(1, nil) },
 		"vm-exit":      func(s *Store) error { return s.SetVMExit(1, "dev1", "direct") },
 		"default-exit": func(s *Store) error { return s.SetDefaultExit(1, "direct") },
 	}
@@ -46,7 +43,13 @@ func TestMutationsRollBackOnSaveFailure(t *testing.T) {
 			if _, err := s.AddMap(1, "dev1", "100.99.1.10", 18080, 80, "tcp"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.AddRule(1, rules.Rule{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Proxy, Exit: "my-exit"}); err != nil {
+			if err := s.SetRules(1, []rules.Rule{{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Proxy, Exit: "my-exit"}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.CreateRuleGroup(1, "work-rules"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.AddGroupRule(1, "work-rules", rules.Rule{Type: rules.DomainSuffix, Pattern: "example.com", Action: rules.Proxy, Exit: "my-exit"}, -1); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.SetDefaultExit(1, "my-exit"); err != nil {

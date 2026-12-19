@@ -88,6 +88,7 @@ type fakeICMPFlow struct {
 	vm         string
 	route      gwpolicy.Route
 	exit       string
+	mark       int
 	origID     int // identifier the VM used, restored on the reply
 	upID       int // identifier assigned by the upstream socket
 	up         net.Conn
@@ -166,7 +167,7 @@ func (p *fakeICMP) SetExitHooks(markFor func(string) int, dcAddrFor, dnsAddrFor 
 	defer p.mu.Unlock()
 	p.markFor, p.dcAddrFor, p.dnsAddrFor = markFor, dcAddrFor, dnsAddrFor
 	for key, flow := range p.flows {
-		if flow.route == gwpolicy.Proxy && markFor(flow.exit) < 0 {
+		if flow.route == gwpolicy.Proxy && markFor(flow.exit) != flow.mark {
 			delete(p.flows, key)
 			flow.close()
 		}
@@ -267,7 +268,7 @@ func (p *fakeICMP) openFlow(key fakeICMPKey, src *net.IPAddr, dstIP net.IP, doma
 	if p.vmByIP != nil {
 		vmName = p.vmByIP(src.IP)
 	}
-	up, route, exitName, err := p.dial(domain, dstIP, vmName)
+	up, route, exitName, mark, err := p.dial(domain, dstIP, vmName)
 	if err != nil {
 		p.mu.Lock()
 		delete(p.pending, key)
@@ -295,8 +296,8 @@ func (p *fakeICMP) openFlow(key fakeICMPKey, src *net.IPAddr, dstIP net.IP, doma
 	var flow *fakeICMPFlow
 	if !p.closed && p.policy != nil {
 		dec := p.policy.DecideFlow(domain, dstIP, vmName)
-		if dec.Route == route && dec.Exit == exitName && !p.policy.EgressBlocked(vmName) && (route != gwpolicy.Proxy || p.markFor(exitName) >= 0) {
-			flow = &fakeICMPFlow{key: key, src: src, domain: domain, vm: vmName, route: route, exit: exitName, origID: key.id, upID: p.allocUpID(), up: up, down: down, lastActive: time.Now()}
+		if dec.Route == route && dec.Exit == exitName && !p.policy.EgressBlocked(vmName) && (route != gwpolicy.Proxy || p.markFor(exitName) == mark) {
+			flow = &fakeICMPFlow{key: key, src: src, domain: domain, vm: vmName, route: route, exit: exitName, mark: mark, origID: key.id, upID: p.allocUpID(), up: up, down: down, lastActive: time.Now()}
 			p.flows[key] = flow
 			p.wg.Add(1)
 			go p.pump(flow)
@@ -317,13 +318,13 @@ func (p *fakeICMP) openFlow(key fakeICMPKey, src *net.IPAddr, dstIP net.IP, doma
 
 // dial resolves the target and opens the per-flow raw ICMP socket. The
 // returned route/exit let the caller re-check the decision before adopting.
-func (p *fakeICMP) dial(domain string, dstIP net.IP, vmName string) (net.Conn, gwpolicy.Route, string, error) {
+func (p *fakeICMP) dial(domain string, dstIP net.IP, vmName string) (net.Conn, gwpolicy.Route, string, int, error) {
 	pol := p.curPolicy()
 	if pol == nil {
-		return nil, gwpolicy.Direct, "", fmt.Errorf("policy is not ready")
+		return nil, gwpolicy.Direct, "", -1, fmt.Errorf("policy is not ready")
 	}
 	if pol.EgressBlocked(vmName) {
-		return nil, gwpolicy.Direct, "", fmt.Errorf("egress is blocked for %s (paused or unverified)", vmName)
+		return nil, gwpolicy.Direct, "", -1, fmt.Errorf("egress is blocked for %s (paused or unverified)", vmName)
 	}
 	dec := pol.DecideFlow(domain, dstIP, vmName)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -331,22 +332,36 @@ func (p *fakeICMP) dial(domain string, dstIP net.IP, vmName string) (net.Conn, g
 	if dec.Route == gwpolicy.Direct {
 		lookup := p.lookupDirect
 		if lookup == nil {
-			lookup = p.resolveDirect
+			if dec.DNS != "" {
+				addr := dec.DNS
+				if _, _, err := net.SplitHostPort(addr); err != nil {
+					addr = net.JoinHostPort(addr, "53")
+				}
+				lookup = func(ctx context.Context, d string) (net.IP, error) {
+					r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "udp", addr)
+					}}
+					ips, err := r.LookupIP(ctx, "ip4", d)
+					return firstIPv4(ips, err)
+				}
+			} else {
+				lookup = p.resolveDirect
+			}
 		}
 		ip, err := lookup(ctx, domain)
 		if err != nil {
-			return nil, dec.Route, dec.Exit, err
+			return nil, dec.Route, dec.Exit, -1, err
 		}
-		if err := checkDirectTarget(pol, domain, ip); err != nil {
-			return nil, dec.Route, dec.Exit, err
+		if err := checkDirectTargetForVM(pol, vmName, domain, ip); err != nil {
+			return nil, dec.Route, dec.Exit, -1, err
 		}
 		up, err := p.dialRaw(ctx, ip.String(), -1)
-		return up, dec.Route, dec.Exit, err
+		return up, dec.Route, dec.Exit, -1, err
 	}
 	markFor, dcAddrFor, dnsAddrFor := p.exitHooks()
 	mark := markFor(dec.Exit)
 	if mark < 0 {
-		return nil, dec.Route, dec.Exit, fmt.Errorf("tunnel is down")
+		return nil, dec.Route, dec.Exit, -1, fmt.Errorf("tunnel is down")
 	}
 	lookup := p.lookupProxy
 	if lookup == nil {
@@ -356,10 +371,10 @@ func (p *fakeICMP) dial(domain string, dstIP net.IP, vmName string) (net.Conn, g
 	}
 	ip, err := lookup(ctx, domain, dec.Exit, mark)
 	if err != nil {
-		return nil, dec.Route, dec.Exit, err
+		return nil, dec.Route, dec.Exit, mark, err
 	}
 	up, err := p.dialRaw(ctx, ip.String(), mark)
-	return up, dec.Route, dec.Exit, err
+	return up, dec.Route, dec.Exit, mark, err
 }
 
 // dialRaw opens the outbound raw ICMP socket; mark >= 0 tags it for the

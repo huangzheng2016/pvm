@@ -6,24 +6,6 @@ import (
 	"github.com/huangzheng2016/pvm/internal/gw/rules"
 )
 
-func (s *Store) AddRule(id int, r rules.Rule) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c := s.data.Clusters[id]
-	if c == nil {
-		return 0, fmt.Errorf("cluster %d does not exist", id)
-	}
-	previous := c.deepCopy()
-	for i, e := range c.Rules {
-		if e.Type == r.Type && e.Pattern == r.Pattern {
-			c.Rules[i] = r
-			return i, s.saveCluster(id, previous)
-		}
-	}
-	c.Rules = append(c.Rules, r)
-	return len(c.Rules) - 1, s.saveCluster(id, previous)
-}
-
 func (s *Store) SetRules(id int, rs []rules.Rule) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -32,23 +14,11 @@ func (s *Store) SetRules(id int, rs []rules.Rule) error {
 		return fmt.Errorf("cluster %d does not exist", id)
 	}
 	previous := c.deepCopy()
-	c.Rules = append([]rules.Rule(nil), rs...)
-	return s.saveCluster(id, previous)
-}
-
-// RemoveRule drops the rule at index, reporting whether it existed.
-func (s *Store) RemoveRule(id, index int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c := s.data.Clusters[id]
-	if c == nil {
-		return fmt.Errorf("cluster %d does not exist", id)
+	if len(rs) == 0 {
+		c.Rules = nil
+	} else {
+		c.Rules = append([]rules.Rule(nil), rs...)
 	}
-	previous := c.deepCopy()
-	if index < 0 || index >= len(c.Rules) {
-		return fmt.Errorf("rule index %d out of range", index)
-	}
-	c.Rules = append(c.Rules[:index], c.Rules[index+1:]...)
 	return s.saveCluster(id, previous)
 }
 
@@ -137,5 +107,133 @@ func (s *Store) SetDefaultExit(id int, exit string) error {
 		exit = ""
 	}
 	c.DefaultExit = exit
+	return s.saveCluster(id, previous)
+}
+
+func (s *Store) CreateRuleGroup(id int, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.data.Clusters[id]
+	if c == nil {
+		return fmt.Errorf("cluster %d does not exist", id)
+	}
+	if c.RuleGroups != nil {
+		if _, exists := c.RuleGroups[name]; exists {
+			return fmt.Errorf("rule group %q already exists", name)
+		}
+	}
+	previous := c.deepCopy()
+	if c.RuleGroups == nil {
+		c.RuleGroups = map[string][]rules.Rule{}
+	}
+	c.RuleGroups[name] = []rules.Rule{}
+	return s.saveCluster(id, previous)
+}
+
+func (s *Store) SetRuleGroup(id int, name string, rs []rules.Rule) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.data.Clusters[id]
+	if c == nil {
+		return fmt.Errorf("cluster %d does not exist", id)
+	}
+	previous := c.deepCopy()
+	if c.RuleGroups == nil {
+		c.RuleGroups = map[string][]rules.Rule{}
+	}
+	cp := make([]rules.Rule, len(rs))
+	copy(cp, rs)
+	c.RuleGroups[name] = cp
+	return s.saveCluster(id, previous)
+}
+
+func (s *Store) RemoveRuleGroup(id int, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.data.Clusters[id]
+	if c == nil {
+		return fmt.Errorf("cluster %d does not exist", id)
+	}
+	if _, exists := c.RuleGroups[name]; !exists {
+		return fmt.Errorf("rule group %q not found", name)
+	}
+	previous := c.deepCopy()
+	delete(c.RuleGroups, name)
+	return s.saveCluster(id, previous)
+}
+
+// AddGroupRule appends r to group (when at < 0 or at >= len) or inserts it at at.
+func (s *Store) AddGroupRule(id int, group string, r rules.Rule, at int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.data.Clusters[id]
+	if c == nil {
+		return 0, fmt.Errorf("cluster %d does not exist", id)
+	}
+	list, exists := c.RuleGroups[group]
+	if !exists {
+		return 0, fmt.Errorf("rule group %q not found", group)
+	}
+	previous := c.deepCopy()
+	if at < 0 || at >= len(list) {
+		list = append(list, r)
+		c.RuleGroups[group] = list
+		return len(list) - 1, s.saveCluster(id, previous)
+	}
+	next := make([]rules.Rule, 0, len(list)+1)
+	next = append(next, list[:at]...)
+	next = append(next, r)
+	next = append(next, list[at:]...)
+	c.RuleGroups[group] = next
+	return at, s.saveCluster(id, previous)
+}
+
+func (s *Store) MoveGroupRule(id int, group string, from, to int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.data.Clusters[id]
+	if c == nil {
+		return fmt.Errorf("cluster %d does not exist", id)
+	}
+	list, exists := c.RuleGroups[group]
+	if !exists {
+		return fmt.Errorf("rule group %q not found", group)
+	}
+	if from < 0 || from >= len(list) {
+		return fmt.Errorf("from index %d out of range", from)
+	}
+	if to < 0 || to >= len(list) {
+		return fmt.Errorf("to index %d out of range", to)
+	}
+	if from == to {
+		return nil
+	}
+	previous := c.deepCopy()
+	item := list[from]
+	rest := append(append([]rules.Rule(nil), list[:from]...), list[from+1:]...)
+	next := make([]rules.Rule, 0, len(list))
+	next = append(next, rest[:to]...)
+	next = append(next, item)
+	next = append(next, rest[to:]...)
+	c.RuleGroups[group] = next
+	return s.saveCluster(id, previous)
+}
+
+func (s *Store) RemoveGroupRule(id int, group string, index int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.data.Clusters[id]
+	if c == nil {
+		return fmt.Errorf("cluster %d does not exist", id)
+	}
+	list, exists := c.RuleGroups[group]
+	if !exists {
+		return fmt.Errorf("rule group %q not found", group)
+	}
+	if index < 0 || index >= len(list) {
+		return fmt.Errorf("rule index %d out of range", index)
+	}
+	previous := c.deepCopy()
+	c.RuleGroups[group] = append(append([]rules.Rule(nil), list[:index]...), list[index+1:]...)
 	return s.saveCluster(id, previous)
 }

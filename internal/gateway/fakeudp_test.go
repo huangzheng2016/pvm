@@ -550,7 +550,7 @@ func TestFakeUDPSetPolicyClosesUnverifiedFlow(t *testing.T) {
 	if _, err := up.Read(make([]byte, 1)); err == nil {
 		t.Fatal("an unverified VM's flow socket was not closed")
 	}
-	if _, _, _, err := p.dial("example.com", &net.UDPAddr{IP: fake, Port: 443}, "dev1"); err == nil {
+	if _, _, _, _, err := p.dial("example.com", &net.UDPAddr{IP: fake, Port: 443}, "dev1"); err == nil {
 		t.Fatal("an unverified VM dialed a new flow")
 	}
 	p.Close()

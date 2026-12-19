@@ -60,6 +60,7 @@ type trackedConn struct {
 	vm, domain string
 	route      gwpolicy.Route
 	exit       string
+	mark       int
 	src, up    net.Conn
 }
 
@@ -119,8 +120,11 @@ func (p *fakeProxy) SetExitHooks(markFor func(string) int, dcAddrFor, dnsAddrFor
 	p.markFor, p.dcAddrFor, p.dnsAddrFor = markFor, dcAddrFor, dnsAddrFor
 	var kill []*trackedConn
 	for tc := range p.conns {
-		if tc.route == gwpolicy.Proxy && markFor(tc.exit) < 0 {
-			kill = append(kill, tc)
+		if tc.route == gwpolicy.Proxy {
+			cur := markFor(tc.exit)
+			if cur < 0 || (tc.mark > 0 && cur != tc.mark) {
+				kill = append(kill, tc)
+			}
 		}
 	}
 	p.mu.Unlock()
@@ -254,7 +258,7 @@ func (p *fakeProxy) handle(src *net.TCPConn) {
 	dec := pol.DecideFlow(domain, dst.IP, vmName)
 	switch dec.Route {
 	case gwpolicy.Direct:
-		p.dialDirect(src, domain, dst.Port, vmName)
+		p.dialDirect(src, domain, dst.Port, vmName, dec.DNS)
 	default:
 		p.dialProxy(src, domain, dst.Port, dec.Exit, vmName)
 	}
@@ -267,8 +271,17 @@ func (p *fakeProxy) track(tc *trackedConn) bool {
 		return false
 	}
 	dec := p.policy.DecideFlow(tc.domain, nil, tc.vm)
-	if dec.Route != tc.route || dec.Exit != tc.exit || p.policy.EgressBlocked(tc.vm) || (tc.route == gwpolicy.Proxy && p.markFor(tc.exit) < 0) {
+	if dec.Route != tc.route || dec.Exit != tc.exit || p.policy.EgressBlocked(tc.vm) {
 		return false
+	}
+	if tc.route == gwpolicy.Proxy {
+		cur := p.markFor(tc.exit)
+		if cur < 0 || (tc.mark > 0 && cur != tc.mark) {
+			return false
+		}
+		if tc.mark == 0 {
+			tc.mark = cur
+		}
 	}
 	p.connectedLocked(tc.src)
 	p.conns[tc] = struct{}{}
@@ -281,7 +294,7 @@ func (p *fakeProxy) untrack(tc *trackedConn) {
 	p.mu.Unlock()
 }
 
-func (p *fakeProxy) dialDirect(src *net.TCPConn, domain string, port int, vmName string) {
+func (p *fakeProxy) dialDirect(src *net.TCPConn, domain string, port int, vmName, dnsAddr string) {
 	if domain == probeDomain {
 		log.Printf("fakeproxy: reserved probe has no direct target")
 		return
@@ -290,14 +303,24 @@ func (p *fakeProxy) dialDirect(src *net.TCPConn, domain string, port int, vmName
 		log.Printf("fakeproxy: %s egress is blocked (paused or unverified); refusing %s", vmName, domain)
 		return
 	}
+	res := p.resolver
+	if dnsAddr != "" {
+		addr := dnsAddr
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			addr = net.JoinHostPort(addr, "53")
+		}
+		res = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "udp", addr)
+		}}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	ips, err := p.resolver.LookupIP(ctx, "ip4", domain)
+	ips, err := res.LookupIP(ctx, "ip4", domain)
 	cancel()
 	if err != nil || len(ips) == 0 {
 		log.Printf("fakeproxy: resolve %s: %v", domain, err)
 		return
 	}
-	if err := checkDirectTarget(p.curPolicy(), domain, ips[0]); err != nil {
+	if err := checkDirectTargetForVM(p.curPolicy(), vmName, domain, ips[0]); err != nil {
 		log.Printf("fakeproxy: %v", err)
 		return
 	}
@@ -331,7 +354,7 @@ func (p *fakeProxy) dialProxy(src *net.TCPConn, domain string, port int, exitNam
 				return
 			}
 			defer up.Close()
-			tc := &trackedConn{vm: vmName, domain: domain, route: gwpolicy.Proxy, exit: exitName, src: src, up: up}
+			tc := &trackedConn{vm: vmName, domain: domain, route: gwpolicy.Proxy, exit: exitName, mark: mihomoMark, src: src, up: up}
 			if !p.track(tc) {
 				return
 			}
@@ -358,7 +381,7 @@ func (p *fakeProxy) dialProxy(src *net.TCPConn, domain string, port int, exitNam
 			up.Close()
 			return
 		}
-		p.relayProxy(src, up, domain, exitName, vmName)
+		p.relayProxy(src, up, domain, exitName, vmName, mark)
 		return
 	}
 	dnsAddr, ok := dnsAddrFor(exitName)
@@ -383,12 +406,12 @@ func (p *fakeProxy) dialProxy(src *net.TCPConn, domain string, port int, exitNam
 		log.Printf("fakeproxy: dial %s (%s:%d) via %s: %v", domain, ips[0], port, exitName, err)
 		return
 	}
-	p.relayProxy(src, up, domain, exitName, vmName)
+	p.relayProxy(src, up, domain, exitName, vmName, mark)
 }
 
-func (p *fakeProxy) relayProxy(src *net.TCPConn, up net.Conn, domain, exitName, vmName string) {
+func (p *fakeProxy) relayProxy(src *net.TCPConn, up net.Conn, domain, exitName, vmName string, mark int) {
 	defer up.Close()
-	tc := &trackedConn{vm: vmName, domain: domain, route: gwpolicy.Proxy, exit: exitName, src: src, up: up}
+	tc := &trackedConn{vm: vmName, domain: domain, route: gwpolicy.Proxy, exit: exitName, mark: mark, src: src, up: up}
 	if !p.track(tc) {
 		return
 	}

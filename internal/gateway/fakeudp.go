@@ -35,6 +35,7 @@ type fakeUDPFlow struct {
 	vm         string
 	route      gwpolicy.Route
 	exit       string
+	mark       int
 	up         *net.UDPConn
 	down       *net.IPConn
 	lastActive time.Time
@@ -162,7 +163,7 @@ func (p *fakeUDP) SetExitHooks(markFor func(string) int, dcAddrFor, dnsAddrFor f
 	defer p.mu.Unlock()
 	p.markFor, p.dcAddrFor, p.dnsAddrFor = markFor, dcAddrFor, dnsAddrFor
 	for key, flow := range p.flows {
-		if flow.route == gwpolicy.Proxy && markFor(flow.exit) < 0 {
+		if flow.route == gwpolicy.Proxy && markFor(flow.exit) != flow.mark {
 			delete(p.flows, key)
 			flow.close()
 		}
@@ -243,7 +244,7 @@ func (p *fakeUDP) openFlow(key fakeUDPKey, src, dst *net.UDPAddr, domain string,
 	if p.vmByIP != nil {
 		vmName = p.vmByIP(src.IP)
 	}
-	up, route, exitName, err := p.dial(domain, dst, vmName)
+	up, route, exitName, mark, err := p.dial(domain, dst, vmName)
 	if err != nil {
 		p.mu.Lock()
 		delete(p.pending, key)
@@ -271,8 +272,8 @@ func (p *fakeUDP) openFlow(key fakeUDPKey, src, dst *net.UDPAddr, domain string,
 	var flow *fakeUDPFlow
 	if !p.closed && p.policy != nil {
 		dec := p.policy.DecideFlow(domain, dst.IP, vmName)
-		if dec.Route == route && dec.Exit == exitName && !p.policy.EgressBlocked(vmName) && (route != gwpolicy.Proxy || p.markFor(exitName) >= 0) {
-			flow = &fakeUDPFlow{key: key, src: src, dst: dst, domain: domain, vm: vmName, route: route, exit: exitName, up: up, down: down, lastActive: time.Now()}
+		if dec.Route == route && dec.Exit == exitName && !p.policy.EgressBlocked(vmName) && (route != gwpolicy.Proxy || p.markFor(exitName) == mark) {
+			flow = &fakeUDPFlow{key: key, src: src, dst: dst, domain: domain, vm: vmName, route: route, exit: exitName, mark: mark, up: up, down: down, lastActive: time.Now()}
 			p.flows[key] = flow
 			p.wg.Add(1)
 			go p.pump(flow)
@@ -291,13 +292,13 @@ func (p *fakeUDP) openFlow(key fakeUDPKey, src, dst *net.UDPAddr, domain string,
 	}
 }
 
-func (p *fakeUDP) dial(domain string, dst *net.UDPAddr, vmName string) (*net.UDPConn, gwpolicy.Route, string, error) {
+func (p *fakeUDP) dial(domain string, dst *net.UDPAddr, vmName string) (*net.UDPConn, gwpolicy.Route, string, int, error) {
 	pol := p.curPolicy()
 	if pol == nil {
-		return nil, gwpolicy.Direct, "", fmt.Errorf("policy is not ready")
+		return nil, gwpolicy.Direct, "", -1, fmt.Errorf("policy is not ready")
 	}
 	if pol.EgressBlocked(vmName) {
-		return nil, gwpolicy.Direct, "", fmt.Errorf("egress is blocked for %s (paused or unverified)", vmName)
+		return nil, gwpolicy.Direct, "", -1, fmt.Errorf("egress is blocked for %s (paused or unverified)", vmName)
 	}
 	dec := pol.DecideFlow(domain, dst.IP, vmName)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -305,22 +306,36 @@ func (p *fakeUDP) dial(domain string, dst *net.UDPAddr, vmName string) (*net.UDP
 	if dec.Route == gwpolicy.Direct {
 		lookup := p.lookupDirect
 		if lookup == nil {
-			lookup = p.resolveDirect
+			if dec.DNS != "" {
+				addr := dec.DNS
+				if _, _, err := net.SplitHostPort(addr); err != nil {
+					addr = net.JoinHostPort(addr, "53")
+				}
+				lookup = func(ctx context.Context, d string) (net.IP, error) {
+					r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "udp", addr)
+					}}
+					ips, err := r.LookupIP(ctx, "ip4", d)
+					return firstIPv4(ips, err)
+				}
+			} else {
+				lookup = p.resolveDirect
+			}
 		}
 		ip, err := lookup(ctx, domain)
 		if err != nil {
-			return nil, dec.Route, dec.Exit, err
+			return nil, dec.Route, dec.Exit, -1, err
 		}
-		if err := checkDirectTarget(pol, domain, ip); err != nil {
-			return nil, dec.Route, dec.Exit, err
+		if err := checkDirectTargetForVM(pol, vmName, domain, ip); err != nil {
+			return nil, dec.Route, dec.Exit, -1, err
 		}
 		up, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: dst.Port})
-		return up, dec.Route, dec.Exit, err
+		return up, dec.Route, dec.Exit, -1, err
 	}
 	markFor, dcAddrFor, dnsAddrFor := p.exitHooks()
 	mark := markFor(dec.Exit)
 	if mark < 0 {
-		return nil, dec.Route, dec.Exit, fmt.Errorf("tunnel is down")
+		return nil, dec.Route, dec.Exit, -1, fmt.Errorf("tunnel is down")
 	}
 	lookup := p.lookupProxy
 	if lookup == nil {
@@ -330,14 +345,14 @@ func (p *fakeUDP) dial(domain string, dst *net.UDPAddr, vmName string) (*net.UDP
 	}
 	ip, err := lookup(ctx, domain, dec.Exit, mark)
 	if err != nil {
-		return nil, dec.Route, dec.Exit, err
+		return nil, dec.Route, dec.Exit, mark, err
 	}
 	d := net.Dialer{Timeout: 10 * time.Second, Control: soMark(mark)}
 	conn, err := d.DialContext(ctx, "udp4", net.JoinHostPort(ip.String(), fmt.Sprint(dst.Port)))
 	if err != nil {
-		return nil, dec.Route, dec.Exit, err
+		return nil, dec.Route, dec.Exit, mark, err
 	}
-	return conn.(*net.UDPConn), dec.Route, dec.Exit, nil
+	return conn.(*net.UDPConn), dec.Route, dec.Exit, mark, nil
 }
 
 func (p *fakeUDP) resolveDirect(ctx context.Context, domain string) (net.IP, error) {

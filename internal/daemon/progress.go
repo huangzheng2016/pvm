@@ -55,6 +55,7 @@ func (s *Server) appendStageLocked(vmName, stage, detail string) {
 	}
 	s.persistVMStatusLocked(vmName, stage == "ready" || stage == "failed")
 	s.updateJob(vmName, stage, detail)
+	s.notifyState("vm:" + vmName + ":" + stage)
 }
 
 func (s *Server) stages(vmName string) []StageEvent {
@@ -84,6 +85,7 @@ func (s *Server) resetStages(vmName string) {
 	st.Recovery = ""
 	s.persistVMStatusLocked(vmName, true)
 	s.progMu.Unlock()
+	s.notifyState("vm:" + vmName + ":reset")
 }
 
 func (s *Server) setVMRecovery(vmName, recovery string) {
@@ -92,6 +94,7 @@ func (s *Server) setVMRecovery(vmName, recovery string) {
 	st.Recovery = recovery
 	s.persistVMStatusLocked(vmName, true)
 	s.progMu.Unlock()
+	s.notifyState("vm:" + vmName + ":reset")
 }
 
 func (s *Server) progressGeneration(name string) uint64 {

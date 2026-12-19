@@ -149,6 +149,11 @@ func exitDeploy(args []string) int {
 	if _, err := exit.LoadEntry(dir, name); err == nil {
 		return fatalf("exit %q already exists", name)
 	}
+	if p, err := mustPaths(); err == nil {
+		if err := checkExitNameFree(p, name); err != nil {
+			return fatalf("%v", err)
+		}
+	}
 	host, err := resolvePublicEndpoint(*pub, *target, sshOpts)
 	if err != nil {
 		return fatalf("%v", err)

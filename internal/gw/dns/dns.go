@@ -91,6 +91,9 @@ type Server struct {
 	// blocked reports a source whose VM may not reach anything outside the
 	// cluster (paused, noexit, unverified): its queries never go upstream.
 	blocked func(sourceIP net.IP) bool
+	// ruleGroupFor returns the per-VM named rule group engine when the
+	// source VM is routed through a rule group, or nil otherwise.
+	ruleGroupFor func(sourceIP net.IP) *rules.Engine
 
 	mu     sync.RWMutex
 	rules  *rules.Engine
@@ -144,6 +147,23 @@ func (s *Server) SetEgressBlocked(blocked func(sourceIP net.IP) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.blocked = blocked
+}
+
+// SetRuleGroupLookup installs the per-source-IP rule-group lookup.
+func (s *Server) SetRuleGroupLookup(fn func(sourceIP net.IP) *rules.Engine) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ruleGroupFor = fn
+}
+
+func (s *Server) ruleGroupForSource(srcIP net.IP) *rules.Engine {
+	s.mu.RLock()
+	fn := s.ruleGroupFor
+	s.mu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(srcIP)
 }
 
 func (s *Server) egressBlocked(srcIP net.IP) bool {
@@ -214,7 +234,7 @@ func (s *Server) serve(w mdns.ResponseWriter, req *mdns.Msg) {
 	case mdns.TypePTR:
 		s.answerPTR(req, &resp, name, src)
 	default:
-		s.answerOther(req, &resp, name)
+		s.answerOther(req, &resp, name, src)
 	}
 	w.WriteMsg(&resp)
 }
@@ -231,11 +251,15 @@ func sourceIP(w mdns.ResponseWriter) net.IP {
 	return nil
 }
 
-func (s *Server) answerOther(req, resp *mdns.Msg, name string) {
+func (s *Server) answerOther(req, resp *mdns.Msg, name string, srcIP net.IP) {
 	if s.Rules().IsInternal(name) {
 		return
 	}
-	if d, ok := s.Rules().Match(name, nil); ok && !d.Internal {
+	eng := s.ruleGroupForSource(srcIP)
+	if eng == nil {
+		eng = s.Rules()
+	}
+	if d, ok := eng.Match(name, nil); ok && !d.Internal {
 		switch d.Action {
 		case rules.Internal:
 			if d.DNS == "" {
@@ -258,6 +282,18 @@ func (s *Server) answerHost(req, resp *mdns.Msg, name string, qtype uint16, srcI
 				A:   ip,
 			})
 		}
+		return
+	}
+	if grp := s.ruleGroupForSource(srcIP); grp != nil {
+		d, ok := grp.Match(name, nil)
+		if !ok || (d.Action == rules.Proxy && d.Exit == "noexit") {
+			// Immutable terminal noexit fallback or explicit noexit rule.
+			resp.Rcode = mdns.RcodeServerFailure
+			return
+		}
+		// Return fake-IP for all matched rules in a per-VM rule group so
+		// relays route per-VM without adding cluster-global bypass IPs.
+		s.answerFake(req, resp, name, qtype)
 		return
 	}
 	if d, ok := s.Rules().Match(name, nil); ok && !d.Internal {
@@ -348,6 +384,21 @@ func (s *Server) answerPTR(req, resp *mdns.Msg, arpa string, srcIP net.IP) {
 			})
 		} else {
 			resp.Rcode = mdns.RcodeNameError
+		}
+		return
+	}
+	if grp := s.ruleGroupForSource(srcIP); grp != nil {
+		if d, ok := grp.Match("", ip); ok && !d.Internal {
+			switch d.Action {
+			case rules.Internal:
+				if d.DNS == "" {
+					s.forward(req, resp)
+				} else {
+					s.forwardInternal(req, resp, d.DNS)
+				}
+			case rules.Direct:
+				s.forward(req, resp)
+			}
 		}
 		return
 	}

@@ -49,8 +49,9 @@ type ExitDef struct {
 const (
 	rulePrefEndpoint       = 40  // exit endpoint host /32 -> main (anti-loop)
 	rulePrefClusterLocal   = 45  // cluster cidr -> main (replies, vm-to-vm)
-	rulePrefBypass         = 50  // direct CIDRs / direct-domain IPs -> main table
-	rulePrefCIDR           = 60  // proxied CIDRs -> exit table
+	rulePrefBypass         = 50 // direct CIDRs / direct-domain IPs -> main table
+	rulePrefCIDR           = 60 // proxied CIDRs -> exit table
+	rulePrefRuleGroupBase  = 70 // per-VM rule-group CIDR rules (sequential)
 	rulePrefFwmark         = 100 // SO_MARK flows -> exit table
 	rulePrefVMExit         = 101
 	rulePrefVMDirect       = 102  // direct VM -> main (cluster-default override)
@@ -188,6 +189,11 @@ type exitManager struct {
 	privateBypass map[string]bool // explicit private cidrs/ips allowed past blocked_direct4
 	mihomoPorts   map[string]int
 	mihomoUp      map[string]bool
+	healthySince  map[string]time.Time
+	groups        map[string][]string
+	groupActive   map[string]string
+	failbackHold  time.Duration
+	vmGroupRules  []policyRule
 	// learned holds runtime-learned bypass /32s indexed by the domain
 	// that produced them (domain -> ip -> last seen). Entries survive
 	// config syncs so cached direct flows are never rerouted mid-TTL,
@@ -220,6 +226,9 @@ func newExitManager() *exitManager {
 		privateBypass: map[string]bool{},
 		mihomoPorts:   map[string]int{},
 		mihomoUp:      map[string]bool{},
+		healthySince:  map[string]time.Time{},
+		groups:        map[string][]string{},
+		groupActive:   map[string]string{},
 		learned:       map[string]map[string]time.Time{},
 		learnedTTL:    defaultLearnedTTL,
 	}
@@ -229,8 +238,25 @@ func newExitManager() *exitManager {
 // VMs without an explicit exit use it, while explicitly direct VMs get a
 // main-table override.
 func (m *exitManager) Sync(exits map[string]ExitDef, vmExits map[string]string, vmIPs map[string]string, proxiedCIDRs, directCIDRs []string, clusterCIDR, defaultExit string) {
+	m.SyncWithGroups(exits, nil, nil, vmExits, vmIPs, proxiedCIDRs, directCIDRs, clusterCIDR, defaultExit)
+}
+
+func (m *exitManager) SyncWithGroups(exits map[string]ExitDef, exitGroups map[string][]string, ruleGroups map[string][]rules.Rule, vmExits map[string]string, vmIPs map[string]string, proxiedCIDRs, directCIDRs []string, clusterCIDR, defaultExit string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if exitGroups != nil {
+		m.groups = make(map[string][]string, len(exitGroups))
+		for gName, members := range exitGroups {
+			m.groups[gName] = append([]string(nil), members...)
+		}
+		for gName := range m.groupActive {
+			if _, ok := m.groups[gName]; !ok {
+				delete(m.groupActive, gName)
+			}
+		}
+		m.evaluateGroupsLocked(time.Now())
+	}
 
 	names := make([]string, 0, len(exits))
 	for n := range exits {
@@ -247,6 +273,7 @@ func (m *exitManager) Sync(exits map[string]ExitDef, vmExits map[string]string, 
 	for name := range m.mihomoUp {
 		if wantMihomo[name] == 0 {
 			delete(m.mihomoUp, name)
+			m.setExitHealthLocked(name, false, time.Now())
 		}
 	}
 	// tear down tunnels no longer referenced
@@ -276,24 +303,69 @@ func (m *exitManager) Sync(exits map[string]ExitDef, vmExits map[string]string, 
 		}
 	}
 
+	tableIdxForTarget := func(target string) int {
+		resolved := m.resolveTargetLocked(target)
+		if resolved == "" {
+			return unroutedIdx
+		}
+		if m.mihomoPorts[resolved] > 0 {
+			return unroutedIdx
+		}
+		return exitIndex(names, resolved)
+	}
+
 	// desired rule state
 	wantVM := map[string]int{}
 	wantDirect := map[string]bool{}
-	for vm, exitName := range vmExits {
-		ip := vmIPs[vm]
+	var wantVMGroup []policyRule
+	for vmName, ip := range vmIPs {
 		if ip == "" {
 			continue
 		}
-		if exitName == "direct" {
+		target, hasOwn := vmExits[vmName]
+		if !hasOwn {
+			target = defaultExit
+		}
+		if rg, isRG := ruleGroups[target]; isRG {
+			pref := rulePrefRuleGroupBase
+			fallbackSet := false
+			for _, r := range rg {
+				if r.Type == rules.Any {
+					if r.Action == rules.Direct {
+						wantDirect[ip] = true
+					} else {
+						wantVM[ip] = tableIdxForTarget(r.Exit)
+					}
+					fallbackSet = true
+					break
+				}
+				if r.Type != rules.CIDR {
+					continue
+				}
+				tbl := "main"
+				if r.Action == rules.Proxy {
+					tbl = strconv.Itoa(ruleTableBase + tableIdxForTarget(r.Exit))
+				}
+				wantVMGroup = append(wantVMGroup, newPolicyRule([]string{"from", ip + "/32", "to", r.Pattern}, tbl, pref))
+				pref++
+			}
+			if !fallbackSet {
+				// Immutable terminal noexit fallback at the bottom of every rule group.
+				wantVM[ip] = unroutedIdx
+			}
+			continue
+		}
+		if !hasOwn {
+			continue
+		}
+		if target == "direct" {
 			wantDirect[ip] = true
 			continue
 		}
-		if exitName == "" {
+		if target == "" {
 			continue
 		}
-		// an exit not in the config (noexit, removed) gets the unrouted
-		// table rather than no rule, which would mean the default exit
-		wantVM[ip] = exitIndex(names, exitName)
+		wantVM[ip] = tableIdxForTarget(target)
 	}
 	wantCIDR := map[string]int{}
 	for _, c := range proxiedCIDRs {
@@ -302,13 +374,15 @@ func (m *exitManager) Sync(exits map[string]ExitDef, vmExits map[string]string, 
 		if !ok {
 			continue
 		}
-		wantCIDR[cidr] = exitIndex(names, exitName)
+		wantCIDR[cidr] = tableIdxForTarget(exitName)
 	}
 	defIdx := unroutedIdx
 	wantCluster := ""
 	if defaultExit != "" && defaultExit != "direct" {
-		defIdx = exitIndex(names, defaultExit)
-		wantCluster = clusterCIDR
+		if _, isRG := ruleGroups[defaultExit]; !isRG {
+			defIdx = tableIdxForTarget(defaultExit)
+			wantCluster = clusterCIDR
+		}
 	}
 	wantBypass := map[string]bool{}
 	// The slirp uplink subnet is infrastructure (port-map DNAT answers,
@@ -348,6 +422,7 @@ func (m *exitManager) Sync(exits map[string]ExitDef, vmExits map[string]string, 
 	m.privateBypass = wantPrivate
 
 	m.reconcileRulesLocked(wantVM, wantCIDR, wantBypass)
+	m.reconcileVMGroupRulesLocked(wantVMGroup)
 	m.reconcileDefaultLocked(wantDirect, wantCluster, defIdx, vmIPs)
 
 	// Cluster-local destinations (gateway replies, vm-to-vm) must never
@@ -570,6 +645,42 @@ func (m *exitManager) reconcileRulesLocked(wantVM map[string]int, wantCIDR map[s
 	}
 }
 
+func (m *exitManager) reconcileVMGroupRulesLocked(want []policyRule) {
+	same := func(a, b policyRule) bool {
+		return a.pref == b.pref && a.src == b.src && a.dst == b.dst && a.table == b.table
+	}
+	for _, old := range m.vmGroupRules {
+		keep := false
+		for _, w := range want {
+			if same(old, w) {
+				keep = true
+				break
+			}
+		}
+		if !keep {
+			_ = ipRuleCmd(old.ruleArgs("del", old.table)...)
+		}
+	}
+	var installed []policyRule
+	for _, w := range want {
+		already := false
+		for _, old := range m.vmGroupRules {
+			if same(old, w) {
+				already = true
+				break
+			}
+		}
+		if !already {
+			if err := ipRuleCmd(w.ruleArgs("add", w.table)...); err != nil {
+				log.Printf("exit: rule-group ip rule %v: %v", w.sel, err)
+				continue
+			}
+		}
+		installed = append(installed, w)
+	}
+	m.vmGroupRules = installed
+}
+
 // reconcileDefaultLocked converges the cluster-default-exit rules: with
 // a default exit set, the whole cluster CIDR selects its table at
 // pref 103, and every explicitly direct VM overrides with lookup-main at
@@ -643,6 +754,7 @@ func sameExitPeer(a, b ExitDef) bool {
 }
 
 func (m *exitManager) teardownLocked(t *exitTunnel, revoke bool) {
+	m.setExitHealthLocked(t.name, false, time.Now())
 	close(t.stop)
 	<-t.done
 	delete(m.tuns, t.name)
@@ -795,7 +907,9 @@ persistent_keepalive_interval=25
 	t.mu.Lock()
 	t.dev, t.td, t.tunIP = dev, td, resp.tunnelIP
 	t.serverTunIP, t.server = resp.serverIP, server
+	blocked := t.policyBlocked
 	t.mu.Unlock()
+	m.setExitHealth(t.name, !blocked, time.Now())
 	if t.onServer != nil && resp.serverIP != "" {
 		t.onServer(resp.serverIP)
 	}
@@ -821,8 +935,13 @@ func (m *exitManager) watch(t *exitTunnel) bool {
 				log.Printf("exit %s: tunnel recovered", t.name)
 			}
 			fails = 0
+			t.mu.RLock()
+			blocked := t.policyBlocked
+			t.mu.RUnlock()
+			m.setExitHealth(t.name, !blocked, time.Now())
 			continue
 		}
+		m.setExitHealth(t.name, false, time.Now())
 		fails++
 		if fresh {
 			log.Printf("exit %s: data-plane probe failed (%d/%d): %v", t.name, fails, watchdogMaxDown, probeErr)
@@ -943,6 +1062,7 @@ func (m *exitManager) probeICMP(t *exitTunnel) error {
 }
 
 func (m *exitManager) cleanupDevice(t *exitTunnel) {
+	m.setExitHealth(t.name, false, time.Now())
 	t.mu.Lock()
 	dev := t.dev
 	t.dev, t.td = nil, nil
@@ -974,6 +1094,10 @@ func (m *exitManager) CloseAll() {
 func (m *exitManager) MarkForExit(name string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	name = m.resolveTargetLocked(name)
+	if name == "" {
+		return -1
+	}
 	if port := m.mihomoPorts[name]; port > 0 {
 		if m.mihomoUp[name] {
 			return mihomoMark
@@ -1033,7 +1157,13 @@ func (m *exitManager) checkExitPolicies(c *Config) bool {
 		}
 		t.mu.Lock()
 		t.policyBlocked = blocked
+		devUp := t.dev != nil
 		t.mu.Unlock()
+		if blocked {
+			m.setExitHealth(name, false, time.Now())
+		} else if devUp {
+			m.setExitHealth(name, true, time.Now())
+		}
 		if was != blocked {
 			changed = true
 		}
@@ -1046,6 +1176,10 @@ func (m *exitManager) checkExitPolicies(c *Config) bool {
 func (m *exitManager) DomainConnectAddr(name string) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	name = m.resolveTargetLocked(name)
+	if name == "" {
+		return "", false
+	}
 	t, ok := m.tuns[name]
 	if !ok {
 		return "", false
@@ -1215,6 +1349,7 @@ func (m *exitManager) desiredPolicyRulesLocked() []policyRule {
 	for cidr, idx := range m.cidrRules {
 		out = append(out, newPolicyRule([]string{"to", cidr}, strconv.Itoa(ruleTableBase+idx), rulePrefCIDR))
 	}
+	out = append(out, m.vmGroupRules...)
 	for cidr := range m.bypass {
 		out = append(out, newPolicyRule([]string{"to", cidr}, "main", rulePrefBypass))
 	}

@@ -116,6 +116,7 @@ func (m *exitManager) probeMihomo() bool {
 		}
 		m.mu.Lock()
 		m.mihomoUp[name] = up
+		m.setExitHealthLocked(name, up, time.Now())
 		m.mu.Unlock()
 	}
 	return changed
@@ -125,6 +126,10 @@ func (m *exitManager) probeMihomo() bool {
 func (m *exitManager) MihomoPortFor(name string) (int, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	name = m.resolveTargetLocked(name)
+	if name == "" {
+		return 0, false
+	}
 	port := m.mihomoPorts[name]
 	return port, port > 0 && m.mihomoUp[name]
 }
