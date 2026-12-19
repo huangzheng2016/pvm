@@ -111,6 +111,12 @@ func (s *Server) handleDesktopXpra(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Errorf("invalid --size %q, want e.g. 1920x1080", size))
 		return
 	}
+	cwd := r.URL.Query().Get("cwd")
+	cwdRoot := r.URL.Query().Get("cwd_root")
+	if err := validateAppCwd(&appStartRequest{Cwd: cwd, CwdRoot: cwdRoot}); err != nil {
+		writeErr(w, 400, err)
+		return
+	}
 	s.deskMu.Lock()
 	defer s.deskMu.Unlock()
 	lock := s.appLock(spec.Name)
@@ -157,6 +163,12 @@ func (s *Server) handleDesktopXpra(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, fmt.Errorf("start xpra desktop server in %s: %v%s", spec.Name, err, indentOutput(out)))
 		return
 	}
+	s.syncPasskeyBridge(spec)
+	if cwd != "" {
+		if out, err := s.guestRunCtx(ctx, spec, desktopWorkspaceFilesScript(cwd, cwdRoot)); err != nil {
+			log.Printf("desktop %s: open workspace folder %s: %v%s", spec.Name, cwd, err, indentOutput(out))
+		}
+	}
 	f, err := s.ensureDesktopXpraForward(spec, s.loadDesktopXpraState(spec.Name).Port)
 	if err != nil {
 		writeErr(w, 500, err)
@@ -171,9 +183,19 @@ func (s *Server) handleDesktopXpra(w http.ResponseWriter, r *http.Request) {
 	connected := f.active.Load() > 0 && r.URL.Query().Get("force") != "1"
 	writeJSON(w, 200, appAttach{
 		Port: f.port(), PasswordFile: pw, Title: spec.Name + " desktop",
-		Clipboard: st.clipboard(), Drop: st.Drop, Audio: st.audio(), Scale: st.scale(),
+		Clipboard: st.clipboard(), Drop: st.Drop, Notifications: st.Notifications, Audio: st.audio(), Scale: st.scale(),
 		Connected: connected, Desktop: true,
 	})
+}
+
+// desktopWorkspaceFilesScript opens Thunar on the workspace folder inside the
+// Xpra desktop display when `pvm desktop` is invoked from a host workspace.
+func desktopWorkspaceFilesScript(cwd, root string) string {
+	return `set -e
+` + appWorkDir(cwd, root) + `if command -v thunar >/dev/null 2>&1; then
+  systemd-run --user --quiet --collect --working-directory="$dir" -E DISPLAY=` + desktopXpraDisplay + ` -- thunar "$dir"
+fi
+`
 }
 
 func (s *Server) saveDesktopXpraState(name string, st desktopXpraState) error {

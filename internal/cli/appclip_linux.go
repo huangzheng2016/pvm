@@ -188,6 +188,105 @@ func formatURIList(paths []string) string {
 	return b.String()
 }
 
+// x11SetClipboardFiles owns the host X11 CLIPBOARD selection with both
+// x-special/gnome-copied-files (for file managers pasting folders/files) and
+// text/uri-list (for browsers/Electron), falling back to xclip when python3
+// is unavailable.
+const linuxX11ClipFilesPy = `
+import ctypes, os, sys
+from urllib.parse import quote
+SELECTION_CLEAR, SELECTION_REQUEST, XA_ATOM, PROP_MODE_REPLACE = 29, 30, 4, 0
+class SelectionRequest(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("owner", ctypes.c_ulong), ("requestor", ctypes.c_ulong),
+                ("selection", ctypes.c_ulong), ("target", ctypes.c_ulong), ("property", ctypes.c_ulong),
+                ("time", ctypes.c_ulong)]
+class SelectionNotify(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("requestor", ctypes.c_ulong), ("selection", ctypes.c_ulong),
+                ("target", ctypes.c_ulong), ("property", ctypes.c_ulong), ("time", ctypes.c_ulong)]
+class XEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("request", SelectionRequest), ("notify", SelectionNotify),
+                ("pad", ctypes.c_long * 24)]
+paths = [os.path.abspath(p) for p in sys.argv[1:]]
+uris = ["file://" + quote(p) for p in paths]
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x.XInternAtom.restype = ctypes.c_ulong
+x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x.XDefaultRootWindow.restype = ctypes.c_ulong
+x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+x.XCreateSimpleWindow.restype = ctypes.c_ulong
+x.XCreateSimpleWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+                                  ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_ulong]
+x.XSetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+x.XGetSelectionOwner.restype = ctypes.c_ulong
+x.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(XEvent)]
+x.XChangeProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int,
+                              ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+x.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(XEvent)]
+x.XFlush.argtypes = [ctypes.c_void_p]
+dpy = x.XOpenDisplay(None)
+if not dpy:
+    sys.exit(1)
+atom = lambda n: x.XInternAtom(dpy, n.encode(), 0)
+clipboard, targets_atom = atom("CLIPBOARD"), atom("TARGETS")
+gnome = ("copy\n" + "\n".join(uris)).encode()
+offers = {
+    atom("x-special/gnome-copied-files"): gnome,
+    atom("x-special/mate-copied-files"): gnome,
+    atom("text/uri-list"): ("".join(u + "\r\n" for u in uris)).encode(),
+}
+win = x.XCreateSimpleWindow(dpy, x.XDefaultRootWindow(dpy), 0, 0, 1, 1, 0, 0, 0)
+x.XSetSelectionOwner(dpy, clipboard, win, 0)
+if x.XGetSelectionOwner(dpy, clipboard) != win:
+    sys.exit(1)
+x.XFlush(dpy)
+if os.fork() > 0:
+    os._exit(0)
+os.setsid()
+null = os.open(os.devnull, os.O_RDWR)
+for fd in (0, 1, 2):
+    os.dup2(null, fd)
+ev = XEvent()
+while True:
+    x.XNextEvent(dpy, ctypes.byref(ev))
+    if ev.type == SELECTION_CLEAR:
+        break
+    if ev.type != SELECTION_REQUEST:
+        continue
+    req = ev.request
+    prop = req.property or req.target
+    if req.target == targets_atom:
+        ids = [targets_atom] + list(offers)
+        arr = (ctypes.c_ulong * len(ids))(*ids)
+        x.XChangeProperty(dpy, req.requestor, prop, XA_ATOM, 32, PROP_MODE_REPLACE, arr, len(ids))
+    elif req.target in offers:
+        data = offers[req.target]
+        x.XChangeProperty(dpy, req.requestor, prop, req.target, 8, PROP_MODE_REPLACE, data, len(data))
+    else:
+        prop = 0
+    reply = XEvent()
+    reply.notify = SelectionNotify(type=31, send_event=1, display=dpy, requestor=req.requestor,
+                                   selection=req.selection, target=req.target, property=prop, time=req.time)
+    x.XSendEvent(dpy, req.requestor, 0, 0, ctypes.byref(reply))
+    x.XFlush(dpy)
+`
+
+func x11SetClipboardFiles(paths []string) error {
+	if py, err := exec.LookPath("python3"); err == nil {
+		args := append([]string{"-c", linuxX11ClipFilesPy}, paths...)
+		cmd := exec.Command(py, args...)
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+	}
+	return x11SetClipboard("text/uri-list", []byte(formatURIList(paths)))
+}
+
 // x11SetClipboard owns the host selection with data as mime. xclip forks
 // once it holds the selection and answers paste requests until another
 // owner takes it; Stderr is an *os.File so Wait reaps only the parent
@@ -234,7 +333,7 @@ func linuxFetchVMFiles(b clipBridge, have string) (clipContent, string, error) {
 		err = fmt.Errorf("no files arrived")
 	}
 	if err == nil {
-		err = x11SetClipboard("text/uri-list", []byte(formatURIList(tops)))
+		err = x11SetClipboardFiles(tops)
 	}
 	if err != nil {
 		os.RemoveAll(dir)

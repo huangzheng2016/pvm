@@ -109,11 +109,22 @@ func privacyChecks(p *paths.Paths, name string) []auditCheck {
 			exceptions++
 		}
 	}
+	if rg, isRG := cl.RuleGroups[via]; isRG {
+		for _, rule := range rg {
+			if rule.Action == rules.Direct || rule.Action == rules.Internal {
+				exceptions++
+			}
+		}
+	}
 	status = "ok"
-	if exceptions > 0 {
+	if exceptions > 0 || len(cl.Rules) > 0 {
 		status = "warn"
 	}
-	add("route_exceptions", status, fmt.Sprintf("%d explicit direct/internal rules; patterns withheld", exceptions))
+	if len(cl.Rules) > 0 {
+		add("route_exceptions", status, fmt.Sprintf("%d explicit direct/internal rules (%d deprecated legacy global rule(s) active; clear with `pvm route legacy clear -y`); patterns withheld", exceptions, len(cl.Rules)))
+	} else {
+		add("route_exceptions", status, fmt.Sprintf("%d explicit direct/internal rules; patterns withheld", exceptions))
+	}
 	add("runtime", "skipped", "local configuration only; live forwarding and tunnel-loss behavior not tested")
 	return checks
 }
@@ -194,8 +205,10 @@ func CmdDoctor(args []string) int {
 			}
 		}
 	}
+	legacyRules := 0
 	if store != nil {
 		for _, cl := range store.List() {
+			legacyRules += len(cl.Rules)
 			for name := range cl.VMs {
 				if known[name] == nil {
 					badMembers = append(badMembers, name)
@@ -219,6 +232,9 @@ func CmdDoctor(args []string) int {
 			detail = fmt.Sprintf("%d inconsistencies: %s", len(item.vms), strings.Join(item.vms, ", "))
 		}
 		checks = append(checks, auditCheck{item.name, status, detail})
+	}
+	if legacyRules > 0 {
+		checks = append(checks, auditCheck{"legacy_routes", "warn", fmt.Sprintf("%d deprecated legacy global rule(s) still active; they stop applying once cleared with `pvm route legacy clear -y`", legacyRules)})
 	}
 	checks = append(checks, hostDoctorChecks(p)...)
 	checks = append(checks, windowsDoctorChecks(p)...)
@@ -380,6 +396,37 @@ func findLocalImageByBase(p *paths.Paths, base string) string {
 }
 
 func routeExplanation(cl *cluster.Cluster, name, destination string) (string, error) {
+	ip := net.ParseIP(destination)
+	domain := destination
+	if ip != nil {
+		domain = ""
+	}
+	via, ok := cl.VMExits[name]
+	source := "cluster default"
+	if ok {
+		source = "VM override"
+	} else {
+		via = cl.DefaultExit
+	}
+	if rg, isRG := cl.RuleGroups[via]; isRG {
+		eng, err := rules.NewGroupEngine(rg, rules.DefaultInternal())
+		if err != nil {
+			return "", err
+		}
+		if d, matched := eng.Match(domain, ip); matched {
+			if d.Internal {
+				return "configured route: cluster-local (built-in internal suffix)", nil
+			}
+			if d.Action == rules.Proxy && d.Exit == exit.RouteNoExit {
+				return "configured route: noexit (rule group; blocked)", nil
+			}
+			if d.Action == rules.Proxy {
+				return "configured route: proxy (rule group; exit name withheld)", nil
+			}
+			return "configured route: direct (rule group; host egress)", nil
+		}
+		return "configured route: noexit (rule group terminal fallback; external egress blocked)", nil
+	}
 	eng, err := rules.NewEngine("", rules.DefaultInternal())
 	if err != nil {
 		return "", err
@@ -389,12 +436,7 @@ func routeExplanation(cl *cluster.Cluster, name, destination string) (string, er
 			return "", err
 		}
 	}
-	ip := net.ParseIP(destination)
-	domain := destination
-	if ip != nil {
-		domain = ""
-	}
-	if d, ok := eng.Match(domain, ip); ok {
+	if d, matched := eng.Match(domain, ip); matched {
 		if d.Internal {
 			return "configured route: cluster-local (built-in internal suffix)", nil
 		}
@@ -405,13 +447,6 @@ func routeExplanation(cl *cluster.Cluster, name, destination string) (string, er
 			return "configured route: proxy (explicit rule; exit name withheld)", nil
 		}
 		return "configured route: direct (explicit rule; host egress)", nil
-	}
-	via, ok := cl.VMExits[name]
-	source := "cluster default"
-	if ok {
-		source = "VM override"
-	} else {
-		via = cl.DefaultExit
 	}
 	if via == "" || via == exit.RouteDirect {
 		return "configured route: direct (" + source + "; host egress)", nil

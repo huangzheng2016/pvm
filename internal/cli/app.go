@@ -20,6 +20,7 @@ import (
 
 	"github.com/huangzheng2016/pvm/internal/apps"
 	"github.com/huangzheng2016/pvm/internal/daemon"
+	"github.com/huangzheng2016/pvm/internal/hostdpi"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/paths"
 	"github.com/huangzheng2016/pvm/internal/progress"
@@ -32,7 +33,7 @@ const appUsage = `[<vm>] <url> [--name ID] [--kiosk] [--no-attach] [--yes]
        pvm app install [<vm>] <id>... [--yes]
        pvm app stop [<vm>] [<id> | --all]
        pvm app attach [<vm>] [--yes]
-       pvm app config [<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--motion default|system|reduce|full]`
+       pvm app config [<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--notifications on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--passkeys off|host] [--motion default|system|reduce|full]`
 
 type appView struct {
 	VM    string   `json:"vm"`
@@ -48,9 +49,10 @@ type appAttach struct {
 	Port         int     `json:"port"`
 	PasswordFile string  `json:"password_file"`
 	Title        string  `json:"title"`
-	Clipboard    string  `json:"clipboard"`
-	Drop         bool    `json:"drop"`
-	Audio        string  `json:"audio"`
+	Clipboard     string  `json:"clipboard"`
+	Drop          bool    `json:"drop"`
+	Notifications bool    `json:"notifications"`
+	Audio         string  `json:"audio"`
 	Scale        float64 `json:"scale"`
 	Connected    bool    `json:"connected"`
 	// Desktop is set for pvm desktop's server: the clipboard bridge then
@@ -130,6 +132,8 @@ func CmdApp(args []string) int {
 		return 0
 	case "install":
 		return cmdAppInstall(p, args[1:])
+	case "uninstall":
+		return cmdAppUninstall(p, args[1:])
 	case "stop":
 		fs := newFlagSet("app stop", "[<vm>] [<id> | --all]")
 		all := fs.Bool("all", false, "stop every app in the vm")
@@ -207,21 +211,23 @@ func CmdApp(args []string) int {
 		fmt.Printf("xpra client started for %s\n", vmName)
 		return 0
 	case "config":
-		const usage = "[<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--motion default|system|reduce|full]"
+		const usage = "[<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--notifications on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--motion default|system|reduce|full]"
 		fs := newFlagSet("app config", usage)
 		clip := fs.String("clipboard", "", "off, to-guest (host to vm), to-host (vm to host) or both")
 		drop := fs.String("drop", "", "on: files dropped on the vm's windows upload into ~/Downloads in the vm")
+		notifications := fs.String("notifications", "", "on: desktop notifications from apps in the vm appear on this host, prefixed with the vm name; or off")
 		audio := fs.String("audio", "", "out (vm sound on the host speakers), both (also the host microphone into the vm) or off")
 		silence := fs.String("audio-silence", "", "skip (default: no sound is sent while the vm plays none, which saves cpu) or send")
 		renderCPUs := fs.Int("render-cpus", -1, "vCPUs the renderers of Chromium and Electron apps may use (default 2; 0: no limit)")
 		gpu := fs.String("gpu", "", "how Chromium and Electron apps draw: off (default: in software, which reaches the host at more frames a second) or gl (on the vm's virgl GPU, which takes less cpu)")
 		keyring := fs.String("keyring", "", "off (default: pvm leaves the vm's keyring alone) or host (the login keyring is encrypted with a password kept on this host and unlocked before apps start)")
+		passkeys := fs.String("passkeys", "", "off (default) or host (per-vm encrypted passkey vault on this host, exposed as a virtual FIDO2 token with host user verification)")
 		motion := fs.String("motion", "", "whether apps in the vm animate: system (follow this host's setting), reduce, full, or default (reduce on the compatible cpu of windows, else system)")
-		scale := fs.String("scale", "", "how much the host enlarges the vm's windows: 1 (default), 1.25, 1.5 or 2; the vm draws them at fewer pixels, which is faster and softer")
+		scale := fs.String("scale", "", "client window enlargement: 1 (default: apps scale crisply inside the vm to match a HiDPI host), or 1.25, 1.5, 2 (client enlarges fewer pixels, faster and softer)")
 		if err := fs.Parse(flagsFirst(fs, args[1:])); err != nil {
 			return 2
 		}
-		if fs.NArg() > 1 || (*drop != "" && *drop != "on" && *drop != "off") {
+		if fs.NArg() > 1 || (*drop != "" && *drop != "on" && *drop != "off") || (*notifications != "" && *notifications != "on" && *notifications != "off") {
 			return fatalf("usage: pvm app config %s", usage)
 		}
 		body := map[string]any{}
@@ -230,6 +236,9 @@ func CmdApp(args []string) int {
 		}
 		if *drop != "" {
 			body["drop"] = *drop == "on"
+		}
+		if *notifications != "" {
+			body["notifications"] = *notifications == "on"
 		}
 		if *audio != "" {
 			body["audio"] = *audio
@@ -252,6 +261,9 @@ func CmdApp(args []string) int {
 		if *keyring != "" {
 			body["keyring"] = *keyring
 		}
+		if *passkeys != "" {
+			body["passkeys"] = *passkeys
+		}
 		if *gpu != "" {
 			body["gpu"] = *gpu
 		}
@@ -267,13 +279,15 @@ func CmdApp(args []string) int {
 			return fatalf("%v", err)
 		}
 		var out struct {
-			Clipboard    string  `json:"clipboard"`
-			Drop         bool    `json:"drop"`
-			Audio        string  `json:"audio"`
+			Clipboard     string  `json:"clipboard"`
+			Drop          bool    `json:"drop"`
+			Notifications bool    `json:"notifications"`
+			Audio         string  `json:"audio"`
 			AudioSilence string  `json:"audio_silence"`
 			RenderCPUs   int     `json:"render_cpus"`
 			Scale        float64 `json:"scale"`
 			Keyring      string  `json:"keyring"`
+			Passkeys     string  `json:"passkeys"`
 			GPU          string  `json:"gpu"`
 			Motion       string  `json:"motion"`
 			MotionMode   string  `json:"motion_mode"`
@@ -294,6 +308,10 @@ func CmdApp(args []string) int {
 		if out.Drop {
 			dropS = "on"
 		}
+		notifS := "off"
+		if out.Notifications {
+			notifS = "on"
+		}
 		renderS := "no limit"
 		if out.RenderCPUs > 0 {
 			renderS = strconv.Itoa(out.RenderCPUs)
@@ -302,7 +320,7 @@ func CmdApp(args []string) int {
 		if out.Motion == "default" {
 			motionS += " (" + out.MotionMode + ")"
 		}
-		fmt.Printf("%s: clipboard %s, drop %s, audio %s, audio silence %s, render cpus %s, gpu %s, scale %s, keyring %s, motion %s\n", vmName, out.Clipboard, dropS, out.Audio, out.AudioSilence, renderS, out.GPU, strconv.FormatFloat(out.Scale, 'f', -1, 64), out.Keyring, motionS)
+		fmt.Printf("%s: clipboard %s, drop %s, notifications %s, audio %s, audio silence %s, render cpus %s, gpu %s, scale %s, keyring %s, passkeys %s, motion %s\n", vmName, out.Clipboard, dropS, notifS, out.Audio, out.AudioSilence, renderS, out.GPU, strconv.FormatFloat(out.Scale, 'f', -1, 64), out.Keyring, out.Passkeys, motionS)
 		if out.Clipboard == "to-guest" || out.Clipboard == "both" {
 			fmt.Println("host clipboard content enters the vm when one of its windows comes to the front, and when you copy while it is there")
 		}
@@ -311,6 +329,9 @@ func CmdApp(args []string) int {
 		}
 		if out.Drop {
 			fmt.Println("files dropped on its windows upload into ~/Downloads in the vm; files the vm sends need your confirmation")
+		}
+		if out.Notifications {
+			fmt.Printf("notifications from apps in %s appear on this host, prefixed with [%s]\n", vmName, vmName)
 		}
 		if _, ok := body["render_cpus"]; ok {
 			fmt.Println("render cpus apply to apps started from now on")
@@ -337,6 +358,14 @@ func CmdApp(args []string) int {
 			}
 			delete(body, "keyring")
 		}
+		if _, ok := body["passkeys"]; ok {
+			if out.Passkeys == "host" {
+				fmt.Printf("passkeys for %s are stored in an encrypted vault on this host and require host verification on every registration and sign-in\n", vmName)
+			} else {
+				fmt.Printf("virtual passkey device disabled for %s; existing passkeys remain stored on this host\n", vmName)
+			}
+			delete(body, "passkeys")
+		}
 		if len(body) == 0 {
 			return 0
 		}
@@ -344,10 +373,10 @@ func CmdApp(args []string) int {
 		if out.DesktopAttached {
 			var att appAttach
 			if err := c.Post("/v1/vms/"+vmName+"/desktop/xpra?force=1", nil, &att); err != nil {
-				return fatalf("the setting is saved, but opening the desktop again failed: %v; run pvm desktop %s --modern", err, vmName)
+				return fatalf("the setting is saved, but opening the desktop again failed: %v; run pvm desktop %s", err, vmName)
 			}
 			if err := startXpraClient(vmName, att); err != nil {
-				return fatalf("the setting is saved, but opening the desktop again failed: %v; run pvm desktop %s --modern", err, vmName)
+				return fatalf("the setting is saved, but opening the desktop again failed: %v; run pvm desktop %s", err, vmName)
 			}
 			fmt.Printf("opened the desktop of %s again, so it applies there now\n", vmName)
 		}
@@ -371,6 +400,10 @@ func CmdApp(args []string) int {
 		return 0
 	case "__clipboard":
 		return cmdAppClipboardBridge(p, args[1:])
+	case "__drop":
+		return cmdAppDrop(p, args[1:])
+	case "__notify":
+		return cmdAppNotify(p, args[1:])
 	}
 	return cmdAppStart(p, args)
 }
@@ -389,7 +422,7 @@ func cmdAppStart(p *paths.Paths, args []string) int {
 		return 2
 	}
 	pos := fs.Args()
-	body := map[string]any{"id": *name, "kiosk": *kiosk}
+	body := map[string]any{"id": *name, "kiosk": *kiosk, "host_scale": hostdpi.DisplayScale()}
 	vmName := ""
 	switch {
 	case len(pos) <= 1 && len(cmd) > 0:
@@ -748,7 +781,13 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 		args = append(args, "--opengl=no")
 	}
 	c := exec.Command(client, args...)
-	if env := xpraClientEnv(runtime.GOOS, att.Scale, att.Drop); len(env) > 0 {
+	env := xpraClientEnv(runtime.GOOS, att.Scale, att.Drop)
+	if att.Drop {
+		if self, err := os.Executable(); err == nil && self != "" {
+			env = append(env, "PVM_DROP_VM="+vm, "PVM_DROP_BIN="+self)
+		}
+	}
+	if len(env) > 0 {
 		c.Env = append(os.Environ(), env...)
 	}
 	logPath := filepath.Join(filepath.Dir(att.PasswordFile), "client.log")
@@ -796,6 +835,30 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 		}
 		b.Process.Release()
 	}
+	if att.Notifications {
+		self, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		nargs := []string{"app", "__notify", vm, strconv.Itoa(c.Process.Pid)}
+		if att.Desktop {
+			nargs = append(nargs, "desktop")
+		}
+		nb := exec.Command(self, nargs...)
+		logName := "notify.log"
+		if att.Desktop {
+			logName = "notify-desktop.log"
+		}
+		if f, err := os.OpenFile(filepath.Join(filepath.Dir(att.PasswordFile), logName), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
+			nb.Stdout, nb.Stderr = f, f
+			defer f.Close()
+		}
+		detachClient(nb)
+		if err := nb.Start(); err != nil {
+			return fmt.Errorf("start notification bridge: %w", err)
+		}
+		nb.Process.Release()
+	}
 	if att.Clipboard == "off" {
 		// otherwise copy and paste just do nothing, with no hint why
 		fmt.Fprintf(os.Stderr, "clipboard is off for %s; turn it on with `pvm app config %s --clipboard both` and reattach\n", vm, vm)
@@ -834,6 +897,35 @@ func cmdAppClipboardBridge(p *paths.Paths, args []string) int {
 	}
 	if err := runClipboardBridge(args[0], pid, args[2], b); err != nil {
 		return fatalf("%v", err)
+	}
+	return 0
+}
+
+// cmdAppDrop uploads host files and folders dropped on a VM window into
+// ~/Downloads in the VM over pvm.stream.
+func cmdAppDrop(p *paths.Paths, args []string) int {
+	if len(args) < 2 {
+		return fatalf("usage: pvm app __drop <vm> <path>...")
+	}
+	vmName := args[0]
+	dropPaths := args[1:]
+	if err := checkClipFiles(dropPaths); err != nil {
+		return fatalf("%v", err)
+	}
+	c := daemon.NewClient(p)
+	s, err := c.Upgrade("/v1/vms/" + vmName + "/stream?target=drop:files")
+	if err != nil {
+		return fatalf("open drop stream for %s: %v", vmName, err)
+	}
+	defer s.Close()
+	if err := writeClipFiles(s, dropPaths); err != nil {
+		return fatalf("send dropped files to %s: %v", vmName, err)
+	}
+	if cw, ok := s.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+	if _, err := io.Copy(io.Discard, s); err != nil {
+		return fatalf("finish drop to %s: %v", vmName, err)
 	}
 	return 0
 }
@@ -1101,6 +1193,81 @@ func installApp(c *daemon.Client, vm, id string) error {
 			return nil
 		}
 	}
+}
+
+// uninstallApp removes one catalog app in the VM, streaming script output.
+func uninstallApp(c *daemon.Client, vm, id string) error {
+	resp, err := c.PostStream("/v1/vms/"+vm+"/apps/uninstall", map[string]any{"ids": []string{id}})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if !jsonOutput {
+		fmt.Fprintf(os.Stderr, "uninstalling %s from %s...\n", id, vm)
+	}
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var f struct {
+			Out   string `json:"out"`
+			Done  bool   `json:"done"`
+			Error string `json:"error"`
+		}
+		if err := dec.Decode(&f); err != nil {
+			return fmt.Errorf("uninstall %s from %s: %w", id, vm, err)
+		}
+		if f.Out != "" && !jsonOutput {
+			fmt.Fprintf(os.Stderr, "        | %s\n", f.Out)
+		}
+		if f.Done {
+			if f.Error != "" {
+				return fmt.Errorf("%s", f.Error)
+			}
+			return nil
+		}
+	}
+}
+
+func cmdAppUninstall(p *paths.Paths, args []string) int {
+	args = scanJSONFlag(args)
+	fs := newFlagSet("app uninstall", "[<vm>] <id>... [-y|--yes] [--json]")
+	yes := fs.Bool("y", false, "start a stopped vm without asking")
+	yesLong := fs.Bool("yes", false, "start a stopped vm without asking")
+	if err := fs.Parse(partitionFlags(args)); err != nil {
+		return 2
+	}
+	if fs.NArg() == 0 {
+		return failErr(fmt.Errorf("usage: pvm app uninstall [<vm>] <id>... [-y|--yes] [--json]"))
+	}
+	c, err := ensureDaemon(p)
+	if err != nil {
+		return failErr(err)
+	}
+	var catalog []catalogApp
+	if err := c.Get("/v1/apps/catalog", &catalog); err != nil {
+		return failErr(err)
+	}
+	vmName, list, err := splitInstallArgs(fs.Args(), catalog)
+	if err != nil {
+		return failErr(err)
+	}
+	if vmName, _, _, err = resolveVM(c, p, vmName); err != nil {
+		return failErr(err)
+	}
+	if err := vmUp(c, vmName, *yes || *yesLong); err != nil {
+		return failErr(err)
+	}
+	var removed []string
+	for _, a := range list {
+		if err := uninstallApp(c, vmName, a.ID); err != nil {
+			return failErr(err)
+		}
+		removed = append(removed, a.ID)
+	}
+	if jsonOutput {
+		return failErr(writeJSONOut(map[string]any{"status": "completed", "data": map[string]any{"vm": vmName, "uninstalled": removed}}))
+	}
+	fmt.Printf("uninstalled %s from %s\n", strings.Join(removed, ", "), vmName)
+	return 0
 }
 
 // prepareApp installs Xpra in the VM on first use, showing the

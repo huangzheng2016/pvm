@@ -21,8 +21,8 @@ const desktopUsage = "[<vm>] [--legacy|--modern] [--size WxH] [--open] [--public
 func CmdDesktop(args []string) int {
 	fs := newFlagSet("desktop", desktopUsage)
 	size := fs.String("size", "1920x1080", "desktop resolution (with --modern, the first size; the window resizes it)")
-	legacy := fs.Bool("legacy", false, "the noVNC page in a browser (the default for now)")
-	modern := fs.Bool("modern", false, "an Xpra window on the host, with the vm's app settings")
+	legacy := fs.Bool("legacy", false, "the noVNC page in a browser")
+	modern := fs.Bool("modern", false, "an Xpra window on the host, with the vm's app settings (the default)")
 	openBrowser := fs.Bool("open", false, "open the desktop URL in a browser (noVNC only)")
 	public := fs.Bool("public", false, "listen on 0.0.0.0 (expose noVNC to the network)")
 	stop := fs.Bool("stop", false, "stop the desktop session")
@@ -56,7 +56,8 @@ func CmdDesktop(args []string) int {
 	if err != nil {
 		return fatalf("%v", err)
 	}
-	if name, _, _, err = resolveVM(c, p, name); err != nil {
+	name, ws, rel, err := resolveVM(c, p, name)
+	if err != nil {
 		return fatalf("%v", err)
 	}
 	if *stop {
@@ -73,7 +74,11 @@ func CmdDesktop(args []string) int {
 	}
 	q := url.Values{}
 	q.Set("size", *size)
-	if *modern {
+	if !*legacy {
+		if dir, ok := guestDir(ws, rel); ok {
+			q.Set("cwd", dir)
+			q.Set("cwd_root", ws.GuestPath)
+		}
 		return desktopXpra(c, name, q)
 	}
 	if *public {
@@ -101,17 +106,17 @@ func CmdDesktop(args []string) int {
 }
 
 // checkDesktopFlags rejects flags that do not go together: the noVNC
-// page's --open and --public mean nothing for the Xpra window.
+// page's --open and --public mean nothing for the default Xpra window.
 func checkDesktopFlags(legacy, modern, public, open, stop bool) error {
 	switch {
 	case legacy && modern:
 		return fmt.Errorf("--legacy and --modern conflict")
 	case stop && (legacy || modern):
 		return fmt.Errorf("--stop stops either desktop; drop --legacy or --modern")
-	case modern && public:
-		return fmt.Errorf("--public is for the noVNC page only; the --modern window listens on 127.0.0.1")
-	case modern && open:
-		return fmt.Errorf("--open is for the noVNC page only; --modern opens its window itself")
+	case !legacy && public:
+		return fmt.Errorf("--public is for the noVNC page only; pass --legacy (the default Xpra desktop listens on 127.0.0.1)")
+	case !legacy && open:
+		return fmt.Errorf("--open is for the noVNC page only; pass --legacy (the default Xpra desktop opens its window itself)")
 	}
 	return nil
 }
@@ -134,7 +139,7 @@ func desktopXpra(c *daemon.Client, name string, q url.Values) int {
 		return 0
 	}
 	if err := startXpraClientAt(name, client, att); err != nil {
-		return fatalf("%v; the desktop runs, retry with `pvm desktop %s --modern`", err, name)
+		return fatalf("%v; the desktop runs, retry with `pvm desktop %s`", err, name)
 	}
 	fmt.Println("xpra client started; the desktop opens shortly")
 	return 0

@@ -386,6 +386,19 @@ func TestClipTargetFollowsPolicy(t *testing.T) {
 	if got, _, err := s.clipTarget(spec, "echo"); err != nil || got != "echo" {
 		t.Errorf("other targets must pass through: %q, %v", got, err)
 	}
+	// drop:files requires Drop=true
+	if err := s.saveAppState("dev1", &appState{Drop: false}); err != nil {
+		t.Fatal(err)
+	}
+	if _, code, err := s.clipTarget(spec, "drop:files"); err == nil || code != 403 {
+		t.Errorf("drop:files allowed with Drop=false (code %d)", code)
+	}
+	if err := s.saveAppState("dev1", &appState{Drop: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := s.clipTarget(spec, "drop:files"); err != nil || got != "drop:1000:files" {
+		t.Errorf("drop:files with Drop=true = %q, %v", got, err)
+	}
 }
 
 // The app config routes name the defaults, which the state file leaves out.
@@ -400,16 +413,16 @@ func TestAppConfigRoutes(t *testing.T) {
 		}
 		return strings.TrimSpace(rr.Body.String())
 	}
-	if got, want := call("GET", ""), `{"audio":"out","audio_silence":"skip","clipboard":"off","drop":false,"gpu":"off","keyring":"off","motion":"default","motion_mode":"system","render_cpus":2,"scale":1,"virgl":false,"virgl_next":false}`; got != want {
+	if got, want := call("GET", ""), `{"audio":"out","audio_silence":"skip","clipboard":"off","drop":false,"gpu":"off","keyring":"off","motion":"default","motion_mode":"system","notifications":false,"passkeys":"off","render_cpus":2,"scale":1,"virgl":false,"virgl_next":false}`; got != want {
 		t.Errorf("a vm without app state: %s, want %s", got, want)
 	}
 	// PUT also says whether a client, or pvm desktop's, is attached, to
 	// attach it again; with none, a new scale moves no window
-	set := call("PUT", `{"clipboard":"both","drop":true,"audio":"off","audio_silence":"send","render_cpus":0,"scale":1.25,"keyring":"host","gpu":"gl"}`)
-	if got := call("GET", ""); set != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","render_cpus":0,"scale":1.25,"virgl":false,"virgl_next":false}` || got != `{"audio":"off","audio_silence":"send","clipboard":"both","drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","render_cpus":0,"scale":1.25,"virgl":false,"virgl_next":false}` {
+	set := call("PUT", `{"clipboard":"both","drop":true,"notifications":true,"audio":"off","audio_silence":"send","render_cpus":0,"scale":1.25,"keyring":"host","passkeys":"host","gpu":"gl"}`)
+	if got := call("GET", ""); set != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"scale":1.25,"virgl":false,"virgl_next":false}` || got != `{"audio":"off","audio_silence":"send","clipboard":"both","drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"scale":1.25,"virgl":false,"virgl_next":false}` {
 		t.Errorf("after the change: GET %s, PUT answered %s", got, set)
 	}
-	if got := call("PUT", `{"render_cpus":4}`); got != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","render_cpus":4,"scale":1.25,"virgl":false,"virgl_next":false}` {
+	if got := call("PUT", `{"render_cpus":4}`); got != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":4,"scale":1.25,"virgl":false,"virgl_next":false}` {
 		t.Errorf("render cpus 4: %s", got)
 	}
 	if got := call("PUT", `{"motion":"reduce"}`); !strings.Contains(got, `"motion":"reduce","motion_mode":"reduce"`) {
@@ -419,11 +432,11 @@ func TestAppConfigRoutes(t *testing.T) {
 		t.Errorf("motion default: %s", got)
 	}
 	// the defaults are not stored
-	if got := call("PUT", `{"audio_silence":"skip","scale":1,"gpu":"off"}`); !strings.Contains(got, `"audio_silence":"skip"`) || !strings.Contains(got, `"scale":1,`) || !strings.Contains(got, `"gpu":"off"`) {
-		t.Errorf("audio silence skip, scale 1, gpu off: %s", got)
+	if got := call("PUT", `{"notifications":false,"passkeys":"off","audio_silence":"skip","scale":1,"gpu":"off"}`); !strings.Contains(got, `"notifications":false`) || !strings.Contains(got, `"passkeys":"off"`) || !strings.Contains(got, `"audio_silence":"skip"`) || !strings.Contains(got, `"scale":1,`) || !strings.Contains(got, `"gpu":"off"`) {
+		t.Errorf("notifications false, passkeys off, audio silence skip, scale 1, gpu off: %s", got)
 	}
-	if st, err := s.loadAppState("dev1"); err != nil || st.AudioSilence != "" || st.Scale != 0 || st.GPU != "" {
-		t.Errorf("stored audio silence %q, scale %v, gpu %q, %v; want the defaults left out", st.AudioSilence, st.Scale, st.GPU, err)
+	if st, err := s.loadAppState("dev1"); err != nil || st.Notifications || st.Passkeys != "" || st.AudioSilence != "" || st.Scale != 0 || st.GPU != "" {
+		t.Errorf("stored notifications %v, passkeys %q, audio silence %q, scale %v, gpu %q, %v; want the defaults left out", st.Notifications, st.Passkeys, st.AudioSilence, st.Scale, st.GPU, err)
 	}
 	if got := call("PUT", `{"scale":2}`); !strings.Contains(got, `"scale":2,`) {
 		t.Errorf("scale 2: %s", got)
@@ -434,7 +447,7 @@ func TestAppConfigRoutes(t *testing.T) {
 	if st, err := s.loadAppState("dev1"); err != nil || st.Keyring != "off" {
 		t.Errorf("stored keyring %q, %v; want off kept", st.Keyring, err)
 	}
-	for body, flag := range map[string]string{`{"render_cpus":-1}`: "--render-cpus", `{"render_cpus":257}`: "--render-cpus", `{"audio_silence":"loud"}`: "--audio-silence", `{"scale":1.75}`: "--scale must be 1, 1.25, 1.5 or 2", `{"scale":0}`: "--scale", `{"scale":"2"}`: "bad request", `{"keyring":"plain"}`: "--keyring must be one of off, host", `{"gpu":"vulkan"}`: "--gpu must be one of off, gl", `{"motion":"slow"}`: "--motion must be one of default, system, reduce, full"} {
+	for body, flag := range map[string]string{`{"render_cpus":-1}`: "--render-cpus", `{"render_cpus":257}`: "--render-cpus", `{"audio_silence":"loud"}`: "--audio-silence", `{"scale":1.75}`: "--scale must be 1, 1.25, 1.5 or 2", `{"scale":0}`: "--scale", `{"scale":"2"}`: "bad request", `{"keyring":"plain"}`: "--keyring must be one of off, host", `{"passkeys":"usb"}`: "--passkeys must be one of off, host", `{"gpu":"vulkan"}`: "--gpu must be one of off, gl", `{"motion":"slow"}`: "--motion must be one of default, system, reduce, full"} {
 		rr := httptest.NewRecorder()
 		s.handler().ServeHTTP(rr, httptest.NewRequest("PUT", "/v1/vms/dev1/apps/config", strings.NewReader(body)))
 		if rr.Code != 400 || !strings.Contains(rr.Body.String(), flag) {
@@ -833,5 +846,53 @@ done`
 				t.Errorf("output %q lacks %q", out, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestAppLaunchScriptGuestScale(t *testing.T) {
+	base := appLaunchScriptScaled(&appRecord{ID: "gedit", Kind: "cmd", Argv: []string{"gedit"}}, "", "", 0, "off", false, false, 1, 96)
+	for _, unwanted := range []string{"xrdb -merge", "GDK_DPI_SCALE", "GDK_SCALE", "QT_SCALE_FACTOR", "QT_FONT_DPI", "--force-device-scale-factor"} {
+		if strings.Contains(base, unwanted) {
+			t.Errorf("1x launch script unexpectedly contains %q", unwanted)
+		}
+	}
+
+	s125 := appLaunchScriptScaled(&appRecord{ID: "gedit", Kind: "cmd", Argv: []string{"gedit"}}, "", "", 0, "off", false, false, 1.25, 120)
+	for _, want := range []string{
+		"Xft.dpi: 120",
+		"xrdb -merge",
+		"-E QT_AUTO_SCREEN_SCALE_FACTOR=0",
+		"-E QT_FONT_DPI=96",
+		"-E QT_SCALE_FACTOR=1.25",
+		"--force-device-scale-factor=1.25",
+	} {
+		if !strings.Contains(s125, want) {
+			t.Errorf("1.25x launch script lacks %q", want)
+		}
+	}
+	for _, unwanted := range []string{"GDK_DPI_SCALE", "GDK_SCALE"} {
+		if strings.Contains(s125, unwanted) {
+			t.Errorf("1.25x launch script should not set %q (Xft.dpi already scales GTK)", unwanted)
+		}
+	}
+
+	s200 := appLaunchScriptScaled(&appRecord{ID: "gedit", Kind: "cmd", Argv: []string{"gedit"}}, "", "", 0, "off", false, false, 2, 192)
+	for _, want := range []string{
+		"Xft.dpi: 192",
+		"-E GDK_SCALE=2",
+		"-E GDK_DPI_SCALE=0.5",
+		"-E QT_AUTO_SCREEN_SCALE_FACTOR=0",
+		"-E QT_FONT_DPI=96",
+		"-E QT_SCALE_FACTOR=2",
+		"--force-device-scale-factor=2",
+	} {
+		if !strings.Contains(s200, want) {
+			t.Errorf("2x launch script lacks %q", want)
+		}
+	}
+
+	web125 := appLaunchScriptScaled(&appRecord{ID: "mail", Kind: "url", URL: "https://example.com/"}, "", "", 0, "off", false, false, 1.25, 120)
+	if !strings.Contains(web125, "Xft.dpi: 120") || !strings.Contains(web125, "xrdb -merge") {
+		t.Errorf("1.25x webapp script lacks Xft.dpi xrdb merge")
 	}
 }

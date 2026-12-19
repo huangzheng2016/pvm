@@ -76,3 +76,66 @@ if sys.platform == "win32":
                 print("pvm: place the input method window: %s" % e, file=sys.stderr)
 
     ClientWindowBase.update_metadata = _pvm_update_metadata  # noqa: F821
+
+    # Multi-file and folder drag-and-drop: Xpra's built-in file transfer skips
+    # directories and sends flat single files. When PVM_DROP_VM and PVM_DROP_BIN
+    # are set (--drop on), upload all dropped files and folders via pvm.stream.
+    _pvm_drop_vm = os.environ.get("PVM_DROP_VM", "")
+    _pvm_drop_bin = os.environ.get("PVM_DROP_BIN", "")
+    if _pvm_drop_vm and _pvm_drop_bin and hasattr(ClientWindowBase, "drag_data_received_cb"):  # noqa: F821
+        import subprocess
+        from urllib.parse import unquote, urlparse
+
+        _orig_drag_cb = ClientWindowBase.drag_data_received_cb  # noqa: F821
+
+        def _pvm_extract_local_paths(selection):
+            uris = []
+            try:
+                uris = list(selection.get_uris() or [])
+            except Exception:
+                pass
+            if not uris:
+                try:
+                    raw = selection.get_data()
+                    if isinstance(raw, (bytes, bytearray)):
+                        uris = [ln.strip() for ln in raw.decode("utf-8", "ignore").splitlines() if ln.strip() and not ln.startswith("#")]
+                except Exception:
+                    pass
+            paths = []
+            for uri in uris:
+                if not uri.lower().startswith("file://"):
+                    continue
+                parsed = urlparse(uri)
+                p = unquote(parsed.path or "")
+                if parsed.netloc and parsed.netloc.lower() != "localhost":
+                    p = "//" + parsed.netloc + p
+                elif len(p) >= 3 and p[0] == "/" and p[2] == ":":
+                    p = p[1:]
+                p = os.path.normpath(p)
+                if os.path.exists(p):
+                    paths.append(p)
+            return paths
+
+        def _pvm_drag_data_received_cb(self, widget, context, x, y, selection, info, timestamp):
+            paths = _pvm_extract_local_paths(selection)
+            if not paths:
+                return _orig_drag_cb(self, widget, context, x, y, selection, info, timestamp)
+            try:
+                subprocess.Popen(
+                    [_pvm_drop_bin, "app", "__drop", _pvm_drop_vm] + paths,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except Exception as e:
+                print("pvm: drop upload failed: %s" % e, file=sys.stderr)
+                return _orig_drag_cb(self, widget, context, x, y, selection, info, timestamp)
+            try:
+                from xpra.os_util import gi_import
+                Gtk = gi_import("Gtk")
+                Gtk.drag_finish(context, True, False, timestamp)
+            except Exception:
+                pass
+
+        ClientWindowBase.drag_data_received_cb = _pvm_drag_data_received_cb  # noqa: F821

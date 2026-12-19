@@ -21,3 +21,7 @@ func clipboardSink(int, string, string) (io.ReadWriteCloser, error) {
 func clipFilesSource(int, string) (io.ReadWriteCloser, error) {
 	return nil, fmt.Errorf("the clipboard is only served in linux guests")
 }
+
+func dropFilesSink(int) (io.ReadWriteCloser, error) {
+	return nil, fmt.Errorf("file drops are only served in linux guests")
+}

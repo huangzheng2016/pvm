@@ -30,3 +30,27 @@ func TestDesktopXpraScript(t *testing.T) {
 		t.Error("the desktop shares the app server's display")
 	}
 }
+
+func TestDesktopWorkspaceFilesScript(t *testing.T) {
+	s := desktopWorkspaceFilesScript("/workspace/web/src", "/workspace/web")
+	for _, want := range []string{
+		`DISPLAY=` + desktopXpraDisplay,
+		`-- thunar "$dir"`,
+		`'/workspace/web/src'`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("workspace files script lacks %q:\n%s", want, s)
+		}
+	}
+}
+
+func TestAppLaunchScriptThunarOpensWorkspaceDir(t *testing.T) {
+	s := appLaunchScript(&appRecord{ID: "thunar", Kind: "cmd", Argv: []string{"thunar"}}, "/workspace/web/sub", "/workspace/web", 2, "off", false, false)
+	if !strings.Contains(s, `"$@" "$dir"`) {
+		t.Errorf("expected thunar launch script with workspace cwd to pass \"$dir\":\n%s", s)
+	}
+	s2 := appLaunchScript(&appRecord{ID: "thunar", Kind: "cmd", Argv: []string{"thunar", "/tmp"}}, "/workspace/web/sub", "/workspace/web", 2, "off", false, false)
+	if strings.Contains(s2, `"$@" "$dir"`) {
+		t.Errorf("expected thunar launch script with explicit path not to append \"$dir\":\n%s", s2)
+	}
+}

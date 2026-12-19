@@ -145,6 +145,51 @@ func TestExtractClipFilesLimit(t *testing.T) {
 	}
 }
 
+func TestClipFilesMultipleFoldersAndCollisions(t *testing.T) {
+	root := t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.MkdirAll(filepath.Join(root, "a", "shared"), 0o755))
+	must(os.MkdirAll(filepath.Join(root, "b", "shared"), 0o755))
+	must(os.WriteFile(filepath.Join(root, "a", "shared", "one.txt"), []byte("from-a"), 0o644))
+	must(os.WriteFile(filepath.Join(root, "b", "shared", "two.txt"), []byte("from-b"), 0o644))
+	must(os.WriteFile(filepath.Join(root, "a", "note.txt"), []byte("n1"), 0o644))
+	must(os.WriteFile(filepath.Join(root, "b", "note.txt"), []byte("n2"), 0o644))
+
+	paths := []string{
+		filepath.Join(root, "a", "shared"),
+		filepath.Join(root, "b", "shared"),
+		filepath.Join(root, "a", "note.txt"),
+		filepath.Join(root, "b", "note.txt"),
+	}
+	var buf bytes.Buffer
+	must(checkClipFiles(paths))
+	must(writeClipFiles(&buf, paths))
+
+	dst := t.TempDir()
+	tops, err := extractClipFiles(&buf, dst, io.Discard)
+	must(err)
+	if len(tops) != 4 {
+		t.Fatalf("tops = %v, want 4 entries", tops)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "shared", "one.txt")); err != nil || string(b) != "from-a" {
+		t.Errorf("first folder missing: %q, %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "shared (2)", "two.txt")); err != nil || string(b) != "from-b" {
+		t.Errorf("second colliding folder missing: %q, %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "note.txt")); err != nil || string(b) != "n1" {
+		t.Errorf("first file missing: %q, %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "note (2).txt")); err != nil || string(b) != "n2" {
+		t.Errorf("second colliding file missing: %q, %v", b, err)
+	}
+}
+
 type zeroReader struct{}
 
 func (zeroReader) Read(p []byte) (int, error) {

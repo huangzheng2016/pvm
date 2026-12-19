@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/huangzheng2016/pvm/internal/apps"
 	"github.com/huangzheng2016/pvm/internal/fsutil"
+	"github.com/huangzheng2016/pvm/internal/hostdpi"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/vm"
 	"github.com/huangzheng2016/pvm/internal/workspace"
@@ -71,6 +73,8 @@ type appState struct {
 	Clipboard string `json:"clipboard,omitempty"`
 	// Drop lets files dropped on the VM's windows upload into it.
 	Drop bool `json:"drop,omitempty"`
+	// Notifications forwards guest org.freedesktop.Notifications to the host.
+	Notifications bool `json:"notifications,omitempty"`
 	// Audio is out (the default: VM sound plays on the host), both (the
 	// host microphone also reaches the VM) or off.
 	Audio string `json:"audio,omitempty"`
@@ -91,6 +95,10 @@ type appState struct {
 	// next server start moves pvm's earlier empty-password keyring to
 	// host, and records off for a VM without one.
 	Keyring string `json:"keyring,omitempty"`
+	// Passkeys is off (the default) or host (exposes a per-VM virtual
+	// FIDO2/WebAuthn token backed by an encrypted vault on the host with
+	// host OS user verification on every operation).
+	Passkeys string `json:"passkeys,omitempty"`
 	// GPU is how Chromium and Electron apps draw: off (the default, in
 	// software) or gl (on the virgl GPU).
 	GPU string `json:"gpu,omitempty"`
@@ -115,6 +123,15 @@ func (st *appState) keyring() string {
 		return "off"
 	}
 	return st.Keyring
+}
+
+var passkeyModes = []string{"off", "host"}
+
+func (st *appState) passkeys() string {
+	if st.Passkeys == "" {
+		return "off"
+	}
+	return st.Passkeys
 }
 
 // appScales are the window scales offered. At 1.25 the VM draws its
@@ -207,7 +224,7 @@ done
 
 // policy is the answer of the app config routes, with the defaults named.
 func (st *appState) policy() map[string]any {
-	return map[string]any{"clipboard": st.clipboard(), "drop": st.Drop, "audio": st.audio(), "audio_silence": st.audioSilence(), "render_cpus": st.renderCPUs(), "scale": st.scale(), "keyring": st.keyring(), "gpu": st.gpu()}
+	return map[string]any{"clipboard": st.clipboard(), "drop": st.Drop, "notifications": st.Notifications, "audio": st.audio(), "audio_silence": st.audioSilence(), "render_cpus": st.renderCPUs(), "scale": st.scale(), "keyring": st.keyring(), "passkeys": st.passkeys(), "gpu": st.gpu()}
 }
 
 // clipToGuest reports whether host clipboard content may enter the VM.
@@ -231,9 +248,10 @@ type appAttach struct {
 	Port         int    `json:"port"`
 	PasswordFile string `json:"password_file"`
 	Title        string `json:"title"`
-	Clipboard    string `json:"clipboard"`
-	Drop         bool   `json:"drop"`
-	Audio        string `json:"audio"`
+	Clipboard     string `json:"clipboard"`
+	Drop          bool   `json:"drop"`
+	Notifications bool   `json:"notifications"`
+	Audio         string `json:"audio"`
 	// Scale is the client's --desktop-scaling, 1 for none.
 	Scale float64 `json:"scale"`
 	// Connected is true while a client is attached or one was started in
@@ -253,6 +271,9 @@ type appStartRequest struct {
 	// workspace CwdRoot. Both are empty outside a workspace.
 	Cwd     string `json:"cwd"`
 	CwdRoot string `json:"cwd_root"`
+	// HostScale is the host display's scale factor (e.g. 1.25 on 125% Windows).
+	// When unset, the daemon falls back to hostdpi.DisplayScale().
+	HostScale float64 `json:"host_scale,omitempty"`
 }
 
 type appStartResponse struct {
@@ -660,11 +681,19 @@ const webappWindows = `webapp_windows() { wmctrl -lx 2>/dev/null | awk '$3 == "N
 // webappLaunchScript opens a URL as a new window of the VM's shared
 // Firefox, starting it if needed, and prints the window as WINDOW=<id>.
 func webappLaunchScript(a *appRecord, reduced bool) string {
+	return webappLaunchScriptScaled(a, reduced, 96)
+}
+
+func webappLaunchScriptScaled(a *appRecord, reduced bool, guestDPI int) string {
 	url := shellQuote(a.URL)
 	kiosk := ""
 	if a.Kiosk {
 		kiosk = `wmctrl -i -r "$win" -b add,fullscreen
 `
+	}
+	dpiMerge := ""
+	if guestDPI > 0 && guestDPI != 96 {
+		dpiMerge = fmt.Sprintf("printf 'Xft.dpi: %d\\n' | xrdb -merge 2>/dev/null || true\n", guestDPI)
 	}
 	return `set -e
 if ! command -v firefox >/dev/null 2>&1; then
@@ -672,7 +701,7 @@ if ! command -v firefox >/dev/null 2>&1; then
   exit 3
 fi
 ` + snapPlugsFirst("firefox") + `export DISPLAY=` + appDisplay + ` XAUTHORITY=` + appXauthority + `
-` + webappProfile(reduced) + webappWindows + `before=$(mktemp)
+` + dpiMerge + webappProfile(reduced) + webappWindows + `before=$(mktemp)
 webapp_windows > "$before"
 if systemctl --user is-active --quiet ` + webappUnit + `; then
   firefox --profile "$profile" --new-window ` + url + ` >/dev/null 2>&1
@@ -743,6 +772,10 @@ done
 // appGPUSoftware, so that the app starts and pvm says why it draws in
 // software. A launcher script that execs Chromium is not recognized.
 func appChromium(gpu string, virgl bool) string {
+	return appChromiumScaled(gpu, virgl, 1)
+}
+
+func appChromiumScaled(gpu string, virgl bool, guestScale float64) string {
 	need := ""
 	if gpu != "off" && !virgl {
 		gpu, need = "off", `  echo "`+appGPUSoftware+`"
@@ -752,12 +785,17 @@ func appChromium(gpu string, virgl bool) string {
 		"off": `gpu=--disable-gpu`,
 		"gl":  `gpu="--use-gl=angle --use-angle=gl" gpuenv="-E MESA_GL_VERSION_OVERRIDE=3.3COMPAT -E MESA_GLSL_VERSION_OVERRIDE=330"`,
 	}[gpu]
+	scaleOpt := ""
+	if guestScale > 1 {
+		scaleOpt = `  gpu="$gpu --force-device-scale-factor=` + strconv.FormatFloat(guestScale, 'f', -1, 64) + `"
+`
+	}
 	return `chromium= gpu= gpuenv=
 bin=$(readlink -f "$(command -v "$1")")
 if [ -f "${bin%/*}/v8_context_snapshot.bin" ]; then
   chromium=1
 ` + need + `  ` + opts + `
-fi
+` + scaleOpt + `fi
 `
 }
 
@@ -817,9 +855,33 @@ fi
 // A Chromium app's renderers are limited to renderCPUs vCPUs when the VM
 // has more; 0 is no limit. gpu is how a Chromium app draws (off or gl),
 // and virgl whether the VM has the virgl GPU.
+func appScaleSetup(guestScale float64, guestDPI int) (dpiCmd, unitEnv string) {
+	if guestDPI > 0 && guestDPI != 96 {
+		dpiCmd = fmt.Sprintf("printf 'Xft.dpi: %d\\n' | DISPLAY=%s XAUTHORITY=%s xrdb -merge 2>/dev/null || true\n", guestDPI, appDisplay, appXauthority)
+	}
+	if guestScale > 1 {
+		s := strconv.FormatFloat(guestScale, 'f', -1, 64)
+		// Qt multiplies Xft.dpi by QT_SCALE_FACTOR unless QT_FONT_DPI is pinned to 96.
+		// GTK3/GTK4 already reads Xft.dpi / Xft/DPI (set above and by Xpra on attach),
+		// so fractional scales leave GDK_DPI_SCALE unset to avoid double-scaling fonts;
+		// at 2x, GDK_SCALE=2 doubles widgets/icons while GDK_DPI_SCALE=0.5 keeps logical
+		// font DPI at 96 (96 * 2 = 192 device DPI).
+		if guestScale == 2 {
+			unitEnv = " -E GDK_SCALE=2 -E GDK_DPI_SCALE=0.5 -E QT_AUTO_SCREEN_SCALE_FACTOR=0 -E QT_FONT_DPI=96 -E QT_SCALE_FACTOR=2"
+		} else {
+			unitEnv = " -E QT_AUTO_SCREEN_SCALE_FACTOR=0 -E QT_FONT_DPI=96 -E QT_SCALE_FACTOR=" + s
+		}
+	}
+	return dpiCmd, unitEnv
+}
+
 func appLaunchScript(a *appRecord, cwd, root string, renderCPUs int, gpu string, virgl, reduced bool) string {
+	return appLaunchScriptScaled(a, cwd, root, renderCPUs, gpu, virgl, reduced, 1, 96)
+}
+
+func appLaunchScriptScaled(a *appRecord, cwd, root string, renderCPUs int, gpu string, virgl, reduced bool, guestScale float64, guestDPI int) string {
 	if a.Kind == "url" {
-		return webappLaunchScript(a, reduced)
+		return webappLaunchScriptScaled(a, reduced, guestDPI)
 	}
 	unit := appUnitPrefix + a.ID
 	workDir, workDirOpt := "", ""
@@ -844,17 +906,23 @@ fi
 	for i, w := range a.Argv {
 		words[i] = shellQuote(w)
 	}
+	extraDirArg := ""
+	if cwd != "" && len(a.Argv) == 1 && path.Base(a.Argv[0]) == "thunar" {
+		// Thunar hands off to a running daemon over D-Bus without inheriting cwd.
+		extraDirArg = ` "$dir"`
+	}
+	dpiCmd, scaleEnv := appScaleSetup(guestScale, guestDPI)
 	return `set -e
 set -- ` + strings.Join(words, " ") + `
 if ! command -v "$1" >/dev/null 2>&1; then
   echo "NOT_INSTALLED"
   exit 3
 fi
-` + workDir + appNoCSD + appChromium(gpu, virgl) + appMotion(reduced) + pin + `prog=$1
+` + dpiCmd + workDir + appNoCSD + appChromiumScaled(gpu, virgl, guestScale) + appMotion(reduced) + pin + `prog=$1
 shift
 ` + snapPlugsFirst("${prog##*/}") + `systemctl --user reset-failed ` + unit + ` >/dev/null 2>&1 || true
 before=$(DISPLAY=` + appDisplay + ` wmctrl -l 2>/dev/null | awk '{print $1}')
-systemd-run --user --quiet --collect --unit=` + unit + workDirOpt + ` ` + appXEnv + ` $nocsd $gpuenv -- "$prog" $gpu $motion "$@"
+systemd-run --user --quiet --collect --unit=` + unit + workDirOpt + ` ` + appXEnv + scaleEnv + ` $nocsd $gpuenv -- "$prog" $gpu $motion "$@"` + extraDirArg + `
 ` + pinWait + `# up to 2 s for a new window. An app that ends without one failed; one
 # that hands its window to a running instance, as Thunar does, ends with
 # one, and a unit that ended is gone (--collect) with its exit status.
@@ -926,6 +994,9 @@ func validateAppRequest(req *appStartRequest) error {
 	}
 	if req.Kiosk && req.URL == "" {
 		return fmt.Errorf("--kiosk applies to URLs only")
+	}
+	if req.HostScale != 0 && (math.IsNaN(req.HostScale) || math.IsInf(req.HostScale, 0) || req.HostScale < 0.5 || req.HostScale > 4) {
+		return fmt.Errorf("invalid host_scale %v", req.HostScale)
 	}
 	return validateAppCwd(req)
 }
@@ -999,6 +1070,7 @@ func (s *Server) ensureAppServer(ctx context.Context, spec *vm.Spec, st *appStat
 	if err != nil {
 		return fmt.Errorf("start xpra server in %s: %v%s", spec.Name, err, indentOutput(out))
 	}
+	s.syncPasskeyBridge(spec)
 	return nil
 }
 
@@ -1043,6 +1115,7 @@ func (s *Server) stopAppForward(name string) {
 // would otherwise keep reconnecting to a VM that is gone, with a window
 // left on the host.
 func (s *Server) closeAppClients(spec *vm.Spec) {
+	s.stopPasskeyBridge(spec.Name)
 	s.closeDesktopXpra(spec)
 	s.apps.mu.Lock()
 	f := s.apps.fwd[spec.Name]
@@ -1064,6 +1137,7 @@ func (s *Server) closeAppClients(spec *vm.Spec) {
 // recorded ports, so attached clients reconnect after a daemon restart.
 func (s *Server) recoverAppForwards(specs []*vm.Spec) {
 	for _, spec := range specs {
+		s.syncPasskeyBridge(spec)
 		st, err := s.loadAppState(spec.Name)
 		if err != nil || st.Port == 0 || len(st.Apps) == 0 {
 			continue
@@ -1092,7 +1166,7 @@ func (s *Server) attachInfo(spec *vm.Spec, st *appState, f *streamForward, force
 		}
 		s.apps.pending[spec.Name] = time.Now()
 	}
-	return appAttach{Port: f.port(), PasswordFile: pw, Title: "@title@ [" + spec.Name + "]", Clipboard: st.clipboard(), Drop: st.Drop, Audio: st.audio(), Scale: st.scale(), Connected: connected}, nil
+	return appAttach{Port: f.port(), PasswordFile: pw, Title: "@title@ [" + spec.Name + "]", Clipboard: st.clipboard(), Drop: st.Drop, Notifications: st.Notifications, Audio: st.audio(), Scale: st.scale(), Connected: connected}, nil
 }
 
 func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
@@ -1154,7 +1228,12 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 			log.Printf("app %s/%s: roll back record: %v", spec.Name, id, err)
 		}
 	}
-	out, err := s.guestRunCtx(ctx, spec, appLaunchScript(&rec, req.Cwd, req.CwdRoot, st.renderCPUs(), st.gpu(), spec.Virgl, s.reducedMotion(spec, st)))
+	hs := req.HostScale
+	if hs <= 0 {
+		hs = hostdpi.DisplayScale()
+	}
+	guestScale, guestDPI := hostdpi.GuestScale(hs, st.scale())
+	out, err := s.guestRunCtx(ctx, spec, appLaunchScriptScaled(&rec, req.Cwd, req.CwdRoot, st.renderCPUs(), st.gpu(), spec.Virgl, s.reducedMotion(spec, st), guestScale, guestDPI))
 	if err != nil {
 		rollback()
 		if hasLine(out, appCwdMissing) {
@@ -1428,6 +1507,7 @@ func (s *Server) handleAppStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
+	s.syncPasskeyBridge(spec)
 	if len(st.Apps) == 0 {
 		// the last app is gone: the server and its client go too
 		if vmUp {
@@ -1493,44 +1573,99 @@ func (s *Server) handleAppAttach(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, att)
 }
 
+type appConfigUpdate struct {
+	Clipboard     string   `json:"clipboard,omitempty"`
+	Drop          *bool    `json:"drop,omitempty"`
+	Notifications *bool    `json:"notifications,omitempty"`
+	Audio         string   `json:"audio,omitempty"`
+	AudioSilence  string   `json:"audio_silence,omitempty"`
+	RenderCPUs    *int     `json:"render_cpus,omitempty"`
+	Scale         *float64 `json:"scale,omitempty"`
+	Keyring       string   `json:"keyring,omitempty"`
+	Passkeys      string   `json:"passkeys,omitempty"`
+	GPU           string   `json:"gpu,omitempty"`
+	Motion        string   `json:"motion,omitempty"`
+}
+
+func (req appConfigUpdate) empty() bool {
+	return req.Clipboard == "" &&
+		req.Drop == nil &&
+		req.Notifications == nil &&
+		req.Audio == "" &&
+		req.AudioSilence == "" &&
+		req.RenderCPUs == nil &&
+		req.Scale == nil &&
+		req.Keyring == "" &&
+		req.Passkeys == "" &&
+		req.GPU == "" &&
+		req.Motion == ""
+}
+
+func (req appConfigUpdate) validate() error {
+	if req.Clipboard != "" && !slices.Contains(clipboardModes, req.Clipboard) {
+		return fmt.Errorf("--clipboard must be one of %s", strings.Join(clipboardModes, ", "))
+	}
+	if req.Audio != "" && !slices.Contains(audioModes, req.Audio) {
+		return fmt.Errorf("--audio must be one of %s", strings.Join(audioModes, ", "))
+	}
+	if req.AudioSilence != "" && !slices.Contains(audioSilenceModes, req.AudioSilence) {
+		return fmt.Errorf("--audio-silence must be one of %s", strings.Join(audioSilenceModes, ", "))
+	}
+	if req.RenderCPUs != nil && (*req.RenderCPUs < 0 || *req.RenderCPUs > maxRenderCPUs) {
+		return fmt.Errorf("--render-cpus must be 0 (no limit) to %d", maxRenderCPUs)
+	}
+	if req.Scale != nil && !slices.Contains(appScales, *req.Scale) {
+		return fmt.Errorf("--scale must be %s", scaleList())
+	}
+	if req.Keyring != "" && !slices.Contains(keyringModes, req.Keyring) {
+		return fmt.Errorf("--keyring must be one of %s", strings.Join(keyringModes, ", "))
+	}
+	if req.Passkeys != "" && !slices.Contains(passkeyModes, req.Passkeys) {
+		return fmt.Errorf("--passkeys must be one of %s", strings.Join(passkeyModes, ", "))
+	}
+	if req.GPU != "" && !slices.Contains(gpuModes, req.GPU) {
+		return fmt.Errorf("--gpu must be one of %s", strings.Join(gpuModes, ", "))
+	}
+	if req.Motion != "" && !slices.Contains(motionModes, req.Motion) {
+		return fmt.Errorf("--motion must be one of %s", strings.Join(motionModes, ", "))
+	}
+	return nil
+}
+
 // handleAppConfig sets a VM's app policy. A running client keeps the old
 // one until it is attached again.
 func (s *Server) handleAppConfig(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	spec, err := s.getSpec(name)
-	if err != nil {
-		writeErr(w, 404, err)
-		return
-	}
-	var req struct {
-		Clipboard    string   `json:"clipboard"`
-		Drop         *bool    `json:"drop"`
-		Audio        string   `json:"audio"`
-		AudioSilence string   `json:"audio_silence"`
-		RenderCPUs   *int     `json:"render_cpus"`
-		Scale        *float64 `json:"scale"`
-		Keyring      string   `json:"keyring"`
-		GPU          string   `json:"gpu"`
-		Motion       string   `json:"motion"`
-	}
+	var req appConfigUpdate
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, fmt.Errorf("bad request: %v", err))
 		return
+	}
+	out, code, err := s.applyAppConfig(r.Context(), name, req)
+	if err != nil {
+		writeErr(w, code, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) applyAppConfig(ctx context.Context, name string, req appConfigUpdate) (map[string]any, int, error) {
+	spec, err := s.getSpec(name)
+	if err != nil {
+		return nil, 404, err
+	}
+	if err := req.validate(); err != nil {
+		return nil, 400, err
 	}
 	lock := s.appLock(name)
 	lock.Lock()
 	defer lock.Unlock()
 	st, err := s.loadAppState(name)
 	if err != nil {
-		writeErr(w, 500, err)
-		return
+		return nil, 500, err
 	}
 	oldScale := st.scale()
 	if req.Clipboard != "" {
-		if !slices.Contains(clipboardModes, req.Clipboard) {
-			writeErr(w, 400, fmt.Errorf("--clipboard must be one of %s", strings.Join(clipboardModes, ", ")))
-			return
-		}
 		st.Clipboard = req.Clipboard
 		if st.Clipboard == "off" {
 			st.Clipboard = ""
@@ -1539,21 +1674,16 @@ func (s *Server) handleAppConfig(w http.ResponseWriter, r *http.Request) {
 	if req.Drop != nil {
 		st.Drop = *req.Drop
 	}
+	if req.Notifications != nil {
+		st.Notifications = *req.Notifications
+	}
 	if req.Audio != "" {
-		if !slices.Contains(audioModes, req.Audio) {
-			writeErr(w, 400, fmt.Errorf("--audio must be one of %s", strings.Join(audioModes, ", ")))
-			return
-		}
 		st.Audio = req.Audio
 		if st.Audio == "out" {
 			st.Audio = ""
 		}
 	}
 	if req.AudioSilence != "" {
-		if !slices.Contains(audioSilenceModes, req.AudioSilence) {
-			writeErr(w, 400, fmt.Errorf("--audio-silence must be one of %s", strings.Join(audioSilenceModes, ", ")))
-			return
-		}
 		st.AudioSilence = req.AudioSilence
 		if st.AudioSilence == "skip" {
 			st.AudioSilence = ""
@@ -1561,57 +1691,43 @@ func (s *Server) handleAppConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.RenderCPUs != nil {
 		n := *req.RenderCPUs
-		if n < 0 || n > maxRenderCPUs {
-			writeErr(w, 400, fmt.Errorf("--render-cpus must be 0 (no limit) to %d", maxRenderCPUs))
-			return
-		}
 		st.RenderCPUs = &n
 		if n == defaultRenderCPUs {
 			st.RenderCPUs = nil
 		}
 	}
 	if req.Scale != nil {
-		if !slices.Contains(appScales, *req.Scale) {
-			writeErr(w, 400, fmt.Errorf("--scale must be %s", scaleList()))
-			return
-		}
 		st.Scale = *req.Scale
 		if st.Scale == 1 {
 			st.Scale = 0
 		}
 	}
 	if req.Keyring != "" {
-		if !slices.Contains(keyringModes, req.Keyring) {
-			writeErr(w, 400, fmt.Errorf("--keyring must be one of %s", strings.Join(keyringModes, ", ")))
-			return
-		}
 		// off is kept too: a decided VM is never moved to host
 		st.Keyring = req.Keyring
 	}
-	if req.GPU != "" {
-		if !slices.Contains(gpuModes, req.GPU) {
-			writeErr(w, 400, fmt.Errorf("--gpu must be one of %s", strings.Join(gpuModes, ", ")))
-			return
+	if req.Passkeys != "" {
+		st.Passkeys = req.Passkeys
+		if st.Passkeys == "off" {
+			st.Passkeys = ""
 		}
+	}
+	if req.GPU != "" {
 		st.GPU = req.GPU
 		if st.GPU == "off" {
 			st.GPU = ""
 		}
 	}
 	if req.Motion != "" {
-		if !slices.Contains(motionModes, req.Motion) {
-			writeErr(w, 400, fmt.Errorf("--motion must be one of %s", strings.Join(motionModes, ", ")))
-			return
-		}
 		st.Motion = req.Motion
 		if st.Motion == "default" {
 			st.Motion = ""
 		}
 	}
 	if err := s.saveAppState(name, st); err != nil {
-		writeErr(w, 500, err)
-		return
+		return nil, 500, err
 	}
+	s.syncPasskeyBridge(spec)
 	out := st.policy()
 	for k, v := range s.motionView(spec, st) {
 		out[k] = v
@@ -1625,13 +1741,13 @@ func (s *Server) handleAppConfig(w http.ResponseWriter, r *http.Request) {
 	out["attached"] = attached
 	out["desktop_attached"] = s.desktopXpraAttached(name)
 	if attached && st.scale() != oldScale {
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if msg, err := s.guestRunCtx(ctx, spec, appRescaleScript(oldScale/st.scale())); err != nil {
+		if msg, err := s.guestRunCtx(rctx, spec, appRescaleScript(oldScale/st.scale())); err != nil {
 			out["rescale_error"] = strings.TrimSpace(err.Error() + " " + msg)
 		}
 	}
-	writeJSON(w, 200, out)
+	return out, 200, nil
 }
 
 // handleAppConfigGet reports a VM's app policy.
@@ -1666,6 +1782,30 @@ func (s *Server) handleAppConfigGet(w http.ResponseWriter, r *http.Request) {
 // clipout:<uid>:files, refused unless the VM's clipboard may reach the
 // host.
 func (s *Server) clipTarget(spec *vm.Spec, target string) (string, int, error) {
+	if target == "notify" || target == "notify:desktop" {
+		st, err := s.loadAppState(spec.Name)
+		if err != nil {
+			return "", 500, err
+		}
+		if !st.Notifications {
+			return "", 403, fmt.Errorf("notifications are off for %s; allow them with `pvm app config %s --notifications on`", spec.Name, spec.Name)
+		}
+		suffix := ""
+		if strings.HasSuffix(target, ":desktop") {
+			suffix = ":desktop"
+		}
+		return "notify:" + strconv.Itoa(spec.GuestUID) + suffix, 0, nil
+	}
+	if target == "drop:files" || target == "drop:files:desktop" {
+		st, err := s.loadAppState(spec.Name)
+		if err != nil {
+			return "", 500, err
+		}
+		if !st.Drop {
+			return "", 403, fmt.Errorf("file drops are off for %s; allow them with `pvm app config %s --drop on`", spec.Name, spec.Name)
+		}
+		return "drop:" + strconv.Itoa(spec.GuestUID) + ":files", 0, nil
+	}
 	if target == "clipout:files" || target == "clipout:files:desktop" {
 		st, err := s.loadAppState(spec.Name)
 		if err != nil {

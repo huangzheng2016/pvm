@@ -67,6 +67,7 @@ type Server struct {
 	desktopForwards     map[string]*streamForward
 	desktopXpraForwards map[string]*streamForward
 	apps                appHost
+	passkeys            passkeyHost
 	power               powerHost
 
 	agentDialLocks sync.Map   // name -> chan struct{}

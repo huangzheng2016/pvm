@@ -808,6 +808,29 @@ def _hold_rfb(path):
         time.sleep(0.2)
 
 
+def _record_desktop_dbus(tries=[0]):
+    if os.environ.get("PVM_DESKTOP") != "1":
+        return False
+    addr = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+    if not addr:
+        tries[0] += 1
+        return tries[0] < 60
+    try:
+        runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        d = os.path.join(runtime, "pvm")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        tmp = os.path.join(d, "dbus-desktop.addr.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(addr + "\n")
+        os.replace(tmp, os.path.join(d, "dbus-desktop.addr"))
+    except OSError as e:
+        print(f"pvm: write desktop dbus address: {e}", file=sys.stderr)
+    return False
+
+
+GLib.timeout_add(500, _record_desktop_dbus)
+
 _rfb = os.environ.pop("PVM_RFB_HOLD", "")
 if _rfb:
     threading.Thread(target=_hold_rfb, args=(_rfb,), name="rfb-hold", daemon=True).start()

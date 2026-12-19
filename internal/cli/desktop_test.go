@@ -15,6 +15,8 @@ func TestCheckDesktopFlags(t *testing.T) {
 		{name: "both kinds", legacy: true, modern: true},
 		{name: "stop modern", modern: true, stop: true},
 		{name: "stop legacy", legacy: true, stop: true},
+		{name: "default public", public: true},
+		{name: "default open", open: true},
 		{name: "modern public", modern: true, public: true},
 		{name: "modern open", modern: true, open: true},
 	} {

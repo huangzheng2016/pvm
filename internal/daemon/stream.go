@@ -25,7 +25,9 @@ var streamTargets = map[string]bool{"echo": true, "discard": true, "source": tru
 func validStreamTarget(target string) bool {
 	switch target {
 	case "clip:text", "clip:png", "clip:files", "clipout:files",
-		"clip:text:desktop", "clip:png:desktop", "clip:files:desktop", "clipout:files:desktop":
+		"clip:text:desktop", "clip:png:desktop", "clip:files:desktop", "clipout:files:desktop",
+		"drop:files", "drop:files:desktop",
+		"notify", "notify:desktop":
 		return true
 	}
 	for _, prefix := range []string{"xpra:", "xpradesk:"} {

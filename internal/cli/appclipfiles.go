@@ -101,6 +101,18 @@ func extractClipFiles(r io.Reader, dir string, skipped io.Writer) ([]string, err
 			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 				return nil, err
 			}
+			if _, serr := os.Lstat(dst); serr == nil {
+				// Avoid failing the whole multi-file paste if a tar contains a duplicate entry.
+				dirPart, basePart := filepath.Split(dst)
+				stem, ext := splitFileStemExt(basePart)
+				for k := 2; ; k++ {
+					cand := filepath.Join(dirPart, fmt.Sprintf("%s (%d)%s", stem, k, ext))
+					if _, err := os.Lstat(cand); os.IsNotExist(err) {
+						dst = cand
+						break
+					}
+				}
+			}
 			f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 			if err != nil {
 				return nil, err
@@ -122,11 +134,40 @@ func extractClipFiles(r io.Reader, dir string, skipped io.Writer) ([]string, err
 	}
 }
 
+func splitFileStemExt(name string) (string, string) {
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	if stem == "" {
+		return name, ""
+	}
+	return stem, ext
+}
+
+// uniqueClipTopName returns a top-level archive name that does not collide
+// case-insensitively with any earlier top-level entry in the same copy.
+func uniqueClipTopName(base string, used map[string]bool) string {
+	key := strings.ToLower(base)
+	if !used[key] {
+		used[key] = true
+		return base
+	}
+	stem, ext := splitFileStemExt(base)
+	for n := 2; ; n++ {
+		cand := fmt.Sprintf("%s (%d)%s", stem, n, ext)
+		ckey := strings.ToLower(cand)
+		if !used[ckey] {
+			used[ckey] = true
+			return cand
+		}
+	}
+}
+
 // walkClipFiles calls fn for every folder and regular file under paths,
 // with its name in the tar; links and other special files are left out.
 func walkClipFiles(paths []string, fn func(name, p string, d fs.DirEntry) error) error {
+	used := map[string]bool{}
 	for _, top := range paths {
-		base := filepath.Base(top)
+		base := uniqueClipTopName(filepath.Base(top), used)
 		err := filepath.WalkDir(top, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
