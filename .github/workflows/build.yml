@@ -142,6 +142,7 @@ jobs:
           sh -n scripts/install-exit.sh
           for f in script/build.sh script/build-desktop.sh script/pack_assets.sh script/package-exit-deb.sh script/ci/*.sh script/desktop/*.sh script/windows/*.sh; do bash -n "$f"; done
           python3 -B -m unittest discover -s script/ci -p 'test_*.py'
+          python3 -B -m unittest discover -s script/windows/xpra-patch -p 'test_*.py'
       - name: Build Linux CLI and check embedded docs
         run: |
           export PVM_VERSION="$(cat VERSION)"
@@ -364,6 +365,7 @@ jobs:
           sh -n scripts/install-exit.sh
           for f in script/build.sh script/build-desktop.sh script/pack_assets.sh script/package-exit-deb.sh script/ci/*.sh script/desktop/*.sh script/windows/*.sh; do bash -n "$f"; done
           python3 -B -m unittest discover -s script/ci -p 'test_*.py'
+          python3 -B -m unittest discover -s script/windows/xpra-patch -p 'test_*.py'
       - name: Build macOS CLI and check embedded docs
         run: |
           export PVM_VERSION="$(cat VERSION)"
@@ -487,7 +489,7 @@ jobs:
           go build ./...
           CGO_ENABLED=0 go test -tags desktop,wv2runtime.browser ./cmd/pvm-desktop
           go test $(go list ./... | grep -v '/internal/cli$')
-          go test ./internal/cli -run '^(TestClip|TestExtractClip|TestResolveVM|TestResolveImageSpec|TestWorkspace|TestVMWorkspaceNotes|TestRewriteWorkspaceArgsForWSL|TestUpgradeDesktop|TestAppNotify|TestPromptCreateAppSettings|TestValidateCreateAppConfig|TestFormatCreateRetryCmd|TestCreateRecoveryHint|TestImageListRmAndPrune)'
+          go test ./internal/cli -run '^(TestClip|TestExtractClip|TestResolveVM|TestResolveImageSpec|TestWorkspace|TestVMWorkspaceNotes|TestRewriteWorkspaceArgsForWSL|TestUpgradeDesktop|TestAppNotify|TestAppXpraClientEnv|TestPromptCreateAppSettings|TestValidateCreateAppConfig|TestFormatCreateRetryCmd|TestCreateRecoveryHint|TestImageListRmAndPrune)'
       - name: Build Windows CLI natively and check embedded docs
         run: |
           export PVM_VERSION="$(cat VERSION)"

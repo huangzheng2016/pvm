@@ -38,7 +38,10 @@ const (
 	// where Xpra writes the display's cookie; a snap app, such as Firefox
 	// on core26, has its own home and finds no cookie unless told
 	appXauthority = `"$HOME/.Xauthority"`
-	appXEnv       = `-E DISPLAY=` + appDisplay + ` -E XAUTHORITY=` + appXauthority
+	// Firefox on X11 takes touch events only with MOZ_USE_XINPUT2: without
+	// it a long press on the touchscreen opened the context menu and never
+	// selected a word or showed the selection handles.
+	appXEnv       = `-E DISPLAY=` + appDisplay + ` -E XAUTHORITY=` + appXauthority + ` -E MOZ_USE_XINPUT2=1`
 	appServerUnit = "pvm-xpra"
 	appUnitPrefix = "pvm-app-"
 	// All web apps of a VM are windows of one Firefox, so they share
@@ -104,6 +107,18 @@ type appState struct {
 	// Motion is whether apps animate: system, reduce or full; empty is
 	// the default for the VM's CPU (motion.go).
 	Motion string `json:"motion,omitempty"`
+	// Touch is how touchscreen input works on Windows hosts: scroll (the
+	// default), mouse or off.
+	Touch string `json:"touch,omitempty"`
+}
+
+var touchModes = []string{"scroll", "mouse", "off"}
+
+func (st *appState) touch() string {
+	if st.Touch == "" {
+		return "scroll"
+	}
+	return st.Touch
 }
 
 var gpuModes = []string{"off", "gl"}
@@ -223,7 +238,7 @@ done
 
 // policy is the answer of the app config routes, with the defaults named.
 func (st *appState) policy() map[string]any {
-	return map[string]any{"clipboard": st.clipboard(), "drop": st.Drop, "notifications": st.Notifications, "audio": st.audio(), "audio_silence": st.audioSilence(), "render_cpus": st.renderCPUs(), "scale": st.scale(), "keyring": st.keyring(), "passkeys": st.passkeys(), "gpu": st.gpu()}
+	return map[string]any{"clipboard": st.clipboard(), "drop": st.Drop, "notifications": st.Notifications, "audio": st.audio(), "audio_silence": st.audioSilence(), "render_cpus": st.renderCPUs(), "scale": st.scale(), "keyring": st.keyring(), "passkeys": st.passkeys(), "gpu": st.gpu(), "touch": st.touch()}
 }
 
 // clipToGuest reports whether host clipboard content may enter the VM.
@@ -244,15 +259,17 @@ type appView struct {
 
 // appAttach tells the CLI how to connect the host client.
 type appAttach struct {
-	Port         int    `json:"port"`
-	PasswordFile string `json:"password_file"`
-	Title        string `json:"title"`
+	Port          int    `json:"port"`
+	PasswordFile  string `json:"password_file"`
+	Title         string `json:"title"`
 	Clipboard     string `json:"clipboard"`
 	Drop          bool   `json:"drop"`
 	Notifications bool   `json:"notifications"`
 	Audio         string `json:"audio"`
 	// Scale is the client's --desktop-scaling, 1 for none.
 	Scale float64 `json:"scale"`
+	// Touch is how touchscreen input works on Windows hosts.
+	Touch string `json:"touch,omitempty"`
 	// Connected is true while a client is attached or one was started in
 	// the last appAttachGrace; the CLI then starts no second client.
 	Connected bool `json:"connected"`
@@ -441,26 +458,54 @@ func aptInstall(pkg string) string {
 	return `{ apt="` + apt + `"; $apt install -y --no-install-recommends ` + pkg + ` || { $apt update && $apt install -y --no-install-recommends ` + pkg + `; }; }`
 }
 
-// xpraXServer returns, with gpu, the server script's lines that set xvnc
-// to the Xpra option that runs the display on Xtigervnc with the virgl
-// GPU's render node, for DRI3, in place of Xvfb, and the environment and
-// option that use them; the lines need d, the runtime directory. Xvnc
-// needs an RFB listener: a private socket, closed to input and the
+// xpraXServer returns the server script's lines that set xvnc to the Xpra
+// option running the display on Xtigervnc (with the virgl GPU's render node
+// when gpu is true, or in software mode when gpu is false and Xtigervnc is
+// installed, falling back to Xvfb otherwise), plus the environment and option
+// that use them; the lines need d, the runtime directory.
+//
+// When gcc is available, pvm-xinput.c is compiled once and preloaded only into
+// Xtigervnc to expose a virtual XInput 2.2 XIDirectTouch touchscreen fed over
+// a private datagram socket (PVM_TOUCH_SOCK).
+//
+// Xvnc needs an RFB listener: a private socket, closed to input and the
 // clipboard, on which xpra-start.py keeps a client that does nothing
 // (without one TigerVNC ticks its frame clock at 1 Hz, and vsynced OpenGL
 // apps drew a frame a second). The screen starts at size, as Xpra picks
 // only sizes Xvnc already lists: from 8192x4096, as with Xvfb, the first
 // resize to the client failed and the framebuffer stayed that large.
 func xpraXServer(display, size string, gpu bool) (script, env, opt string) {
-	if !gpu {
-		return "", "", ""
+	num := strings.TrimPrefix(display, ":")
+	rfb := "$d/vnc-" + num + ".sock"
+	tsock := "$d/touch-" + num + ".sock"
+	commonOpts := ` -rfbport -1 -rfbunixpath ` + rfb + ` -rfbunixmode 0600 -SecurityTypes None -AcceptKeyEvents=0 -AcceptPointerEvents=0 -AcceptCutText=0 -SendCutText=0 -AcceptSetDesktopSize=0 -nolisten tcp -noreset -auth \$XAUTHORITY -geometry ` + size + ` -depth 24 +extension GLX +extension Composite +extension RANDR +extension RENDER -extension DOUBLE-BUFFER`
+	compile := `  tpre=
+  if [ -n "${tso:-}" ] && [ -s "$tso" ]; then tpre="env LD_PRELOAD=$tso PVM_TOUCH_SOCK=` + tsock + ` "; fi
+`
+	env = ` -E "PVM_RFB_HOLD=` + rfb + `" -E "PVM_TOUCH_SOCK=` + tsock + `"`
+	opt = ` ${xvnc:+"$xvnc"}`
+	if gpu {
+		return compile + `  node=$(ls /dev/dri/renderD* | head -n 1)
+  rm -f "` + rfb + `" "` + tsock + `"
+  xvnc="--xvfb=${tpre}Xtigervnc -rendernode $node` + commonOpts + `"
+`, env, opt
 	}
-	rfb := "$d/vnc-" + strings.TrimPrefix(display, ":") + ".sock"
-	return `  node=$(ls /dev/dri/renderD* | head -n 1)
-  rm -f "` + rfb + `"
-  xvnc="--xvfb=Xtigervnc -rendernode $node -rfbport -1 -rfbunixpath ` + rfb + ` -rfbunixmode 0600 -SecurityTypes None -AcceptKeyEvents=0 -AcceptPointerEvents=0 -AcceptCutText=0 -SendCutText=0 -AcceptSetDesktopSize=0 -nolisten tcp -noreset -auth \$XAUTHORITY -geometry ` + size + ` -depth 24 +extension GLX +extension Composite +extension RANDR +extension RENDER -extension DOUBLE-BUFFER"
-`, ` -E "PVM_RFB_HOLD=` + rfb + `"`, ` "$xvnc"`
+	return compile + `  xvnc=
+  if command -v Xtigervnc >/dev/null 2>&1; then
+    rm -f "` + rfb + `" "` + tsock + `"
+    xvnc="--xvfb=${tpre}Xtigervnc` + commonOpts + `"
+  fi
+`, env, opt
 }
+
+// pvmXInputC is preloaded into Xtigervnc to expose a virtual XInput 2.2
+// XIDirectTouch touchscreen; see the file.
+//
+//go:embed xinput/pvm_xinput.c
+var pvmXInputC string
+
+// appXInputEnd ends pvm_xinput.c on the server script's stdin.
+const appXInputEnd = "# pvm: end of pvm_xinput.c"
 
 // xpraStartPy starts the Xpra server and types text a host input method
 // commits; see the file.
@@ -470,9 +515,16 @@ var xpraStartPy string
 
 // appServerInput is the stdin of appServerScript: the Xpra secret, the
 // keyring password, empty unless the keyring setting needs it,
-// keyring.py up to appKeyringEnd, and xpra-start.py.
+// keyring.py up to appKeyringEnd, pvm_xinput.c up to appXInputEnd, and
+// xpra-start.py.
 func appServerInput(secret, keyringPassword string) string {
-	return secret + "\n" + keyringPassword + "\n" + keyringPy + "\n" + appKeyringEnd + "\n" + xpraStartPy
+	return secret + "\n" + keyringPassword + "\n" + keyringPy + "\n" + appKeyringEnd + "\n" + pvmXInputC + "\n" + appXInputEnd + "\n" + xpraStartPy
+}
+
+// desktopXpraInput is the stdin of desktopXpraScript: the Xpra secret,
+// pvm_xinput.c up to appXInputEnd, and xpra-start.py.
+func desktopXpraInput(secret string) string {
+	return secret + "\n" + pvmXInputC + "\n" + appXInputEnd + "\n" + xpraStartPy
 }
 
 // appKeyringEnd ends keyring.py on the server script's stdin.
@@ -515,6 +567,15 @@ func xpraServerOpts() []string {
 // keyring is unlocked on every run, before any app starts, and a keyring
 // that cannot be unlocked fails the script. With gpu, the display runs on
 // Xtigervnc with the virgl GPU (xvncServer), after appGPUScript.
+// Services D-Bus starts for apps (such as xdg-desktop-portal-gtk) need
+// DISPLAY, or GTK apps block waiting for a timeout. Chromium selects its
+// key store from XDG_CURRENT_DESKTOP; XFCE uses Secret Service so
+// Electron safeStorage works. The Xpra server starts its own PulseAudio
+// with an isolated PULSE_RUNTIME_PATH (sharing /tmp's autospawn lock
+// with the desktop server stalled sound), and KillMode=mixed signals only
+// the server so clients see a clean shutdown instead of reconnecting.
+// Firefox touch-caret policies and pvm-xinput.c compilation run inside
+// `xpra-start.py --pvm-prep` to keep this SSH command script under 6 KB.
 func appServerScript(silence, keyring string, gpu bool) string {
 	opts := append(xpraServerOpts(), "--dbus-launch=no", "--exit-with-children=no")
 	xvnc, xvncEnv, xvncOpt := xpraXServer(appDisplay, "1920x1080", gpu)
@@ -527,34 +588,19 @@ IFS= read -r secret
 IFS= read -r keyring_pw
 (umask 077; printf %s "$secret" > "$d/xpra.secret")
 while IFS= read -r line && [ "$line" != '` + appKeyringEnd + `' ]; do printf '%s\n' "$line"; done > "$d/keyring.py"
+while IFS= read -r line && [ "$line" != '` + appXInputEnd + `' ]; do printf '%s\n' "$line"; done > "$d/pvm-xinput.c"
 cat > "$d/xpra-start.py"
 printf %s ` + shellQuote(silence) + ` > "$d/audio-silence"
-# services D-Bus starts for apps, such as the desktop portal's GTK
-# backend, need the display; without it the portal hung until a timeout
-# and GTK apps waited a minute for it before showing a window. Apps play
-# sound into the PulseAudio of the Xpra server, not the session's.
-# Chromium picks its key store by the desktop: with none named it keeps
-# keys in plain text, and Electron's safeStorage, which Claude Desktop
-# needs to keep its sign-in, reports itself unavailable. The VM's desktop
-# is Xfce, for which Chromium uses the Secret Service.
 env="DISPLAY=` + appDisplay + ` XDG_CURRENT_DESKTOP=XFCE"
 command -v pulseaudio >/dev/null && env="$env PULSE_SERVER=unix:${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/xpra/` + strings.TrimPrefix(appDisplay, ":") + `/pulse/native"
 dbus-update-activation-environment --systemd $env 2>/dev/null || systemctl --user set-environment $env
 systemctl --user reset-failed xdg-desktop-portal.service xdg-desktop-portal-gtk.service >/dev/null 2>&1 || true
 keyring=` + shellQuote(keyring) + `
-` + appKeyringScript() + `if ! systemctl --user is-active --quiet ` + appServerUnit + `; then
+` + appKeyringScript() + `tso=$(python3 "$d/xpra-start.py" --pvm-prep "$d" 2>/dev/null || true)
+if ! systemctl --user is-active --quiet ` + appServerUnit + `; then
   systemctl --user reset-failed ` + appServerUnit + ` >/dev/null 2>&1 || true
   rm -f "$d/xpra.sock"
-` + xvnc + `  # the server starts that PulseAudio, which refuses to while PULSE_SERVER
-  # names a server; its audio processes start through xpra-start.py too.
-  # Without XDG_RUNTIME_DIR it took the autospawn lock in /tmp, which the
-  # desktop server's PulseAudio shares: the second one waited on it for
-  # good, without a socket, and its server forwarded no sound.
-  # A stop signals only the server: it tells its clients it shuts down and
-  # ends its X server itself. Signalled with it, the X server went first,
-  # the server died on the X error, and clients saw a lost connection and
-  # kept reconnecting.
-  systemd-run --user --quiet --collect --unit=` + appServerUnit + ` -p KillMode=mixed -E DISPLAY=` + appDisplay + ` -E "XPRA_AUDIO_COMMAND=python3 $d/xpra-start.py" -E "PULSE_RUNTIME_PATH=$(dirname "$d")/xpra/` + strings.TrimPrefix(appDisplay, ":") + `/pulse"` + xvncEnv + ` -- env -u PULSE_SERVER python3 "$d/xpra-start.py" start ` + appDisplay + ` --bind="$d/xpra.sock,auth=file:filename=$d/xpra.secret"` + xvncOpt + ` ` + strings.Join(opts, " ") + `
+` + xvnc + `  systemd-run --user --quiet --collect --unit=` + appServerUnit + ` -p KillMode=mixed -E DISPLAY=` + appDisplay + ` -E "XPRA_AUDIO_COMMAND=python3 $d/xpra-start.py" -E "PULSE_RUNTIME_PATH=$(dirname "$d")/xpra/` + strings.TrimPrefix(appDisplay, ":") + `/pulse"` + xvncEnv + ` -- env -u PULSE_SERVER python3 "$d/xpra-start.py" start ` + appDisplay + ` --bind="$d/xpra.sock,auth=file:filename=$d/xpra.secret"` + xvncOpt + ` ` + strings.Join(opts, " ") + `
 fi
 up=
 for i in $(seq 1 300); do
@@ -671,6 +717,9 @@ user_pref("browser.preonboarding.enabled", false);
 user_pref("termsofuse.bypassNotification", true);
 user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
 user_pref("browser.link.open_newwindow", 2);
+user_pref("dom.w3c_touch_events.enabled", 1);
+user_pref("layout.accessiblecaret.enabled_on_touch", true);
+user_pref("layout.accessiblecaret.use_long_tap_injector", true);
 user_pref("ui.prefersReducedMotion", @MOTION@);
 EOF
 cat > "$profile/chrome/userChrome.css" <<'EOF'
@@ -801,6 +850,7 @@ bin=$(readlink -f "$(command -v "$1")")
 if [ -f "${bin%/*}/v8_context_snapshot.bin" ]; then
   chromium=1
 ` + need + `  ` + opts + `
+  gpu="$gpu --touch-events=enabled --touch-selection-strategy=direction --enable-features=TouchTextEditingRedesign"
 ` + scaleOpt + `fi
 `
 }
@@ -1180,7 +1230,7 @@ func (s *Server) attachInfo(spec *vm.Spec, st *appState, f *streamForward, force
 		}
 		s.apps.pending[spec.Name] = time.Now()
 	}
-	return appAttach{Port: f.port(), PasswordFile: pw, Title: "@title@ [" + spec.Name + "]", Clipboard: st.clipboard(), Drop: st.Drop, Notifications: st.Notifications, Audio: st.audio(), Scale: st.scale(), Connected: connected}, nil
+	return appAttach{Port: f.port(), PasswordFile: pw, Title: "@title@ [" + spec.Name + "]", Clipboard: st.clipboard(), Drop: st.Drop, Notifications: st.Notifications, Audio: st.audio(), Scale: st.scale(), Touch: st.touch(), Connected: connected}, nil
 }
 
 func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
@@ -1605,6 +1655,7 @@ type appConfigUpdate struct {
 	Passkeys      string   `json:"passkeys,omitempty"`
 	GPU           string   `json:"gpu,omitempty"`
 	Motion        string   `json:"motion,omitempty"`
+	Touch         string   `json:"touch,omitempty"`
 }
 
 func (req appConfigUpdate) empty() bool {
@@ -1618,7 +1669,8 @@ func (req appConfigUpdate) empty() bool {
 		req.Keyring == "" &&
 		req.Passkeys == "" &&
 		req.GPU == "" &&
-		req.Motion == ""
+		req.Motion == "" &&
+		req.Touch == ""
 }
 
 func (req appConfigUpdate) validate() error {
@@ -1648,6 +1700,9 @@ func (req appConfigUpdate) validate() error {
 	}
 	if req.Motion != "" && !slices.Contains(motionModes, req.Motion) {
 		return fmt.Errorf("--motion must be one of %s", strings.Join(motionModes, ", "))
+	}
+	if req.Touch != "" && !slices.Contains(touchModes, req.Touch) {
+		return fmt.Errorf("--touch must be one of %s", strings.Join(touchModes, ", "))
 	}
 	return nil
 }
@@ -1742,6 +1797,12 @@ func (s *Server) applyAppConfig(ctx context.Context, name string, req appConfigU
 		st.Motion = req.Motion
 		if st.Motion == "default" {
 			st.Motion = ""
+		}
+	}
+	if req.Touch != "" {
+		st.Touch = req.Touch
+		if st.Touch == "scroll" {
+			st.Touch = ""
 		}
 	}
 	if err := s.saveAppState(name, st); err != nil {

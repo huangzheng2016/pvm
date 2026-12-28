@@ -16,8 +16,11 @@
 #
 # The engine also hears where the focused app's text cursor is, and sends
 # it to the client as the window metadata "pvm-caret": the client pvm
-# ships places the host input method's window there. Other clients keep
-# the key unused. Chromium, and so Electron apps such as Claude Desktop,
+# ships places the host input method's window there. It also sends
+# "pvm-ime" (focused, seq) so the Windows client can open the touch
+# keyboard after a finger tap lands in an editable text field. Other
+# clients keep those keys unused. Chromium, and so Electron apps such as
+# Claude Desktop,
 # tells ibus where its cursor is only while it handles a key, and the keys
 # of a host input method never reach it: after a left click, a text field
 # taking the focus and committed text, the server presses Control, which
@@ -92,6 +95,91 @@ import sys
 import threading
 import time
 from time import monotonic
+
+
+def _pvm_prep(runtime_dir):
+    """Install Firefox touch-caret default policies if absent and compile
+    pvm-xinput.c into ~/.cache/pvm/pvm-xinput-<arch>.so when Xtigervnc and
+    gcc are available. Prints the compiled .so path on stdout."""
+    import json
+    import platform
+    import shutil
+
+    pol_body = json.dumps(
+        {
+            "policies": {
+                "Preferences": {
+                    "dom.w3c_touch_events.enabled": {"Value": 1, "Status": "default"},
+                    "layout.accessiblecaret.enabled_on_touch": {"Value": True, "Status": "default"},
+                    "layout.accessiblecaret.use_long_tap_injector": {"Value": True, "Status": "default"},
+                }
+            }
+        },
+        indent=2,
+    ) + "\n"
+    for pdir in ("/etc/firefox/policies", "/etc/firefox-esr/policies"):
+        if pdir == "/etc/firefox-esr/policies" and not os.path.isdir("/etc/firefox-esr") and not shutil.which("firefox-esr"):
+            continue
+        pfile = os.path.join(pdir, "policies.json")
+        if os.path.exists(pfile):
+            continue
+        try:
+            subprocess.run(["sudo", "-n", "mkdir", "-p", pdir], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            res = subprocess.run(
+                ["sudo", "-n", "tee", pfile],
+                input=pol_body.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if res.returncode == 0:
+                subprocess.run(["sudo", "-n", "chmod", "a+rX", pdir, pfile], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except OSError:
+            pass
+
+    c_src = os.path.join(runtime_dir, "pvm-xinput.c")
+    if shutil.which("Xtigervnc") and shutil.which("gcc") and os.path.isfile(c_src) and os.path.getsize(c_src) > 0:
+        cache_root = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        cdir = os.path.join(cache_root, "pvm")
+        tso = os.path.join(cdir, f"pvm-xinput-{platform.machine()}.so")
+        cached_src = os.path.join(cdir, "pvm-xinput.c")
+        try:
+            with open(c_src, "rb") as f:
+                want = f.read()
+        except OSError:
+            return
+        need_build = not (os.path.isfile(tso) and os.path.getsize(tso) > 0)
+        if not need_build:
+            try:
+                with open(cached_src, "rb") as f:
+                    need_build = f.read() != want
+            except OSError:
+                need_build = True
+        if need_build:
+            try:
+                os.makedirs(cdir, exist_ok=True)
+                tmp = tso + ".tmp"
+                res = subprocess.run(
+                    ["gcc", "-shared", "-fPIC", "-O2", c_src, "-o", tmp, "-ldl", "-lpthread"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    os.replace(tmp, tso)
+                    with open(cached_src, "wb") as f:
+                        f.write(want)
+                elif os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+        if os.path.isfile(tso) and os.path.getsize(tso) > 0:
+            print(tso)
+
+
+if len(sys.argv) >= 2 and sys.argv[1] == "--pvm-prep":
+    _pvm_prep(sys.argv[2] if len(sys.argv) >= 3 else os.path.dirname(os.path.abspath(__file__)))
+    sys.exit(0)
 
 from xpra.platform import init, set_default_name
 
@@ -209,6 +297,8 @@ _server = None
 _focused = None
 _caret = None
 _caret_sent = {}
+_ime_seq = 0
+_ime_sent = {}
 IBus = None
 # the first the keymap holds is pressed
 _NUDGE_KEYS = ("Control_R", "Control_L")
@@ -218,6 +308,44 @@ _NUDGE_DELAYS = (50, 300, 1000)
 # the keycode pressed and until when the engine eats it
 _nudge = None
 _nudge_gen = 0
+_nudge_eaten = False
+_nudge_pending_check = False
+_touch_suppress_nudge = False
+
+
+def _send_ime(bump=False):
+    """Tells the client whether an editable ibus input context currently has
+    focus on the focused window; bump increments the sequence after a tap so
+    tapping an already-focused text field can re-open a dismissed touch
+    keyboard."""
+    global _ime_seq
+    srv = _server
+    if srv is None:
+        return
+    wid = getattr(srv, "_has_focus", 0)
+    if not wid or wid not in srv._id_to_window:
+        return
+    if bump:
+        _ime_seq += 1
+    editable = bool(_focused is not None and getattr(_focused, "has_caret", False))
+    state = (editable, _ime_seq)
+    if _ime_sent.get(wid) == state:
+        return
+    _ime_sent[wid] = state
+    for ss in list(srv._server_sources.values()):
+        try:
+            ss.send("window-metadata", wid, {"pvm-ime": state})
+        except Exception as e:
+            print("pvm: send ime focus: %s" % e, file=sys.stderr)
+
+
+def _confirm_ime_after_click():
+    global _nudge_pending_check
+    if _nudge_pending_check and not _nudge_eaten and _focused is not None:
+        _focused.has_caret = False
+    _nudge_pending_check = False
+    _send_ime(bump=True)
+    return False
 
 
 def _send_caret():
@@ -256,9 +384,9 @@ def _schedule_nudge():
 
 
 def _press_nudge(gen):
-    global _nudge
+    global _nudge, _nudge_eaten, _nudge_pending_check
     srv = _server
-    if gen != _nudge_gen or srv is None or _focused is None:
+    if _touch_suppress_nudge or gen != _nudge_gen or srv is None or _focused is None:
         return False
     from xpra.x11.bindings.keyboard import X11KeyboardBindings
     from xpra.x11.error import xlog
@@ -272,6 +400,8 @@ def _press_nudge(gen):
                 break
     if keycode:
         _nudge = (keycode, monotonic() + 0.5)
+        _nudge_eaten = False
+        _nudge_pending_check = True
         srv.fake_key(keycode, True)
         srv.fake_key(keycode, False)
     return False
@@ -312,34 +442,53 @@ def _start_engine(tries=[0]):
         __gtype_name__ = "PvmEngine"
 
         def do_process_key_event(self, keyval, keycode, state):
+            global _nudge_eaten
             # ibus counts keycodes from 8 lower than X
-            return bool(_nudge) and keycode + 8 == _nudge[0] and monotonic() < _nudge[1]
+            if bool(_nudge) and keycode + 8 == _nudge[0] and monotonic() < _nudge[1]:
+                _nudge_eaten = True
+                return True
+            return False
 
         def do_focus_in(self):
             global _focused, _caret
             _focused = self
+            self.has_caret = False
+            _send_ime()
             # the cursor it reported while another context had the focus
             if getattr(self, "caret", None):
                 _caret = self.caret
                 _send_caret()
             # a text field an app focused itself, such as after switching
-            # views, is somewhere else; not for a focus the press gave
-            if not (_nudge and monotonic() < _nudge[1]):
+            # views, is somewhere else; not for a focus the press gave, and
+            # not while touch selection handles or menu dismissals are active
+            if not _touch_suppress_nudge and not (_nudge and monotonic() < _nudge[1]):
                 _schedule_nudge()
 
         def do_focus_out(self):
             global _focused
+            self.has_caret = False
             if _focused is self:
                 _focused = None
+                _send_ime()
+
+        def do_disable(self):
+            self.has_caret = False
+            if _focused is self:
+                _send_ime()
 
         def do_set_cursor_location(self, x, y, w, h):
             global _caret
             if w < 0 or h <= 0:
+                self.has_caret = False
+                if _focused is self:
+                    _send_ime()
                 return
+            self.has_caret = True
             self.caret = (x, y, w, h)
             if _focused is self:
                 _caret = self.caret
                 _send_caret()
+                _send_ime()
 
     try:
         factory = IBus.Factory.new(bus.get_connection())
@@ -367,6 +516,7 @@ def _start_engine(tries=[0]):
     def lost(_bus):
         global _focused
         _focused = None
+        _send_ime()
         tries[0] = 0
         GLib.timeout_add(1000, _start_engine)
 
@@ -393,23 +543,596 @@ KeyboardServer.__init__ = __init__
 from xpra.server.subsystem.pointer import PointerServer  # noqa: E402
 
 _button_action = PointerServer.do_process_button_action
+_process_mouse_common = PointerServer.process_mouse_common
+
+import math  # noqa: E402
+
+_touch_sock = os.environ.pop("PVM_TOUCH_SOCK", "")
+_touch_dgram = None
+_active_touch_ids = set()
+_dismiss_touch_ids = set()
+_longpress_touch_ids = set()
+_hold_timers = {}
+_touch_reset_gen = 0
+_longpress_pending_end = {}
+_menu_touches = {}
+_menu_coast_timer = 0
+_menu_coast_state = None
+_last_touch_at = 0.0
+_in_button_action = False
+_NON_MENU_OR_TYPES = frozenset(("TOOLTIP", "NOTIFICATION", "SPLASH", "DND"))
+_SCROLLABLE_OR_MENU_MIN_W = 80
+_SCROLLABLE_OR_MENU_MIN_H = 180
+_NATIVE_TOUCH_LONGPRESS_CLASSES = ("firefox", "chromium", "google-chrome", "microsoft-edge")
+_SCROLL_UNITS_PER_PX = 120.0 / 56.0
+_LONGPRESS_HOLD_MS = 550
+_MENU_COAST_INTERVAL_MS = 16
+_MENU_COAST_TAU_S = 0.30
+_MENU_FLICK_MIN_VEL = 220.0
+_MENU_FLICK_STOP_VEL = 35.0
+_MENU_FLICK_PAUSE_RESET_S = 0.065
+_xtest_lib = []
+
+
+def _xtest():
+    if not _xtest_lib:
+        try:
+            lib = ctypes.CDLL(ctypes.util.find_library("Xtst") or "libXtst.so.6")
+            lib.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+            lib.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+            _xtest_lib.append(lib)
+        except Exception:
+            _xtest_lib.append(None)
+    return _xtest_lib[0]
+
+
+def _xtest_warp(ax, ay):
+    lib = _xtest()
+    if lib is None:
+        return False
+    try:
+        mons = _monitors()
+        lib.XTestFakeMotionEvent(mons.display, -1, int(round(ax)), int(round(ay)), 0)
+        mons.x11.XFlush(mons.display)
+        return True
+    except Exception:
+        return False
+
+
+def _xtest_right_click(ax, ay):
+    lib = _xtest()
+    if lib is None:
+        return False
+    try:
+        mons = _monitors()
+        lib.XTestFakeMotionEvent(mons.display, -1, int(round(ax)), int(round(ay)), 0)
+        lib.XTestFakeButtonEvent(mons.display, 3, 1, 0)
+        lib.XTestFakeButtonEvent(mons.display, 3, 0, 0)
+        mons.x11.XFlush(mons.display)
+        return True
+    except Exception:
+        return False
+
+
+def _window_has_native_touch_longpress(win):
+    if win is None:
+        return False
+    cached = getattr(win, "_pvm_native_lp", None)
+    if cached is not None:
+        return cached
+    native_lp = False
+    try:
+        cinst = win.get_property("class-instance") or ()
+        joined = " ".join(str(x).lower() for x in cinst)
+        if any(tok in joined for tok in _NATIVE_TOUCH_LONGPRESS_CLASSES):
+            native_lp = True
+    except Exception:
+        pass
+    if not native_lp:
+        try:
+            pid = int(win.get_property("pid") or 0)
+            if pid > 0:
+                exe = os.readlink(f"/proc/{pid}/exe")
+                if os.path.exists(os.path.join(os.path.dirname(exe), "v8_context_snapshot.bin")):
+                    native_lp = True
+        except Exception:
+            pass
+    try:
+        win._pvm_native_lp = native_lp
+    except Exception:
+        pass
+    return native_lp
+
+
+def _cancel_hold_timer(touch_id):
+    tid = _hold_timers.pop(touch_id, 0)
+    if tid:
+        try:
+            GLib.source_remove(tid)
+        except Exception:
+            pass
+
+
+def _cancel_all_hold_timers():
+    for touch_id in list(_hold_timers.keys()):
+        _cancel_hold_timer(touch_id)
+
+
+def _cancel_menu_coast():
+    global _menu_coast_timer, _menu_coast_state
+    was = bool(_menu_coast_timer)
+    if _menu_coast_timer:
+        tid, _menu_coast_timer = _menu_coast_timer, 0
+        try:
+            GLib.source_remove(tid)
+        except Exception:
+            pass
+    _menu_coast_state = None
+    return was
+
+
+def _tick_menu_coast():
+    global _menu_coast_timer, _menu_coast_state
+    st = _menu_coast_state
+    if not _menu_coast_timer or st is None:
+        _menu_coast_timer = 0
+        _menu_coast_state = None
+        return False
+    menu_xid, vx, vy, last_t = st
+    try:
+        from xpra.x11.bindings.window import X11WindowBindings
+        from xpra.x11.error import xswallow
+        mapped = False
+        with xswallow:
+            mapped = bool(X11WindowBindings().is_mapped(menu_xid))
+        if not mapped:
+            _menu_coast_timer = 0
+            _menu_coast_state = None
+            return False
+    except Exception:
+        _menu_coast_timer = 0
+        _menu_coast_state = None
+        return False
+    now = monotonic()
+    dt = max(0.0, min(0.05, now - last_t))
+    if dt <= 0.0:
+        return True
+    decay = math.exp(-dt / _MENU_COAST_TAU_S)
+    vx *= decay
+    vy *= decay
+    if math.hypot(vx, vy) < _MENU_FLICK_STOP_VEL:
+        _menu_coast_timer = 0
+        _menu_coast_state = None
+        return False
+    _send_touch_dgram(5, 0, -vx * dt * _SCROLL_UNITS_PER_PX, -vy * dt * _SCROLL_UNITS_PER_PX)
+    st[1] = vx
+    st[2] = vy
+    st[3] = now
+    return True
+
+
+def _find_open_or_menu_at(srv, ax, ay):
+    try:
+        from xpra.x11.bindings.window import X11WindowBindings
+        from xpra.x11.error import xswallow
+    except Exception:
+        return 0
+    found = 0
+    with xswallow:
+        x11w = X11WindowBindings()
+        for w in list(getattr(srv, "_id_to_window", {}).values()):
+            if w is None or not hasattr(w, "is_OR") or not w.is_OR():
+                continue
+            if getattr(w, "_pvm_pass_input", False) or _is_input_passthrough(w):
+                continue
+            wtypes = set(w.get_property("window-type") or ())
+            if wtypes & _NON_MENU_OR_TYPES:
+                continue
+            xid = int(getattr(w, "xid", 0) or 0)
+            if not xid or not x11w.is_mapped(xid):
+                continue
+            geom = w.get_property("geometry")
+            if not geom or len(geom) < 4:
+                continue
+            gx, gy, gw, gh = int(geom[0]), int(geom[1]), int(geom[2]), int(geom[3])
+            if gw < _SCROLLABLE_OR_MENU_MIN_W or gh < _SCROLLABLE_OR_MENU_MIN_H:
+                continue
+            if gx <= ax < gx + gw and gy <= ay < gy + gh:
+                found = xid
+    return found
+
+
+def _mapped_or_menu_xids(srv):
+    try:
+        from xpra.x11.bindings.window import X11WindowBindings
+        from xpra.x11.error import xswallow
+    except Exception:
+        return frozenset()
+    res = set()
+    with xswallow:
+        x11w = X11WindowBindings()
+        for w in list(getattr(srv, "_id_to_window", {}).values()):
+            if w is None or not hasattr(w, "is_OR") or not w.is_OR():
+                continue
+            if getattr(w, "_pvm_pass_input", False) or _is_input_passthrough(w):
+                continue
+            wtypes = set(w.get_property("window-type") or ())
+            if wtypes & _NON_MENU_OR_TYPES:
+                continue
+            xid = int(getattr(w, "xid", 0) or 0)
+            if not xid or not x11w.is_mapped(xid):
+                continue
+            geom = w.get_property("geometry")
+            if not geom or len(geom) < 4 or int(geom[2]) <= 1 or int(geom[3]) <= 1:
+                continue
+            res.add(xid)
+    return frozenset(res)
+
+
+def _flush_longpress_pending_end():
+    if not _longpress_pending_end:
+        return
+    items = list(_longpress_pending_end.items())
+    _longpress_pending_end.clear()
+    for tid, (nx, ny) in items:
+        if tid not in _active_touch_ids:
+            _send_touch_dgram(3, tid, nx, ny)
+
+
+def _on_touch_longpress(srv, touch_id, ax, ay, nx, ny):
+    _hold_timers.pop(touch_id, None)
+    if touch_id not in _active_touch_ids or len(_active_touch_ids) != 1:
+        return False
+    _active_touch_ids.discard(touch_id)
+    _longpress_touch_ids.add(touch_id)
+    gen = _touch_reset_gen
+    before_menus = _mapped_or_menu_xids(srv)
+    _longpress_pending_end[touch_id] = (nx, ny)
+    # Emit right-click before ending the touch so multi-selection widgets
+    # (e.g. Thunar's ExoIconView) open the context menu for the full selection
+    # instead of collapsing it on emulated ButtonRelease(1). If no menu opens
+    # while the touch is active (e.g. GtkTextView in gedit), end the touch and
+    # retry the right-click once (re-checking before retrying so a slow menu
+    # is never dismissed).
+    _xtest_right_click(ax, ay)
+
+    def _retry():
+        if _touch_reset_gen != gen:
+            return False
+        if not (_mapped_or_menu_xids(srv) - before_menus):
+            _xtest_right_click(ax, ay)
+        return False
+
+    def _finish():
+        pending = _longpress_pending_end.pop(touch_id, None)
+        if _touch_reset_gen != gen:
+            return False
+        if pending is not None and touch_id not in _active_touch_ids:
+            _send_touch_dgram(3, touch_id, pending[0], pending[1])
+        if not (_mapped_or_menu_xids(srv) - before_menus):
+            GLib.timeout_add(40, _retry)
+        return False
+
+    GLib.timeout_add(50, _finish)
+    return False
+
+
+class _XCrossingEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong), ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong), ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int), ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int), ("y_root", ctypes.c_int),
+        ("mode", ctypes.c_int), ("detail", ctypes.c_int),
+        ("same_screen", ctypes.c_int), ("focus", ctypes.c_int),
+        ("state", ctypes.c_uint),
+    ]
+
+
+class _XEventPad(ctypes.Union):
+    _fields_ = [("xcrossing", _XCrossingEvent), ("pad", ctypes.c_long * 24)]
+
+
+def _try_dismiss_open_or_menus(srv, ax, ay):
+    """When an override_redirect popup menu (such as Electron's MenuHost
+    context menu) is open and a finger touches outside it, dismiss only that
+    menu via synthetic NotifyGrab/NotifyUngrab so any underlying touch
+    selection handles and floating quick menu remain intact."""
+    try:
+        from xpra.x11.bindings.window import X11WindowBindings
+        from xpra.x11.error import xswallow
+    except Exception:
+        return False
+    candidates = []
+    with xswallow:
+        x11w = X11WindowBindings()
+        for w in list(getattr(srv, "_id_to_window", {}).values()):
+            if w is None or not hasattr(w, "is_OR") or not w.is_OR():
+                continue
+            if getattr(w, "_pvm_pass_input", False) or _is_input_passthrough(w):
+                continue
+            wtypes = set(w.get_property("window-type") or ())
+            if wtypes & _NON_MENU_OR_TYPES:
+                continue
+            xid = int(getattr(w, "xid", 0) or 0)
+            if not xid or not x11w.is_mapped(xid):
+                continue
+            geom = w.get_property("geometry")
+            if not geom or len(geom) < 4:
+                continue
+            gx, gy, gw, gh = int(geom[0]), int(geom[1]), int(geom[2]), int(geom[3])
+            if gw <= 1 or gh <= 1:
+                continue
+            if gx <= ax < gx + gw and gy <= ay < gy + gh:
+                return False
+            candidates.append(xid)
+    if not candidates:
+        return False
+    try:
+        mons = _monitors()
+        for xid in candidates:
+            for ev_type, mode in ((7, 1), (8, 2)):
+                ev = _XEventPad()
+                ev.xcrossing.type = ev_type
+                ev.xcrossing.window = xid
+                ev.xcrossing.root = mons.root
+                ev.xcrossing.mode = mode
+                ev.xcrossing.detail = 0
+                ev.xcrossing.same_screen = 1
+                ev.xcrossing.focus = 1
+                mons.x11.XSendEvent(mons.display, xid, 0, 0, ctypes.byref(ev))
+        mons.x11.XFlush(mons.display)
+    except Exception:
+        return False
+    for _ in range(6):
+        time.sleep(0.005)
+        with xswallow:
+            x11w = X11WindowBindings()
+            if any(not x11w.is_mapped(xid) for xid in candidates):
+                return True
+    return False
 
 
 def do_process_button_action(self, proto, device_id, wid, button, pressed, pointer, props):
-    r = _button_action(self, proto, device_id, wid, button, pressed, pointer, props)
+    global _in_button_action, _last_touch_at, _touch_suppress_nudge
+    if pressed and button in (1, 2, 3):
+        _last_touch_at = 0.0
+        _touch_suppress_nudge = False
+    _in_button_action = True
+    try:
+        r = _button_action(self, proto, device_id, wid, button, pressed, pointer, props)
+    finally:
+        _in_button_action = False
     # a click into text moves the cursor
     if button == 1 and not pressed:
+        _touch_suppress_nudge = False
         _schedule_nudge()
+        GLib.timeout_add(110, _confirm_ime_after_click)
     return r
 
 
+def process_mouse_common(self, proto, device_id, wid, opointer, props=None):
+    # Suppress touch-induced XTestFakeMotionEvent during active touch or
+    # shortly afterward; Chromium hides touch selection handles on kMouseMoved.
+    if (not _in_button_action and _touch_sock
+            and (_active_touch_ids or (_last_touch_at and (monotonic() - _last_touch_at) < 0.45))):
+        return None
+    return _process_mouse_common(self, proto, device_id, wid, opointer, props)
+
+
 PointerServer.do_process_button_action = do_process_button_action
+PointerServer.process_mouse_common = process_mouse_common
+
+
+def _send_touch_dgram(op, touch_id, nx, ny):
+    global _touch_dgram
+    if not _touch_sock:
+        return
+    try:
+        if _touch_dgram is None:
+            _touch_dgram = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        _touch_dgram.sendto(
+            struct.pack("=BBHIdd", op & 0xFF, 0, 0, touch_id & 0xFFFFFFFF, float(nx), float(ny)),
+            _touch_sock,
+        )
+    except OSError:
+        pass
+
+
+def _process_pvm_touch(self, proto, packet):
+    global _last_touch_at, _nudge_gen, _touch_suppress_nudge, _menu_coast_timer, _menu_coast_state, _touch_reset_gen
+    if self.readonly or not _touch_sock:
+        return
+    ss = self.get_server_source(proto)
+    if ss is not None and hasattr(ss, "emit"):
+        try:
+            ss.emit("user-event", "pvm-touch")
+            if getattr(ss, "uuid", None):
+                self.last_mouse_user = ss.uuid
+            self.set_ui_driver(ss)
+        except Exception:
+            pass
+    try:
+        op = int(packet[1])
+        touch_id = int(packet[2])
+        wid = int(packet[3])
+        sx_100 = int(packet[4])
+        sy_100 = int(packet[5])
+        is_tap = bool(packet[6]) if len(packet) > 6 else False
+    except (IndexError, TypeError, ValueError):
+        return
+    if op == 4:
+        _touch_reset_gen += 1
+        _cancel_all_hold_timers()
+        _cancel_menu_coast()
+        _active_touch_ids.clear()
+        _dismiss_touch_ids.clear()
+        _longpress_touch_ids.clear()
+        _longpress_pending_end.clear()
+        _menu_touches.clear()
+        _last_touch_at = monotonic()
+        _send_touch_dgram(4, 0, 0.0, 0.0)
+        return
+    _last_touch_at = monotonic()
+    if touch_id in _dismiss_touch_ids:
+        if op == 3:
+            _dismiss_touch_ids.discard(touch_id)
+            _active_touch_ids.discard(touch_id)
+        return
+    if touch_id in _longpress_touch_ids:
+        if op == 3:
+            _longpress_touch_ids.discard(touch_id)
+            _active_touch_ids.discard(touch_id)
+        return
+    rx = sx_100 / 100.0
+    ry = sy_100 / 100.0
+    try:
+        adj = self._adjust_pointer(proto, 0, wid, [rx, ry])
+        ax, ay = float(adj[0]), float(adj[1])
+    except Exception:
+        ax, ay = rx, ry
+    try:
+        sw, sh = self.get_display_size()
+    except Exception:
+        return
+    nx = min(max(ax / max(1.0, float(sw)), 0.0), 0.99999)
+    ny = min(max(ay / max(1.0, float(sh)), 0.0), 0.99999)
+
+    if touch_id in _menu_touches:
+        st = _menu_touches[touch_id]
+        if op == 2:
+            now = monotonic()
+            if not st[6]:
+                st[6] = True
+                _xtest_warp(st[1], st[2])
+            dx = ax - st[3]
+            dy = ay - st[4]
+            dt = max(0.001, min(0.1, now - st[5]))
+            inst_vx = dx / dt
+            inst_vy = dy / dt
+            if st[7] == 0.0 and st[8] == 0.0:
+                st[7], st[8] = inst_vx, inst_vy
+            else:
+                st[7] = 0.6 * st[7] + 0.4 * inst_vx
+                st[8] = 0.6 * st[8] + 0.4 * inst_vy
+            st[3], st[4], st[5] = ax, ay, now
+            _send_touch_dgram(5, 0, -dx * _SCROLL_UNITS_PER_PX, -dy * _SCROLL_UNITS_PER_PX)
+            return
+        if op == 3:
+            _menu_touches.pop(touch_id, None)
+            _active_touch_ids.discard(touch_id)
+            if st[6]:
+                now = monotonic()
+                if (now - st[5]) <= _MENU_FLICK_PAUSE_RESET_S and math.hypot(st[7], st[8]) >= _MENU_FLICK_MIN_VEL:
+                    _cancel_menu_coast()
+                    _menu_coast_state = [st[0], st[7], st[8], now]
+                    _menu_coast_timer = GLib.timeout_add(_MENU_COAST_INTERVAL_MS, _tick_menu_coast)
+            elif not st[9]:
+                nx0 = min(max(st[1] / max(1.0, float(sw)), 0.0), 0.99999)
+                ny0 = min(max(st[2] / max(1.0, float(sh)), 0.0), 0.99999)
+                _send_touch_dgram(1, touch_id, nx0, ny0)
+                GLib.timeout_add(18, lambda: (_send_touch_dgram(3, touch_id, nx0, ny0), False)[1])
+            return
+
+    if op == 1:
+        _touch_reset_gen += 1
+        _flush_longpress_pending_end()
+        _active_touch_ids.add(touch_id)
+        if len(_active_touch_ids) > 1:
+            _cancel_all_hold_timers()
+        # Cancel pending Control_R nudge timers and suppress focus-in nudges
+        # while touch gestures or selection handles are active; Chromium hides
+        # touch selection handles on kKeyPressed.
+        _touch_suppress_nudge = True
+        _nudge_gen += 1
+        menu_xid = _find_open_or_menu_at(self, ax, ay)
+        if menu_xid:
+            _cancel_all_hold_timers()
+            was_coasting = _cancel_menu_coast()
+            _menu_touches[touch_id] = [menu_xid, ax, ay, ax, ay, monotonic(), False, 0.0, 0.0, was_coasting]
+            return
+        if _try_dismiss_open_or_menus(self, ax, ay):
+            _dismiss_touch_ids.add(touch_id)
+            return
+        win = None
+        if wid:
+            win = self.get_window(wid) if hasattr(self, "get_window") else getattr(self, "_id_to_window", {}).get(wid)
+            if win is not None and hasattr(win, "is_OR") and not win.is_OR():
+                if getattr(self, "_has_focus", 0) != wid:
+                    try:
+                        self._focus(ss, wid, None)
+                    except Exception:
+                        pass
+        if (len(_active_touch_ids) == 1 and win is not None
+                and hasattr(win, "is_OR") and not win.is_OR()
+                and not _window_has_native_touch_longpress(win)):
+            _cancel_hold_timer(touch_id)
+            _hold_timers[touch_id] = GLib.timeout_add(
+                _LONGPRESS_HOLD_MS, _on_touch_longpress, self, touch_id, ax, ay, nx, ny
+            )
+    elif op == 2:
+        _cancel_hold_timer(touch_id)
+        _active_touch_ids.add(touch_id)
+    elif op == 3:
+        _cancel_hold_timer(touch_id)
+        _active_touch_ids.discard(touch_id)
+
+    _send_touch_dgram(op, touch_id, nx, ny)
+    if op == 3 and is_tap:
+        _touch_suppress_nudge = False
+        if _focused is not None:
+            _schedule_nudge()
+        GLib.timeout_add(110, _confirm_ime_after_click)
+
+
+PointerServer._process_pvm_touch = _process_pvm_touch
+_init_pointer_handlers = PointerServer.init_packet_handlers
+
+
+def init_packet_handlers(self):
+    _init_pointer_handlers(self)
+    self.add_packet_handler("pvm-touch", self._process_pvm_touch, True)
+
+
+PointerServer.init_packet_handlers = init_packet_handlers
+
+
+def _patch_server_base(mod):
+    ServerBase = mod.ServerBase
+    _make_hello = ServerBase.make_hello
+    _cleanup_protocol = ServerBase.cleanup_protocol
+
+    def make_hello(self, source):
+        caps = _make_hello(self, source)
+        caps["pvm.touch"] = bool(_touch_sock and os.path.exists(_touch_sock))
+        return caps
+
+    def cleanup_protocol(self, protocol):
+        global _touch_reset_gen
+        if _touch_sock:
+            _touch_reset_gen += 1
+            _cancel_all_hold_timers()
+            _cancel_menu_coast()
+            _active_touch_ids.clear()
+            _dismiss_touch_ids.clear()
+            _longpress_touch_ids.clear()
+            _longpress_pending_end.clear()
+            _menu_touches.clear()
+            _send_touch_dgram(4, 0, 0.0, 0.0)
+        return _cleanup_protocol(self, protocol)
+
+    ServerBase.make_hello = make_hello
+    ServerBase.cleanup_protocol = cleanup_protocol
 _get_keycode = KeyboardServer.get_keycode
 
 
 def get_keycode(self, ss, client_keycode, keyname, pressed, modifiers, keyval, keystr, group):
-    global _server
+    global _server, _touch_suppress_nudge
     _server = self
+    if pressed:
+        _touch_suppress_nudge = False
     text = client_keycode == 0 and bool(keystr) and keystr.isprintable()
     if text and keyname.startswith("U+"):
         keycode, rgroup = -1, group
@@ -518,6 +1241,40 @@ def make_data_packet(self, damage_time, process_damage_time, image, coding, sequ
 
 WindowSource.make_data_packet = make_data_packet
 
+def _is_input_passthrough(window):
+    """Return True when an X11 window has an empty ShapeInput region (0 rects),
+    meaning X11 routes pointer/touch events straight through it."""
+    xid = getattr(window, "xid", 0)
+    if not xid:
+        return False
+    try:
+        from xpra.x11.bindings.shape import XShapeBindings
+        from xpra.x11.error import xswallow
+        with xswallow:
+            rects = XShapeBindings().XShapeGetRectangles(xid, 2)
+            return rects is not None and len(rects) == 0
+    except Exception:
+        return False
+    return False
+
+
+def _patch_metadata(mod):
+    orig = mod.make_window_metadata
+
+    def make_window_metadata(window, propname, skip_defaults=False):
+        res = orig(window, propname, skip_defaults)
+        if propname == "xid" and _is_input_passthrough(window):
+            if res is None:
+                res = {}
+            else:
+                res = dict(res)
+            res["pvm-pass-input"] = True
+            window._pvm_pass_input = True
+        return res
+
+    mod.make_window_metadata = make_window_metadata
+
+
 def _patch_frames(window_module):
     from xpra.x11.error import xswallow
     from xpra.x11.models.base import BaseWindowModel
@@ -525,6 +1282,7 @@ def _patch_frames(window_module):
 
     sync = CoreX11WindowModel._sync_frame
     update_state = BaseWindowModel.update_wm_state
+    shape_event = CoreX11WindowModel.do_x11_shape_event
 
     def sync_frame(self, *args):
         if isinstance(self, BaseWindowModel) and self.get_property("fullscreen"):
@@ -538,6 +1296,21 @@ def _patch_frames(window_module):
         if prop == "fullscreen":
             self._sync_frame()
 
+    def do_x11_shape_event(self, event):
+        shape_event(self, event)
+        passthru = _is_input_passthrough(self)
+        if passthru != getattr(self, "_pvm_pass_input", False):
+            self._pvm_pass_input = passthru
+            srv = _server
+            if srv is not None:
+                wid = getattr(srv, "_window_to_id", {}).get(self, 0)
+                if wid:
+                    for ss in list(srv._server_sources.values()):
+                        try:
+                            ss.send("window-metadata", wid, {"pvm-pass-input": passthru})
+                        except Exception as e:
+                            print("pvm: send pass-input: %s" % e, file=sys.stderr)
+
     CoreX11WindowModel._sync_frame = sync_frame
     # the property handlers hold the function itself
     for cls in (CoreX11WindowModel, BaseWindowModel, window_module.WindowModel):
@@ -545,6 +1318,91 @@ def _patch_frames(window_module):
         if handlers and handlers.get("frame") is sync:
             handlers["frame"] = sync_frame
     BaseWindowModel.update_wm_state = update_wm_state
+    CoreX11WindowModel.do_x11_shape_event = do_x11_shape_event
+
+
+def _is_model_resizable(window):
+    try:
+        if hasattr(window, "is_OR") and window.is_OR():
+            return False
+        if hasattr(window, "is_tray") and window.is_tray():
+            return False
+        if window.get_property("fullscreen") or window.get_property("maximized"):
+            return False
+    except Exception:
+        return False
+    sc = None
+    try:
+        sc = window.get_property("size-constraints")
+    except Exception:
+        pass
+    if sc:
+        if sc.get("resizable") is False:
+            return False
+        mins = sc.get("minimum-size")
+        maxs = sc.get("maximum-size")
+        if (mins and maxs and len(mins) >= 2 and len(maxs) >= 2
+                and int(mins[0]) > 0 and int(mins[1]) > 0
+                and int(maxs[0]) > 0 and int(maxs[1]) > 0
+                and int(mins[0]) >= int(maxs[0]) and int(mins[1]) >= int(maxs[1])):
+            return False
+    return True
+
+
+def _clamp_model_to_monitor(window, initial=False):
+    if not _is_model_resizable(window):
+        return
+    from xpra.x11.bindings.window import X11WindowBindings
+    from xpra.x11.error import xswallow
+    with xswallow:
+        screens = _monitors().geometries()
+        if not screens:
+            return
+        x11w = X11WindowBindings()
+        if initial:
+            geom = x11w.getGeometry(window.xid)
+            if not geom:
+                return
+            pos = window.get_property("requested-position") or geom[:2]
+            size = window.get_property("requested-size") or geom[2:4]
+            x, y = int(pos[0]), int(pos[1])
+            w, h = int(size[0]), int(size[1])
+            left = right = top = bottom = 0
+        else:
+            geom = window.get_property("geometry")
+            if not geom or len(geom) < 4:
+                return
+            x, y, w, h = int(geom[0]), int(geom[1]), int(geom[2]), int(geom[3])
+            frame = window.get_property("frame") or (0, 0, 0, 0)
+            left, right, top, bottom = (int(v) for v in ( tuple(frame) + (0, 0, 0, 0) )[:4])
+        if w <= 0 or h <= 0:
+            return
+        cx, cy = x + w // 2, y + h // 2
+        mx, my, mw, mh = next(
+            (m for m in screens if m[0] <= cx < m[0] + m[2] and m[1] <= cy < m[1] + m[3]),
+            screens[0],
+        )
+        avail_w = max(1, mw - left - right)
+        avail_h = max(1, mh - top - bottom)
+        sc = window.get_property("size-constraints") or {}
+        mins = sc.get("minimum-size") or (1, 1)
+        min_w = max(1, int(mins[0])) if len(mins) >= 2 else 1
+        min_h = max(1, int(mins[1])) if len(mins) >= 2 else 1
+        nw = max(min_w, min(w, avail_w)) if w > avail_w else w
+        nh = max(min_h, min(h, avail_h)) if h > avail_h else h
+        nx = max(mx + left, min(x, mx + mw - right - nw)) if (nw != w or x < mx or x + nw + right > mx + mw) else x
+        ny = max(my + top, min(y, my + mh - bottom - nh)) if (nh != h or y < my or y + nh + bottom > my + mh) else y
+        if nw == w and nh == h and nx == x and ny == y:
+            return
+        if initial:
+            if nw != w or nh != h:
+                x11w.ResizeWindow(window.xid, nw, nh)
+                window._internal_set_property("requested-size", (nw, nh))
+            if (nx != x or ny != y) and window.get_property("set-initial-position"):
+                x11w.MoveWindow(window.xid, nx, ny)
+                window._internal_set_property("requested-position", (nx, ny))
+        elif hasattr(window, "_do_update_client_geometry"):
+            window._do_update_client_geometry(nx, ny, nw, nh)
 
 
 def _patch_placement(window_module):
@@ -575,6 +1433,10 @@ def _patch_placement(window_module):
 
     def read_initial(self):
         read(self)
+        try:
+            _clamp_model_to_monitor(self, initial=True)
+        except Exception as e:
+            print(f"pvm: cannot clamp window {self.xid:#x}: {e}", file=sys.stderr)
         # the server takes a window's position from its size hints, where
         # it is obsolete and 0, 0: GTK dialogs came with 0, 0 to keep
         if self.get_property("set-initial-position") and tuple(self.get_property("requested-position") or ()) != (0, 0):
@@ -633,6 +1495,8 @@ class _Monitors:
         x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
         x11.XInternAtom.restype = ctypes.c_ulong
         x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
         x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         for f in (x11.XDisplayWidth, x11.XDisplayHeight, x11.XDisplayWidthMM, x11.XDisplayHeightMM):
             f.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -738,9 +1602,43 @@ def _patch_monitors(seamless):
         size = set_screen_size(self, desired_w, desired_h)
         if tuple(size) != (desired_w, desired_h):
             try_set_monitors(self, *size)
+        for win in list(getattr(self, "_id_to_window", {}).values()):
+            try:
+                _clamp_model_to_monitor(win, initial=False)
+            except Exception:
+                pass
         return size
 
     seamless.SeamlessServer.set_screen_size = set_screen_size_monitors
+
+
+def _patch_xsettings(mod):
+    try:
+        XSettingsServer = mod.XSettingsServer
+        XSettingsType = mod.XSettingsType
+    except AttributeError:
+        return
+    _set_xsettings = XSettingsServer.set_xsettings
+
+    def set_xsettings(self, v):
+        try:
+            serial, values = v
+            bn = b"Net/DoubleClickDistance"
+            new_values = []
+            found = False
+            for t, n, val, s in values:
+                if n == bn:
+                    found = True
+                    val = max(24, int(val))
+                new_values.append((t, n, val, s))
+            if not found:
+                new_values.append((XSettingsType.Integer, bn, 24, 0))
+            v = (serial, new_values)
+        except Exception:
+            pass
+        return _set_xsettings(self, v)
+
+    XSettingsServer.set_xsettings = set_xsettings
 
 
 class _AfterImport(importlib.abc.MetaPathFinder):
@@ -748,8 +1646,11 @@ class _AfterImport(importlib.abc.MetaPathFinder):
     display, which the server opens only after this file has run."""
 
     hooks = {
+        "xpra.server.base": _patch_server_base,
+        "xpra.server.window.metadata": _patch_metadata,
         "xpra.x11.models.window": lambda m: (_patch_frames(m), _patch_placement(m)),
         "xpra.x11.server.seamless": _patch_monitors,
+        "xpra.x11.subsystem.xsettings": _patch_xsettings,
         "xpra.x11.bindings.randr": lambda m: setattr(
             m, "VFB_OUTPUT_NAME", re.compile(m.VFB_OUTPUT_NAME.pattern + r"|VNC-\d+")),
     }
@@ -785,8 +1686,15 @@ def _hold_rfb(path):
             b += c
         return b
 
+    missing = 0
     while True:
         try:
+            if not os.path.exists(path):
+                missing += 1
+                if missing > 150:
+                    return
+            else:
+                missing = 0
             with socket.socket(socket.AF_UNIX) as s:
                 s.connect(path)
                 read(s, 12)

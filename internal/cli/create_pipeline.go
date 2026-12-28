@@ -56,7 +56,7 @@ type createJobView struct {
 	} `json:"request"`
 }
 
-func validateExtendedCreateAppConfig(audioSilence, renderCPUs, scale, gpu, motion string) error {
+func validateExtendedCreateAppConfig(audioSilence, renderCPUs, scale, gpu, motion, touch string) error {
 	switch audioSilence {
 	case "", "skip", "send":
 	default:
@@ -83,10 +83,15 @@ func validateExtendedCreateAppConfig(audioSilence, renderCPUs, scale, gpu, motio
 	default:
 		return fmt.Errorf("invalid --motion %q (want default, system, reduce or full)", motion)
 	}
+	switch touch {
+	case "", "scroll", "mouse", "off":
+	default:
+		return fmt.Errorf("invalid --touch %q (want scroll, mouse or off)", touch)
+	}
 	return nil
 }
 
-func fullCreateAppConfigBody(clipboard, drop, notifications, audio, audioSilence, renderCPUs, scale, keyring, passkeys, gpu, motion string) map[string]any {
+func fullCreateAppConfigBody(clipboard, drop, notifications, audio, audioSilence, renderCPUs, scale, keyring, passkeys, gpu, motion, touch string) map[string]any {
 	body := createAppConfigBody(clipboard, drop, notifications, audio, keyring, passkeys)
 	if drop == "off" {
 		body["drop"] = false
@@ -124,6 +129,9 @@ func fullCreateAppConfigBody(clipboard, drop, notifications, audio, audioSilence
 	}
 	if motion != "" {
 		body["motion"] = motion
+	}
+	if touch != "" {
+		body["touch"] = touch
 	}
 	return body
 }

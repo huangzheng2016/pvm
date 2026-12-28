@@ -62,6 +62,8 @@ mkdir -p "$d"
 chmod 700 "$d"
 IFS= read -r secret
 (umask 077; printf %s "$secret" > "$d/xpra.secret")
+while IFS= read -r line && [ "$line" != '` + appXInputEnd + `' ]; do printf '%s\n' "$line"; done > "$d/pvm-xinput.c.new"
+mv -f "$d/pvm-xinput.c.new" "$d/pvm-xinput.c"
 cat > "$d/xpra-start.py.new"
 mv -f "$d/xpra-start.py.new" "$d/xpra-start.py"
 printf %s ` + shellQuote(silence) + ` > "$d/audio-silence"
@@ -72,13 +74,14 @@ if [ -f "$f" ] && [ "$(cat "$f")" = ` + shellQuote(strings.TrimSuffix(image.Ibus
   printf %s ` + shellQuote(image.IbusAutostart) + ` > "$f.new"
   mv -f "$f.new" "$f"
 fi
+tso=$(python3 "$d/xpra-start.py" --pvm-prep "$d" 2>/dev/null || true)
 if ! systemctl --user is-active --quiet ` + desktopXpraUnit + `; then
   systemctl --user reset-failed ` + desktopXpraUnit + ` >/dev/null 2>&1 || true
   rm -f "$d/xpra-desktop.sock"
 ` + xvnc + `  # the app server's D-Bus session and its display stay out of the
   # desktop's: Xpra starts a session bus for the display, as the VNC
   # desktop's startxfce4 did
-  systemd-run --user --quiet --collect --unit=` + desktopXpraUnit + ` -p KillMode=mixed -E DISPLAY=` + desktopXpraDisplay + ` -E PVM_DESKTOP=1 -E "XPRA_AUDIO_COMMAND=python3 $d/xpra-start.py" -E "PULSE_RUNTIME_PATH=$(dirname "$d")/xpra/` + strings.TrimPrefix(desktopXpraDisplay, ":") + `/pulse"` + xvncEnv + ` -- env -u PULSE_SERVER -u DBUS_SESSION_BUS_ADDRESS -u SESSION_MANAGER python3 "$d/xpra-start.py" start-desktop ` + desktopXpraDisplay + ` --bind="$d/xpra-desktop.sock,auth=file:filename=$d/xpra.secret"` + xvncOpt + ` ` + strings.Join(opts, " ") + `
+  systemd-run --user --quiet --collect --unit=` + desktopXpraUnit + ` -p KillMode=mixed -E DISPLAY=` + desktopXpraDisplay + ` -E PVM_DESKTOP=1 -E MOZ_USE_XINPUT2=1 -E "XPRA_AUDIO_COMMAND=python3 $d/xpra-start.py" -E "PULSE_RUNTIME_PATH=$(dirname "$d")/xpra/` + strings.TrimPrefix(desktopXpraDisplay, ":") + `/pulse"` + xvncEnv + ` -- env -u PULSE_SERVER -u DBUS_SESSION_BUS_ADDRESS -u SESSION_MANAGER python3 "$d/xpra-start.py" start-desktop ` + desktopXpraDisplay + ` --bind="$d/xpra-desktop.sock,auth=file:filename=$d/xpra.secret"` + xvncOpt + ` ` + strings.Join(opts, " ") + `
 fi
 up=
 for i in $(seq 1 300); do
@@ -165,7 +168,7 @@ func (s *Server) handleDesktopXpra(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
-	if out, err := s.guestRunInputCtx(ctx, spec, desktopXpraScript(size, st.audioSilence(), virglX), secret+"\n"+xpraStartPy); err != nil {
+	if out, err := s.guestRunInputCtx(ctx, spec, desktopXpraScript(size, st.audioSilence(), virglX), desktopXpraInput(secret)); err != nil {
 		writeErr(w, 500, fmt.Errorf("start xpra desktop server in %s: %v%s", spec.Name, err, indentOutput(out)))
 		return
 	}
@@ -189,7 +192,7 @@ func (s *Server) handleDesktopXpra(w http.ResponseWriter, r *http.Request) {
 	connected := f.active.Load() > 0 && r.URL.Query().Get("force") != "1"
 	writeJSON(w, 200, appAttach{
 		Port: f.port(), PasswordFile: pw, Title: spec.Name + " desktop",
-		Clipboard: st.clipboard(), Drop: st.Drop, Notifications: st.Notifications, Audio: st.audio(), Scale: st.scale(),
+		Clipboard: st.clipboard(), Drop: st.Drop, Notifications: st.Notifications, Audio: st.audio(), Scale: st.scale(), Touch: st.touch(),
 		Connected: connected, Desktop: true,
 	})
 }

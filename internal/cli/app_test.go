@@ -262,19 +262,21 @@ func TestAppXpraClientEnv(t *testing.T) {
 		goos  string
 		scale float64
 		drop  bool
+		touch string
 		want  []string
 	}{
-		{"linux", 1, false, nil},
-		{"linux", 1.25, false, []string{"XPRA_SCALING_FILTER=bilinear"}},
-		{"windows", 1, false, []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata}},
-		{"windows", 1.5, false, []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata, "XPRA_SCALING_FILTER=bilinear"}},
-		{"darwin", 1, false, []string{"XPRA_SHOW_UPLOAD_MENU=0"}},
-		{"darwin", 1.25, false, []string{"XPRA_SCALING_FILTER=bilinear", "XPRA_SHOW_UPLOAD_MENU=0"}},
-		{"darwin", 1.25, true, []string{"XPRA_SCALING_FILTER=bilinear"}},
-		{"darwin", 1, true, nil},
+		{"linux", 1, false, "", nil},
+		{"linux", 1.25, false, "mouse", []string{"XPRA_SCALING_FILTER=bilinear"}},
+		{"windows", 1, false, "", []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata, "PVM_TOUCH=scroll"}},
+		{"windows", 1, false, "mouse", []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata, "PVM_TOUCH=mouse"}},
+		{"windows", 1.5, false, "off", []string{"XPRA_METADATA_SUPPORTED=" + xpraWindowMetadata, "PVM_TOUCH=off", "XPRA_SCALING_FILTER=bilinear"}},
+		{"darwin", 1, false, "", []string{"XPRA_SHOW_UPLOAD_MENU=0"}},
+		{"darwin", 1.25, false, "scroll", []string{"XPRA_SCALING_FILTER=bilinear", "XPRA_SHOW_UPLOAD_MENU=0"}},
+		{"darwin", 1.25, true, "", []string{"XPRA_SCALING_FILTER=bilinear"}},
+		{"darwin", 1, true, "", nil},
 	} {
-		if got := xpraClientEnv(tt.goos, tt.scale, tt.drop); !slices.Equal(got, tt.want) {
-			t.Errorf("xpraClientEnv(%s, %v, %v) = %q, want %q", tt.goos, tt.scale, tt.drop, got, tt.want)
+		if got := xpraClientEnv(tt.goos, tt.scale, tt.drop, tt.touch); !slices.Equal(got, tt.want) {
+			t.Errorf("xpraClientEnv(%s, %v, %v, %q) = %q, want %q", tt.goos, tt.scale, tt.drop, tt.touch, got, tt.want)
 		}
 	}
 }

@@ -66,6 +66,12 @@ if sys.platform == "win32":
 
     _update_metadata = ClientWindowBase.update_metadata  # noqa: F821
 
+    try:
+        from xpra.client.gui import pvm_touch as _pvm_touch
+    except Exception as _e:
+        _pvm_touch = None
+        print("pvm: load touch support: %s" % _e, file=sys.stderr)
+
     def _pvm_update_metadata(self, metadata):
         _update_metadata(self, metadata)
         caret = metadata.get("pvm-caret")
@@ -74,8 +80,52 @@ if sys.platform == "win32":
                 _pvm_place_ime(self, caret)
             except Exception as e:
                 print("pvm: place the input method window: %s" % e, file=sys.stderr)
+        ime = metadata.get("pvm-ime")
+        if ime is not None and _pvm_touch is not None:
+            try:
+                _pvm_touch.on_ime_metadata(self, ime)
+            except Exception as e:
+                print("pvm: touch keyboard: %s" % e, file=sys.stderr)
+        if "pvm-pass-input" in metadata and _pvm_touch is not None:
+            try:
+                _pvm_touch.on_pass_input_metadata(self, bool(metadata.get("pvm-pass-input")))
+            except Exception as e:
+                print("pvm: pass input metadata: %s" % e, file=sys.stderr)
 
     ClientWindowBase.update_metadata = _pvm_update_metadata  # noqa: F821
+
+    if _pvm_touch is not None:
+        _orig_init_window = ClientWindowBase.init_window  # noqa: F821
+        _orig_destroy = ClientWindowBase.destroy  # noqa: F821
+        _orig_set_above = getattr(ClientWindowBase, "set_above", None)  # noqa: F821
+
+        def _pvm_init_window(self, client, metadata, client_props):
+            _orig_init_window(self, client, metadata, client_props)
+            try:
+                _pvm_touch.setup_window(self)
+            except Exception as e:
+                print("pvm: attach touch support: %s" % e, file=sys.stderr)
+
+        def _pvm_destroy(self):
+            try:
+                _pvm_touch.cleanup_window(self)
+            except Exception as e:
+                print("pvm: cleanup touch support: %s" % e, file=sys.stderr)
+            return _orig_destroy(self)
+
+        ClientWindowBase.init_window = _pvm_init_window  # noqa: F821
+        ClientWindowBase.destroy = _pvm_destroy  # noqa: F821
+
+        if callable(_orig_set_above):
+            def _pvm_set_above(self, above):
+                res = _orig_set_above(self, above)
+                try:
+                    _pvm_touch.on_window_above_changed(self)
+                except Exception as e:
+                    print("pvm: sync popup above state: %s" % e, file=sys.stderr)
+                return res
+
+            ClientWindowBase.set_above = _pvm_set_above  # noqa: F821
 
     # Multi-file and folder drag-and-drop: Xpra's built-in file transfer skips
     # directories and sends flat single files. When PVM_DROP_VM and PVM_DROP_BIN

@@ -39,7 +39,7 @@ const appUsage = `[<vm>] <url> [--name ID] [--kiosk] [--no-attach] [--yes]
        pvm app plugin ls | install <id|file|url> [--key <key-or-file>] [--allow-unsigned] [--override] | rm <id> | keygen | pack | sign | verify
        pvm app stop [<vm>] [<id> | --all]
        pvm app attach [<vm>] [--yes]
-       pvm app config [<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--notifications on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--passkeys off|host] [--motion default|system|reduce|full]`
+       pvm app config [<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--notifications on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--passkeys off|host] [--motion default|system|reduce|full] [--touch scroll|mouse|off]`
 
 type appView struct {
 	VM    string   `json:"vm"`
@@ -60,6 +60,7 @@ type appAttach struct {
 	Notifications bool    `json:"notifications"`
 	Audio         string  `json:"audio"`
 	Scale        float64 `json:"scale"`
+	Touch        string  `json:"touch"`
 	Connected    bool    `json:"connected"`
 	// Desktop is set for pvm desktop's server: the clipboard bridge then
 	// serves the desktop's display.
@@ -223,7 +224,7 @@ func CmdApp(args []string) int {
 		fmt.Printf("xpra client started for %s\n", vmName)
 		return 0
 	case "config":
-		const usage = "[<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--notifications on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--motion default|system|reduce|full]"
+		const usage = "[<vm>] [--clipboard off|to-guest|to-host|both] [--drop on|off] [--notifications on|off] [--audio off|out|both] [--audio-silence skip|send] [--render-cpus N] [--gpu off|gl] [--scale 1|1.25|1.5|2] [--keyring off|host] [--passkeys off|host] [--motion default|system|reduce|full] [--touch scroll|mouse|off]"
 		fs := newFlagSet("app config", usage)
 		clip := fs.String("clipboard", "", "off, to-guest (host to vm), to-host (vm to host) or both")
 		drop := fs.String("drop", "", "on: files dropped on the vm's windows upload into ~/Downloads in the vm")
@@ -235,6 +236,7 @@ func CmdApp(args []string) int {
 		keyring := fs.String("keyring", "", "off (default: pvm leaves the vm's keyring alone) or host (the login keyring is encrypted with a password kept on this host and unlocked before apps start)")
 		passkeys := fs.String("passkeys", "", "off (default) or host (per-vm encrypted passkey vault on this host, exposed as a virtual FIDO2 token with host user verification)")
 		motion := fs.String("motion", "", "whether apps in the vm animate: system (follow this host's setting), reduce, full, or default (reduce on the compatible cpu of windows, else system)")
+		touch := fs.String("touch", "", "touchscreen input on Windows hosts: scroll (default: native XInput 2.2 multitouch for 1:1 scrolling, pinch-zoom, selection handles and long-press menus, with gesture fallback on Xvfb), mouse (finger acts as left mouse button), or off (ignore finger touch)")
 		scale := fs.String("scale", "", "client window enlargement: 1 (default: apps scale crisply inside the vm to match a HiDPI host), or 1.25, 1.5, 2 (client enlarges fewer pixels, faster and softer)")
 		if err := fs.Parse(flagsFirst(fs, args[1:])); err != nil {
 			return 2
@@ -282,6 +284,9 @@ func CmdApp(args []string) int {
 		if *motion != "" {
 			body["motion"] = *motion
 		}
+		if *touch != "" {
+			body["touch"] = *touch
+		}
 		c, err := ensureDaemon(p)
 		if err != nil {
 			return fatalf("%v", err)
@@ -303,6 +308,7 @@ func CmdApp(args []string) int {
 			GPU          string  `json:"gpu"`
 			Motion       string  `json:"motion"`
 			MotionMode   string  `json:"motion_mode"`
+			Touch        string  `json:"touch"`
 			Virgl        bool    `json:"virgl"`
 			VirglNext    bool    `json:"virgl_next"`
 			VirglOffNext bool    `json:"virgl_off_next"`
@@ -334,7 +340,7 @@ func CmdApp(args []string) int {
 		if out.Motion == "default" {
 			motionS += " (" + out.MotionMode + ")"
 		}
-		fmt.Printf("%s: clipboard %s, drop %s, notifications %s, audio %s, audio silence %s, render cpus %s, gpu %s, scale %s, keyring %s, passkeys %s, motion %s\n", vmName, out.Clipboard, dropS, notifS, out.Audio, out.AudioSilence, renderS, out.GPU, strconv.FormatFloat(out.Scale, 'f', -1, 64), out.Keyring, out.Passkeys, motionS)
+		fmt.Printf("%s: clipboard %s, drop %s, notifications %s, audio %s, audio silence %s, render cpus %s, gpu %s, scale %s, keyring %s, passkeys %s, motion %s, touch %s\n", vmName, out.Clipboard, dropS, notifS, out.Audio, out.AudioSilence, renderS, out.GPU, strconv.FormatFloat(out.Scale, 'f', -1, 64), out.Keyring, out.Passkeys, motionS, out.Touch)
 		if out.Clipboard == "to-guest" || out.Clipboard == "both" {
 			fmt.Println("host clipboard content enters the vm when one of its windows comes to the front, and when you copy while it is there")
 		}
@@ -728,11 +734,16 @@ const xpraWindowMetadata = "title,icon-title,pid,iconic,size-constraints,class-i
 // while one of the VM's windows is in front, and the bridge also carries
 // files the guest copies.
 // xpraClientEnv is what the Xpra client's environment adds on goos at
-// the window scale, with drop enabling file transfer.
-func xpraClientEnv(goos string, scale float64, drop bool) []string {
+// the window scale, with drop enabling file transfer and touch selecting
+// touchscreen handling on Windows.
+func xpraClientEnv(goos string, scale float64, drop bool, touch string) []string {
 	var env []string
 	if goos == "windows" {
-		env = append(env, "XPRA_METADATA_SUPPORTED="+xpraWindowMetadata)
+		mode := touch
+		if mode == "" {
+			mode = "scroll"
+		}
+		env = append(env, "XPRA_METADATA_SUPPORTED="+xpraWindowMetadata, "PVM_TOUCH="+mode)
 	}
 	if scale > 1 {
 		// the client enlarges a window it takes for text, such as gedit's,
@@ -809,7 +820,7 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 		}
 	}
 	c := exec.Command(client, args...)
-	env := xpraClientEnv(runtime.GOOS, att.Scale, att.Drop)
+	env := xpraClientEnv(runtime.GOOS, att.Scale, att.Drop, att.Touch)
 	if att.Drop {
 		if self, err := os.Executable(); err == nil && self != "" {
 			env = append(env, "PVM_DROP_VM="+vm, "PVM_DROP_BIN="+self)

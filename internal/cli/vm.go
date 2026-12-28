@@ -406,6 +406,7 @@ func CmdCreate(args []string) int {
 	passkeys := fs.String("passkeys", "", "app passkeys (WebAuthn / FIDO2): off or host (per-VM host vault with host verification)")
 	gpu := fs.String("gpu", "", "app GPU mode: off or gl")
 	motion := fs.String("motion", "", "app motion mode: default, system, reduce or full")
+	touch := fs.String("touch", "", "app touchscreen mode on Windows hosts: scroll, mouse or off")
 	yes := fs.Bool("y", false, "skip interactive functional settings prompts and accept defaults")
 	yesLong := fs.Bool("yes", false, "skip interactive functional settings prompts and accept defaults")
 	pos, err := parseInterleaved(fs, args)
@@ -481,7 +482,7 @@ func CmdCreate(args []string) int {
 	if err := validateCreateAppConfig(*clipboard, *drop, *notifications, *audio, *keyring, *passkeys); err != nil {
 		return failErr(err)
 	}
-	if err := validateExtendedCreateAppConfig(*audioSilence, *renderCPUs, *scale, *gpu, *motion); err != nil {
+	if err := validateExtendedCreateAppConfig(*audioSilence, *renderCPUs, *scale, *gpu, *motion, *touch); err != nil {
 		return failErr(err)
 	}
 	if *user == "" {
@@ -615,7 +616,7 @@ func CmdCreate(args []string) int {
 	if *exitVia != "" {
 		body["exit"] = *exitVia
 	}
-	if appCfg := fullCreateAppConfigBody(*clipboard, *drop, *notifications, *audio, *audioSilence, *renderCPUs, *scale, *keyring, *passkeys, *gpu, *motion); len(appCfg) > 0 {
+	if appCfg := fullCreateAppConfigBody(*clipboard, *drop, *notifications, *audio, *audioSilence, *renderCPUs, *scale, *keyring, *passkeys, *gpu, *motion, *touch); len(appCfg) > 0 {
 		body["app_config"] = appCfg
 	}
 	if len(appIDs) > 0 {

@@ -254,7 +254,7 @@ func TestAppLaunchDisablesGPUForChromium(t *testing.T) {
 		want []string
 	}{
 		{"plain", []string{"plain", "a b", "$(id)"}},
-		{"electron", []string{"electron", "--disable-gpu", "a b", "$(id)"}},
+		{"electron", []string{"electron", "--disable-gpu", "--touch-events=enabled", "--touch-selection-strategy=direction", "--enable-features=TouchTextEditingRedesign", "a b", "$(id)"}},
 	} {
 		script := appLaunchScript(&appRecord{ID: "x", Kind: "cmd", Argv: []string{tc.prog, "a b", "$(id)"}}, "", "", 0, "off", false, false)
 		c := exec.Command("sh", "-c", script)
@@ -413,16 +413,16 @@ func TestAppConfigRoutes(t *testing.T) {
 		}
 		return strings.TrimSpace(rr.Body.String())
 	}
-	if got, want := call("GET", ""), `{"audio":"out","audio_silence":"skip","clipboard":"off","drop":false,"gpu":"off","keyring":"off","motion":"default","motion_mode":"system","notifications":false,"passkeys":"off","render_cpus":2,"running_apps":0,"scale":1,"virgl":false,"virgl_next":false,"virgl_off_next":false}`; got != want {
+	if got, want := call("GET", ""), `{"audio":"out","audio_silence":"skip","clipboard":"off","drop":false,"gpu":"off","keyring":"off","motion":"default","motion_mode":"system","notifications":false,"passkeys":"off","render_cpus":2,"running_apps":0,"scale":1,"touch":"scroll","virgl":false,"virgl_next":false,"virgl_off_next":false}`; got != want {
 		t.Errorf("a vm without app state: %s, want %s", got, want)
 	}
 	// PUT also says whether a client, or pvm desktop's, is attached, to
 	// attach it again; with none, a new scale moves no window
 	set := call("PUT", `{"clipboard":"both","drop":true,"notifications":true,"audio":"off","audio_silence":"send","render_cpus":0,"scale":1.25,"keyring":"host","passkeys":"host","gpu":"gl"}`)
-	if got := call("GET", ""); set != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"running_apps":0,"scale":1.25,"virgl":false,"virgl_next":false,"virgl_off_next":false}` || got != `{"audio":"off","audio_silence":"send","clipboard":"both","drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"running_apps":0,"scale":1.25,"virgl":false,"virgl_next":false,"virgl_off_next":false}` {
+	if got := call("GET", ""); set != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"running_apps":0,"scale":1.25,"touch":"scroll","virgl":false,"virgl_next":false,"virgl_off_next":false}` || got != `{"audio":"off","audio_silence":"send","clipboard":"both","drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"running_apps":0,"scale":1.25,"touch":"scroll","virgl":false,"virgl_next":false,"virgl_off_next":false}` {
 		t.Errorf("after the change: GET %s, PUT answered %s", got, set)
 	}
-	if got := call("PUT", `{"render_cpus":4}`); got != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":4,"running_apps":0,"scale":1.25,"virgl":false,"virgl_next":false,"virgl_off_next":false}` {
+	if got := call("PUT", `{"render_cpus":4}`); got != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":4,"running_apps":0,"scale":1.25,"touch":"scroll","virgl":false,"virgl_next":false,"virgl_off_next":false}` {
 		t.Errorf("render cpus 4: %s", got)
 	}
 	if got := call("PUT", `{"motion":"reduce"}`); !strings.Contains(got, `"motion":"reduce","motion_mode":"reduce"`) {
@@ -516,7 +516,7 @@ func TestAppServerInputSplits(t *testing.T) {
 	if err != nil || string(out) != "SECRET|PASSWORD" {
 		t.Fatalf("secrets %q, %v", out, err)
 	}
-	for file, want := range map[string]string{"keyring.py": keyringPy, "xpra-start.py": xpraStartPy} {
+	for file, want := range map[string]string{"keyring.py": keyringPy, "pvm-xinput.c": pvmXInputC, "xpra-start.py": xpraStartPy} {
 		got, err := os.ReadFile(filepath.Join(d, file))
 		if err != nil || strings.TrimRight(string(got), "\n") != strings.TrimRight(want, "\n") {
 			t.Errorf("%s arrived as %d bytes of %d: %v", file, len(got), len(want), err)
@@ -579,11 +579,11 @@ func TestAppLaunchChromiumGPU(t *testing.T) {
 	}{
 		{"plain", "gl", true, []string{"plain", "a"}, nil, false},
 		{"plain", "gl", false, []string{"plain", "a"}, nil, false},
-		{"electron", "off", false, []string{"electron", "--disable-gpu", "a"}, nil, false},
-		{"electron", "off", true, []string{"electron", "--disable-gpu", "a"}, nil, false},
-		{"electron", "gl", true, []string{"electron", "--use-gl=angle", "--use-angle=gl", "a"}, []string{"MESA_GL_VERSION_OVERRIDE=3.3COMPAT", "MESA_GLSL_VERSION_OVERRIDE=330"}, false},
+		{"electron", "off", false, []string{"electron", "--disable-gpu", "--touch-events=enabled", "--touch-selection-strategy=direction", "--enable-features=TouchTextEditingRedesign", "a"}, nil, false},
+		{"electron", "off", true, []string{"electron", "--disable-gpu", "--touch-events=enabled", "--touch-selection-strategy=direction", "--enable-features=TouchTextEditingRedesign", "a"}, nil, false},
+		{"electron", "gl", true, []string{"electron", "--use-gl=angle", "--use-angle=gl", "--touch-events=enabled", "--touch-selection-strategy=direction", "--enable-features=TouchTextEditingRedesign", "a"}, []string{"MESA_GL_VERSION_OVERRIDE=3.3COMPAT", "MESA_GLSL_VERSION_OVERRIDE=330"}, false},
 		// without the virgl GPU, gl draws in software and says so
-		{"electron", "gl", false, []string{"electron", "--disable-gpu", "a"}, nil, true},
+		{"electron", "gl", false, []string{"electron", "--disable-gpu", "--touch-events=enabled", "--touch-selection-strategy=direction", "--enable-features=TouchTextEditingRedesign", "a"}, nil, true},
 	} {
 		name := tc.prog + "/" + tc.gpu
 		os.Remove(argv)
@@ -614,7 +614,7 @@ func TestAppLaunchChromiumGPU(t *testing.T) {
 		var env []string
 		lines := strings.Split(string(rawOpts), "\n")
 		for i, l := range lines {
-			if l == "-E" && i+1 < len(lines) && !strings.HasPrefix(lines[i+1], "DISPLAY=") && !strings.HasPrefix(lines[i+1], "XAUTHORITY=") && !strings.HasPrefix(lines[i+1], "LD_PRELOAD=") {
+			if l == "-E" && i+1 < len(lines) && !strings.HasPrefix(lines[i+1], "DISPLAY=") && !strings.HasPrefix(lines[i+1], "XAUTHORITY=") && !strings.HasPrefix(lines[i+1], "MOZ_USE_XINPUT2=") && !strings.HasPrefix(lines[i+1], "LD_PRELOAD=") {
 				env = append(env, lines[i+1])
 			}
 		}
@@ -624,36 +624,54 @@ func TestAppLaunchChromiumGPU(t *testing.T) {
 	}
 }
 
-// With a virgl GPU the servers run on Xtigervnc with the render node, on
-// a private RFB socket closed to input and the clipboard, which the
-// server's do-nothing client finds through PVM_RFB_HOLD; without, on Xvfb.
+// With a virgl GPU the servers run on Xtigervnc with the render node; without,
+// they still run on Xtigervnc (without -rendernode) when it is installed, or
+// leave xvnc empty for Xvfb otherwise. In both Xtigervnc cases, the private
+// RFB socket and touch datagram socket are passed via PVM_RFB_HOLD and
+// PVM_TOUCH_SOCK.
 func TestXpraXServer(t *testing.T) {
 	for _, tc := range []struct {
-		name, script, sock, size string
+		name, script, sock, tsock, size string
 	}{
-		{"app", appServerScript("skip", "off", true), "$d/vnc-100.sock", "1920x1080"},
-		{"desktop", desktopXpraScript("1600x900", "skip", true), "$d/vnc-101.sock", "1600x900"},
+		{"app", appServerScript("skip", "off", true), "$d/vnc-100.sock", "$d/touch-100.sock", "1920x1080"},
+		{"desktop", desktopXpraScript("1600x900", "skip", true), "$d/vnc-101.sock", "$d/touch-101.sock", "1600x900"},
 	} {
 		for _, want := range []string{
-			`xvnc="--xvfb=Xtigervnc -rendernode $node -rfbport -1 -rfbunixpath ` + tc.sock + ` -rfbunixmode 0600 -SecurityTypes None -AcceptKeyEvents=0 -AcceptPointerEvents=0 -AcceptCutText=0 -SendCutText=0 -AcceptSetDesktopSize=0 -nolisten tcp `,
+			`xvnc="--xvfb=${tpre}Xtigervnc -rendernode $node -rfbport -1 -rfbunixpath ` + tc.sock + ` -rfbunixmode 0600 -SecurityTypes None -AcceptKeyEvents=0 -AcceptPointerEvents=0 -AcceptCutText=0 -SendCutText=0 -AcceptSetDesktopSize=0 -nolisten tcp `,
 			`-auth \$XAUTHORITY -geometry ` + tc.size + ` `,
-			`rm -f "` + tc.sock + `"`,
-			`-E "PVM_RFB_HOLD=` + tc.sock + `" -- env`,
-			`.sock,auth=file:filename=$d/xpra.secret" "$xvnc" `,
+			`rm -f "` + tc.sock + `" "` + tc.tsock + `"`,
+			`-E "PVM_RFB_HOLD=` + tc.sock + `" -E "PVM_TOUCH_SOCK=` + tc.tsock + `" -- env`,
+			`.sock,auth=file:filename=$d/xpra.secret" ${xvnc:+"$xvnc"} `,
+			`python3 "$d/xpra-start.py" --pvm-prep "$d"`,
 		} {
 			if !strings.Contains(tc.script, want) {
 				t.Errorf("%s script lacks %q", tc.name, want)
 			}
 		}
 	}
+	for _, want := range []string{"--pvm-prep", "policies.json", "layout.accessiblecaret.use_long_tap_injector", `"gcc"`} {
+		if !strings.Contains(xpraStartPy, want) {
+			t.Errorf("xpraStartPy lacks %q", want)
+		}
+	}
+	if !strings.Contains(appXEnv, "MOZ_USE_XINPUT2=1") || !strings.Contains(desktopXpraScript("1600x900", "skip", true), "MOZ_USE_XINPUT2=1") {
+		t.Errorf("appXEnv or desktopXpraScript lacks MOZ_USE_XINPUT2=1")
+	}
 	for name, s := range map[string]string{"app": appServerScript("skip", "off", false), "desktop": desktopXpraScript("1600x900", "skip", false)} {
-		if strings.Contains(s, "Xtigervnc") || strings.Contains(s, "PVM_RFB_HOLD") {
-			t.Errorf("%s script without a GPU runs Xtigervnc", name)
+		if strings.Contains(s, "-rendernode") {
+			t.Errorf("%s script without a GPU passes -rendernode", name)
+		}
+		if !strings.Contains(s, "if command -v Xtigervnc >/dev/null 2>&1; then") {
+			t.Errorf("%s script without a GPU does not guard Xtigervnc with availability check", name)
 		}
 	}
 	// the option is one word, and Xpra expands XAUTHORITY
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh")
+	}
 	script, _, _ := xpraXServer(appDisplay, "1920x1080", true)
-	out, err := exec.Command("sh", "-c", "d=/run/user/1000/pvm\n"+script+`printf '%s\n' "$xvnc"`).Output()
+	out, err := exec.Command(sh, "-c", "d=/run/user/1000/pvm\n"+script+`printf '%s\n' "$xvnc"`).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
