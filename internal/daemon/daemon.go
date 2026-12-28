@@ -284,6 +284,11 @@ func (s *Server) instance(spec *vm.Spec) *qemu.Instance {
 	if err == nil {
 		cfg.CPU, err = s.cpuProfile(spec, tc, accel)
 	}
+	if s.P != nil && qemu.HostGPUSupported() {
+		if appCfg, loadErr := config.Load(s.P.ConfigFile()); loadErr == nil {
+			cfg.HostGPU = appCfg.EffectiveHostGPU()
+		}
+	}
 	vmDir := s.P.VMDir(spec.Name)
 	cfg.DiskPath = qemu.ActiveDisk(vmDir, cfg.DiskPath)
 	// Inspecting and stopping a VM needs no QEMU; starting one returns err.
@@ -828,6 +833,10 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := checkVirglRequest(req.Virgl, tc); err != nil {
+		s.writeCreateErr(w, 409, req.Name, true, err)
+		return
+	}
+	if err := checkVirglImage(req.Virgl, req.Image); err != nil {
 		s.writeCreateErr(w, 409, req.Name, true, err)
 		return
 	}

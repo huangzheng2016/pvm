@@ -28,10 +28,21 @@ type Config struct {
 	// performance cores where the host supports it, off leaves every VM
 	// at full speed all the time.
 	Power string `yaml:"power,omitempty"`
+	// HostGPU selects the Windows host GPU preference for QEMU and Xpra:
+	// igpu (default), dgpu, or system.
+	HostGPU string `yaml:"host_gpu,omitempty"`
 }
 
 // PowerAuto reports whether VMs are scheduled by load.
 func (c *Config) PowerAuto() bool { return c.Power != "off" }
+
+// EffectiveHostGPU returns the effective Windows host GPU preference.
+func (c *Config) EffectiveHostGPU() string {
+	if c == nil || c.HostGPU == "" {
+		return "igpu"
+	}
+	return c.HostGPU
+}
 
 // PerfVMAllowed reports whether perfvm lets VMs use the PerfVM profile.
 func (c *Config) PerfVMAllowed() bool { return c.PerfVM != "off" }
@@ -92,6 +103,11 @@ func parse(data []byte) (*Config, error) {
 	default:
 		return nil, fmt.Errorf("invalid power %q (want auto or off)", cfg.Power)
 	}
+	switch cfg.HostGPU {
+	case "", "igpu", "dgpu", "system":
+	default:
+		return nil, fmt.Errorf("invalid host_gpu %q (want igpu, dgpu, or system)", cfg.HostGPU)
+	}
 	if cfg.DefaultVM != "" {
 		if err := vm.ValidateName(cfg.DefaultVM); err != nil {
 			return nil, fmt.Errorf("default_vm: %w", err)
@@ -120,6 +136,19 @@ func SetPower(path, mode string) error {
 		return fmt.Errorf("invalid power %q (want auto or off)", mode)
 	}
 	return setKey(path, "power", mode, func(c *Config) *string { return &c.Power })
+}
+
+// SetHostGPU stores host_gpu (dgpu or system), or removes the key when mode
+// is empty or igpu (the default).
+func SetHostGPU(path, mode string) error {
+	switch mode {
+	case "", "igpu":
+		mode = ""
+	case "dgpu", "system":
+	default:
+		return fmt.Errorf("invalid host_gpu %q (want igpu, dgpu, or system)", mode)
+	}
+	return setKey(path, "host_gpu", mode, func(c *Config) *string { return &c.HostGPU })
 }
 
 // setKey stores value under the top-level key, or removes the key when

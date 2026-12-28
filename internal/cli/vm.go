@@ -40,6 +40,7 @@ type vmInfoView struct {
 		IdentityReset bool   `json:"identity_reset,omitempty"`
 		SSHKeyName    string `json:"ssh_key_name,omitempty"`
 		Autostart     bool   `json:"autostart,omitempty"`
+		Virgl         bool   `json:"virgl,omitempty"`
 	} `json:"spec"`
 	Running           bool   `json:"running"`
 	PID               int    `json:"pid"`
@@ -548,6 +549,9 @@ func CmdCreate(args []string) int {
 	}
 	if _, err := image.Resolve(spec); err != nil {
 		return failCreate("image", "invalid_input", err.Error(), "", false)
+	}
+	if *virgl && !image.SupportsVirgl(spec) {
+		return failCreate("image", "state_conflict", fmt.Sprintf("--virgl: image %s does not support the virgl GPU (its TigerVNC is older than 1.14 and lacks DRI3 -rendernode; Ubuntu 26.04 and Debian 13 have it)", spec), "", false)
 	}
 
 	supports9p := true

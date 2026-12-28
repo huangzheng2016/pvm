@@ -278,3 +278,25 @@ func TestFetchReportsExistingPartProgressBeforeNetwork(t *testing.T) {
 		t.Fatalf("expected .part.sum marker to be removed after completion, got (%q, %d)", gotSum, gotTotal)
 	}
 }
+
+func TestSupportsVirgl(t *testing.T) {
+	for _, tc := range []struct {
+		spec string
+		want bool
+	}{
+		{"ubuntu:26.04", true},
+		{"ubuntu:24.10", true},
+		{"ubuntu:24.04", false},
+		{"ubuntu:22.04", false},
+		{"debian:13", true},
+		{"debian:14", true},
+		{"debian:12", false},
+		{"alpine:3.20", false},
+		{"invalid", false},
+		{"ubuntu:bad", false},
+	} {
+		if got := SupportsVirgl(tc.spec); got != tc.want {
+			t.Errorf("SupportsVirgl(%q) = %v, want %v", tc.spec, got, tc.want)
+		}
+	}
+}

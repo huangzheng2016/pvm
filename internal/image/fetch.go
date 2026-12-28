@@ -40,6 +40,36 @@ func Supported() []string {
 	return []string{"ubuntu:26.04", "ubuntu:24.04", "debian:13", "debian:12"}
 }
 
+// SupportsVirgl reports whether an image ships TigerVNC 1.14 or newer,
+// which provides -rendernode for DRI3 under virgl.
+func SupportsVirgl(spec string) bool {
+	distro, ver, ok := strings.Cut(strings.TrimSpace(spec), ":")
+	if !ok {
+		return false
+	}
+	switch distro {
+	case "ubuntu":
+		majorStr, minorStr, ok := strings.Cut(ver, ".")
+		if !ok {
+			return false
+		}
+		major, err1 := strconv.Atoi(majorStr)
+		minor, err2 := strconv.Atoi(minorStr)
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		return major > 24 || (major == 24 && minor >= 10)
+	case "debian":
+		major, err := strconv.Atoi(ver)
+		if err != nil {
+			return false
+		}
+		return major >= 13
+	default:
+		return false
+	}
+}
+
 var ubuntuVersionRE = regexp.MustCompile(`^[0-9]{2}\.[0-9]{2}$`)
 
 func Resolve(spec string) (*Ref, error) {

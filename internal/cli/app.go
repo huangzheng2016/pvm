@@ -19,11 +19,13 @@ import (
 	"time"
 
 	"github.com/huangzheng2016/pvm/internal/apps"
+	"github.com/huangzheng2016/pvm/internal/config"
 	"github.com/huangzheng2016/pvm/internal/daemon"
 	"github.com/huangzheng2016/pvm/internal/hostdpi"
 	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/paths"
 	"github.com/huangzheng2016/pvm/internal/progress"
+	"github.com/huangzheng2016/pvm/internal/qemu"
 )
 
 const appUsage = `[<vm>] <url> [--name ID] [--kiosk] [--no-attach] [--yes]
@@ -303,7 +305,9 @@ func CmdApp(args []string) int {
 			MotionMode   string  `json:"motion_mode"`
 			Virgl        bool    `json:"virgl"`
 			VirglNext    bool    `json:"virgl_next"`
+			VirglOffNext bool    `json:"virgl_off_next"`
 			VirglOK      bool    `json:"virgl_ok"`
+			RunningApps  int     `json:"running_apps"`
 			// Attached is a client connected to the vm; RescaleError says
 			// why its windows were not sized for a new scale.
 			Attached     bool   `json:"attached"`
@@ -343,13 +347,16 @@ func CmdApp(args []string) int {
 		if out.Notifications {
 			fmt.Printf("notifications from apps in %s appear on this host, prefixed with [%s]\n", vmName, vmName)
 		}
+		appChanged := false
 		if _, ok := body["render_cpus"]; ok {
 			fmt.Println("render cpus apply to apps started from now on")
+			appChanged = true
 			delete(body, "render_cpus")
 		}
 		if _, ok := body["gpu"]; ok {
 			fmt.Println("the gpu setting applies to Chromium and Electron apps started from now on")
-			if out.GPU == "gl" && !out.Virgl {
+			appChanged = true
+			if out.GPU == "gl" && (!out.Virgl || out.VirglOffNext) {
 				if code := offerVirgl(p, vmName, out.VirglNext, out.VirglOK); code != 0 {
 					return code
 				}
@@ -358,7 +365,11 @@ func CmdApp(args []string) int {
 		}
 		if _, ok := body["motion"]; ok {
 			fmt.Println("the motion setting applies to apps started from now on")
+			appChanged = true
 			delete(body, "motion")
+		}
+		if appChanged && out.RunningApps > 0 {
+			fmt.Printf("open apps in %s keep their previous setting until stopped and started again\n", vmName)
 		}
 		if _, ok := body["keyring"]; ok {
 			if out.Keyring == "host" {
@@ -789,6 +800,13 @@ func startXpraClientAt(vm, client string, att appAttach) error {
 		// server paces updates by them: a full-window animation ran at 22
 		// fps with it and 50 fps without, at a few percent of one core
 		args = append(args, "--opengl=no")
+		if p, err := paths.Default(); err == nil {
+			if cfg, err := config.Load(p.ConfigFile()); err == nil {
+				if err := qemu.SyncExeHostGPU(client, cfg.EffectiveHostGPU()); err != nil {
+					fmt.Fprintf(os.Stderr, "pvm: set host GPU preference for %s: %v\n", client, err)
+				}
+			}
+		}
 	}
 	c := exec.Command(client, args...)
 	env := xpraClientEnv(runtime.GOOS, att.Scale, att.Drop)
@@ -1379,7 +1397,7 @@ func offerVirgl(p *paths.Paths, vm string, next, ok bool) int {
 		fmt.Printf("%s gets the virgl GPU at its next start; until then those apps draw in software\n", vm)
 		return 0
 	case !ok:
-		fmt.Printf("%s's qemu build has no virgl GPU, so those apps draw in software; a build with one is in pvm qemu ls (VIRGL)\n", vm)
+		fmt.Printf("%s cannot use the virgl GPU with its current QEMU build or image (needs a VIRGL build and Ubuntu 26.04 / Debian 13 with TigerVNC 1.14+), so those apps draw in software\n", vm)
 		return 0
 	case !stdinIsTTY():
 		fmt.Printf("%s has no virgl GPU, so those apps draw in software; give it one from its next start with `pvm qemu use --vm %s --virgl`\n", vm, vm)

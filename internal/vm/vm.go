@@ -62,6 +62,9 @@ type Spec struct {
 	// while it ran (pvm qemu use --vm --virgl, or pvm Desktop when an
 	// app setting needs it), as a GPU can only be added to a stopped VM.
 	VirglNext bool `json:"virgl_next,omitempty"`
+	// VirglOffNext turns off the virgl GPU at the VM's next cold start
+	// when --no-virgl was requested while the VM ran.
+	VirglOffNext bool `json:"virgl_off_next,omitempty"`
 
 	// cluster membership (user VMs)
 	ClusterID int    `json:"cluster_id,omitempty"`

@@ -109,7 +109,8 @@ type VMConfig struct {
 	// Virgl turns the GPU into virtio-vga-gl, which renders the guest's
 	// OpenGL on the host's GPU through virglrenderer and egl-headless.
 	Virgl   bool
-	Balloon bool // virtio-balloon with free-page-reporting and deflate-on-oom
+	Balloon bool   // virtio-balloon with free-page-reporting and deflate-on-oom
+	HostGPU string // Windows DirectX GPU preference: igpu | dgpu | system; empty leaves registry untouched
 }
 
 func validateUnixSocketPath(name, path string) error {

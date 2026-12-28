@@ -413,16 +413,16 @@ func TestAppConfigRoutes(t *testing.T) {
 		}
 		return strings.TrimSpace(rr.Body.String())
 	}
-	if got, want := call("GET", ""), `{"audio":"out","audio_silence":"skip","clipboard":"off","drop":false,"gpu":"off","keyring":"off","motion":"default","motion_mode":"system","notifications":false,"passkeys":"off","render_cpus":2,"scale":1,"virgl":false,"virgl_next":false}`; got != want {
+	if got, want := call("GET", ""), `{"audio":"out","audio_silence":"skip","clipboard":"off","drop":false,"gpu":"off","keyring":"off","motion":"default","motion_mode":"system","notifications":false,"passkeys":"off","render_cpus":2,"running_apps":0,"scale":1,"virgl":false,"virgl_next":false,"virgl_off_next":false}`; got != want {
 		t.Errorf("a vm without app state: %s, want %s", got, want)
 	}
 	// PUT also says whether a client, or pvm desktop's, is attached, to
 	// attach it again; with none, a new scale moves no window
 	set := call("PUT", `{"clipboard":"both","drop":true,"notifications":true,"audio":"off","audio_silence":"send","render_cpus":0,"scale":1.25,"keyring":"host","passkeys":"host","gpu":"gl"}`)
-	if got := call("GET", ""); set != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"scale":1.25,"virgl":false,"virgl_next":false}` || got != `{"audio":"off","audio_silence":"send","clipboard":"both","drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"scale":1.25,"virgl":false,"virgl_next":false}` {
+	if got := call("GET", ""); set != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"running_apps":0,"scale":1.25,"virgl":false,"virgl_next":false,"virgl_off_next":false}` || got != `{"audio":"off","audio_silence":"send","clipboard":"both","drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":0,"running_apps":0,"scale":1.25,"virgl":false,"virgl_next":false,"virgl_off_next":false}` {
 		t.Errorf("after the change: GET %s, PUT answered %s", got, set)
 	}
-	if got := call("PUT", `{"render_cpus":4}`); got != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":4,"scale":1.25,"virgl":false,"virgl_next":false}` {
+	if got := call("PUT", `{"render_cpus":4}`); got != `{"attached":false,"audio":"off","audio_silence":"send","clipboard":"both","desktop_attached":false,"drop":true,"gpu":"gl","keyring":"host","motion":"default","motion_mode":"system","notifications":true,"passkeys":"host","render_cpus":4,"running_apps":0,"scale":1.25,"virgl":false,"virgl_next":false,"virgl_off_next":false}` {
 		t.Errorf("render cpus 4: %s", got)
 	}
 	if got := call("PUT", `{"motion":"reduce"}`); !strings.Contains(got, `"motion":"reduce","motion_mode":"reduce"`) {
@@ -662,8 +662,8 @@ func TestXpraXServer(t *testing.T) {
 	}
 }
 
-// The GPU script refuses a TigerVNC without -rendernode and names the
-// next step; a newer one goes on to the render node.
+// The GPU script falls back to Xvfb with VIRGL_NO_RENDERNODE when
+// TigerVNC lacks -rendernode; a newer one goes on to the render node.
 func TestAppGPUScriptTigerVNCVersion(t *testing.T) {
 	sh, err := exec.LookPath("sh")
 	if err != nil {
@@ -674,10 +674,11 @@ func TestAppGPUScriptTigerVNCVersion(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, help, version, want string
+		wantErr                   bool
 	}{
-		{"1.13", "-rfbport port   TCP port for RFB protocol", "1.13.1+dfsg-2build2", "needs TigerVNC 1.14 or newer in the vm, for DRI3; it has 1.13.1 "},
-		{"no dpkg", "-rfbport port   TCP port for RFB protocol", "", "it has another "},
-		{"1.15", "-rendernode PATH       DRM render node to use for DRI3", "1.15.0+dfsg-2build1", "has no render node"},
+		{"1.13", "-rfbport port   TCP port for RFB protocol", "1.13.1+dfsg-2build2", "needs TigerVNC 1.14 or newer in the vm, for DRI3; it has 1.13.1 ", false},
+		{"no dpkg", "-rfbport port   TCP port for RFB protocol", "", "it has another ", false},
+		{"1.15", "-rendernode PATH       DRM render node to use for DRI3", "1.15.0+dfsg-2build1", "has no render node", true},
 	} {
 		bin := t.TempDir()
 		writeScript(t, filepath.Join(bin, "Xtigervnc"), `echo "use: X [:<display>] [option]" >&2; echo "`+tc.help+`" >&2`)
@@ -690,14 +691,19 @@ func TestAppGPUScriptTigerVNCVersion(t *testing.T) {
 		c := exec.Command(sh, "-c", appGPUScript("dev1"))
 		c.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin")
 		out, err := c.CombinedOutput()
-		if err == nil {
-			t.Fatalf("%s: script passed without a render node", tc.name)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%s: err = %v, wantErr %v (out=%q)", tc.name, err, tc.wantErr, out)
 		}
 		if !strings.Contains(string(out), tc.want) {
 			t.Errorf("%s: output %q lacks %q", tc.name, out, tc.want)
 		}
-		if strings.Contains(tc.want, "it has") && !strings.Contains(string(out), "pvm qemu use --vm dev1 --no-virgl") {
-			t.Errorf("%s: output %q names no next step", tc.name, out)
+		if !tc.wantErr {
+			if !hasLine(string(out), appGPUNoRenderNode) {
+				t.Errorf("%s: output %q lacks %s", tc.name, out, appGPUNoRenderNode)
+			}
+			if !strings.Contains(string(out), "pvm qemu use --vm dev1 --no-virgl") {
+				t.Errorf("%s: output %q names no next step", tc.name, out)
+			}
 		}
 	}
 }

@@ -140,6 +140,11 @@ func (in *Instance) startWithAccel(accel Accel) error {
 	}
 	defer logFile.Close()
 
+	if cfg.HostGPU != "" {
+		if err := SyncExeHostGPU(in.Toolchain.System, cfg.HostGPU); err != nil {
+			log.Printf("qemu: set host GPU preference (%s) for %s: %v", cfg.HostGPU, in.Toolchain.System, err)
+		}
+	}
 	cmd := exec.Command(in.Toolchain.System, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

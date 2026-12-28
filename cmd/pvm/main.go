@@ -39,6 +39,7 @@ vm:
   autostart     vms that start when the daemon starts at login: pvm autostart [<vm> on|off]
   power         schedule vms by load (windows): pvm power [auto|off]; idle vms run in eco on efficiency
                 cores, busy ones in perf on performance cores (POWER in pvm ls)
+  host-gpu      host GPU preference for qemu and xpra (windows): pvm host-gpu [igpu|dgpu|system] (default: igpu)
   doctor        diagnose local state consistency and permissions (read-only, redacted)
   audit         read-only health audit: pvm audit [dev1] | pvm audit dev1 --privacy (vm, route, tcp/udp/icmp probes, dns, ipv6, timezone, locale)
   diag          export a redacted diagnostic zip: pvm diag [output.zip] [--offline]
@@ -267,6 +268,8 @@ func main() {
 		code = cli.CmdAutostart(args)
 	case "power":
 		code = cli.CmdPower(args)
+	case "host-gpu":
+		code = cli.CmdHostGPU(args)
 	case "default", "default-vm":
 		code = cli.CmdDefault(args)
 	case "doctor":

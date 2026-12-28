@@ -390,18 +390,25 @@ func appInstallScript(late bool) string {
 	return script + " && { [ \"$(systemctl is-enabled xpra-server.socket 2>/dev/null)\" = masked ] || ! systemctl cat xpra-server.socket >/dev/null 2>&1 || sudo -n sh -c " + shellQuote(image.XpraMaskScript) + "; }"
 }
 
+// appGPUNoRenderNode is printed by appGPUScript when TigerVNC lacks
+// -rendernode (older than 1.14), so the server falls back to Xvfb in
+// software instead of failing every app launch.
+const appGPUNoRenderNode = "VIRGL_NO_RENDERNODE"
+
 // appGPUScript readies a VM with a virgl GPU for an Xpra server on
 // Xtigervnc, whose DRI3 lets every X client, snaps included, render
-// OpenGL on the GPU: it installs TigerVNC unless it is there, refuses a
-// TigerVNC without -rendernode (before 1.14), and gives the VM user the
-// render node. It runs as the VM user at every server start.
+// OpenGL on the GPU: it installs TigerVNC unless it is there, falls back
+// to Xvfb with appGPUNoRenderNode when TigerVNC lacks -rendernode (before
+// 1.14), and gives the VM user the render node. It runs as the VM user
+// at every server start.
 func appGPUScript(name string) string {
 	return aptInstallMissing("Xtigervnc", "tigervnc-standalone-server") + `
 # TigerVNC 1.15 prints no version, so the option itself is looked for
 if ! Xtigervnc -help 2>&1 | grep -q -- '-rendernode '; then
   v=$(dpkg-query -W -f='${Version}' tigervnc-standalone-server 2>/dev/null | sed 's/[+~-].*//')
-  echo "the virgl GPU needs TigerVNC 1.14 or newer in the vm, for DRI3; it has ${v:-another} (Ubuntu 26.04 and Debian 13 have it); create the vm from a newer image, or turn the GPU off: pvm qemu use --vm ` + name + ` --no-virgl" >&2
-  exit 1
+  echo "` + appGPUNoRenderNode + `"
+  echo "the virgl GPU needs TigerVNC 1.14 or newer in the vm, for DRI3; it has ${v:-another} (Ubuntu 26.04 and Debian 13 have it); apps run on Xvfb in software (turn off the unused virgl GPU with: pvm qemu use --vm ` + name + ` --no-virgl)"
+  exit 0
 fi
 ` + appRenderNodeScript
 }
@@ -1042,19 +1049,27 @@ func (s *Server) appVM(w http.ResponseWriter, name string) (*vm.Spec, bool) {
 	return spec, true
 }
 
-// ensureAppServer installs and starts the VM's Xpra server.
-func (s *Server) ensureAppServer(ctx context.Context, spec *vm.Spec, st *appState) error {
+// ensureAppServer installs and starts the VM's Xpra server. virglX reports
+// whether the X server runs on Xtigervnc with DRI3 (false when the VM has
+// no virgl GPU or its TigerVNC lacks -rendernode).
+func (s *Server) ensureAppServer(ctx context.Context, spec *vm.Spec, st *appState) (virglX bool, fallbackNote string, err error) {
 	if out, err := s.guestRunCtx(ctx, spec, appInstallScript(false)); err != nil {
-		return fmt.Errorf("install xpra in %s: %v%s", spec.Name, err, indentOutput(out))
+		return false, "", fmt.Errorf("install xpra in %s: %v%s", spec.Name, err, indentOutput(out))
 	}
+	virglX = spec.Virgl
 	if spec.Virgl {
-		if out, err := s.guestRunCtx(ctx, spec, appGPUScript(spec.Name)); err != nil {
-			return fmt.Errorf("set up the virgl GPU in %s: %v%s", spec.Name, err, indentOutput(out))
+		out, err := s.guestRunCtx(ctx, spec, appGPUScript(spec.Name))
+		if err != nil {
+			return false, "", fmt.Errorf("set up the virgl GPU in %s: %v%s", spec.Name, err, indentOutput(out))
+		}
+		if hasLine(out, appGPUNoRenderNode) {
+			virglX = false
+			fallbackNote = fmt.Sprintf("%s draws in software on Xvfb because its TigerVNC is older than 1.14 (turn off the unused virgl GPU with `pvm qemu use --vm %s --no-virgl`)", spec.Name, spec.Name)
 		}
 	}
 	_, secret, err := s.appSecret(spec.Name)
 	if err != nil {
-		return err
+		return false, "", err
 	}
 	keyring, keyringPassword := st.Keyring, ""
 	if keyring == "" {
@@ -1062,15 +1077,15 @@ func (s *Server) ensureAppServer(ctx context.Context, spec *vm.Spec, st *appStat
 	}
 	if keyring != "off" {
 		if _, keyringPassword, err = s.appKeyringSecret(spec.Name); err != nil {
-			return err
+			return false, "", err
 		}
 	}
-	out, err := s.guestRunInputCtx(ctx, spec, appServerScript(st.audioSilence(), keyring, spec.Virgl), appServerInput(secret, keyringPassword))
+	out, err := s.guestRunInputCtx(ctx, spec, appServerScript(st.audioSilence(), keyring, virglX), appServerInput(secret, keyringPassword))
 	if err != nil {
-		return fmt.Errorf("start xpra server in %s: %v%s", spec.Name, err, indentOutput(out))
+		return false, "", fmt.Errorf("start xpra server in %s: %v%s", spec.Name, err, indentOutput(out))
 	}
 	s.syncPasskeyBridge(spec)
-	return nil
+	return virglX, fallbackNote, nil
 }
 
 // ensureAppForward starts the host listener for the VM's Xpra server.
@@ -1210,7 +1225,8 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 		kind = "url"
 	}
 	rec := appRecord{ID: id, Kind: kind, Argv: req.Argv, URL: req.URL, Kiosk: req.Kiosk, Created: time.Now().UTC()}
-	if err := s.ensureAppServer(ctx, spec, st); err != nil {
+	virglX, fallbackNote, err := s.ensureAppServer(ctx, spec, st)
+	if err != nil {
 		writeErr(w, 500, err)
 		return
 	}
@@ -1232,7 +1248,7 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 		hs = hostdpi.DisplayScale()
 	}
 	guestScale, guestDPI := hostdpi.GuestScale(hs, st.scale())
-	out, err := s.guestRunCtx(ctx, spec, appLaunchScriptScaled(&rec, req.Cwd, req.CwdRoot, st.renderCPUs(), st.gpu(), spec.Virgl, s.reducedMotion(spec, st), guestScale, guestDPI))
+	out, err := s.guestRunCtx(ctx, spec, appLaunchScriptScaled(&rec, req.Cwd, req.CwdRoot, st.renderCPUs(), st.gpu(), virglX, s.reducedMotion(spec, st), guestScale, guestDPI))
 	if err != nil {
 		rollback()
 		if hasLine(out, appCwdMissing) {
@@ -1295,7 +1311,12 @@ func (s *Server) handleAppStart(w http.ResponseWriter, r *http.Request) {
 	if hasLine(out, appCwdFallback) {
 		note = fmt.Sprintf("%s is not in the vm; starting in %s", req.Cwd, req.CwdRoot)
 	}
-	if hasLine(out, appGPUSoftware) {
+	if fallbackNote != "" {
+		if note != "" {
+			note += "; "
+		}
+		note += fallbackNote
+	} else if hasLine(out, appGPUSoftware) {
 		gpuNote := fmt.Sprintf("%s draws in software: %s has no virgl GPU", rec.Argv[0], spec.Name)
 		if spec.VirglNext {
 			gpuNote += " until its next start"
@@ -1548,7 +1569,7 @@ func (s *Server) handleAppAttach(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	if err := s.ensureAppServer(ctx, spec, st); err != nil {
+	if _, _, err := s.ensureAppServer(ctx, spec, st); err != nil {
 		writeErr(w, 500, err)
 		return
 	}
@@ -1734,6 +1755,7 @@ func (s *Server) applyAppConfig(ctx context.Context, name string, req appConfigU
 	for k, v := range s.virglView(spec) {
 		out[k] = v
 	}
+	out["running_apps"] = s.recordedRunningApps(spec, st)
 	// the CLI attaches a connected client again, which takes the new
 	// settings; before that, the windows are sized for the new scale
 	attached := s.appAttached(name)
@@ -1772,6 +1794,7 @@ func (s *Server) handleAppConfigGet(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.virglView(spec) {
 		out[k] = v
 	}
+	out["running_apps"] = s.recordedRunningApps(spec, st)
 	writeJSON(w, 200, out)
 }
 
@@ -1938,15 +1961,25 @@ func (lw *lineWriterT) Close() error {
 	return nil
 }
 
-// virglView is what --gpu gl needs: whether the VM has the virgl GPU or
-// gets it at its next start, and whether its build has one (left out
-// when the build cannot be resolved).
+// virglView is what --gpu gl needs: whether the VM has the virgl GPU,
+// gets or drops it at its next start, and whether its build and image
+// support one (left out when the build cannot be resolved).
 func (s *Server) virglView(spec *vm.Spec) map[string]any {
-	out := map[string]any{"virgl": spec.Virgl, "virgl_next": spec.VirglNext}
+	out := map[string]any{"virgl": spec.Virgl, "virgl_next": spec.VirglNext, "virgl_off_next": spec.VirglOffNext}
 	if tc, _, err := s.qemuFor(spec); err == nil {
-		out["virgl_ok"] = checkVirglRequest(true, tc) == nil
+		out["virgl_ok"] = checkVirglRequest(true, tc) == nil && image.SupportsVirgl(spec.Image)
 	}
 	return out
+}
+
+func (s *Server) recordedRunningApps(spec *vm.Spec, st *appState) int {
+	if spec == nil || len(st.Apps) == 0 {
+		return 0
+	}
+	if rst, err := s.instance(spec).Running(); err != nil || rst == nil {
+		return 0
+	}
+	return len(st.Apps)
 }
 
 // appSnapUnconnected marks a content plug of the app's snap that is not

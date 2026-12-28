@@ -296,6 +296,9 @@ func (s *Server) validateCreatePipeline(req *CreatePipelineRequest, isResume boo
 	if err := checkVirglRequest(req.Virgl, tc); err != nil {
 		return 409, classifyError(409, err)
 	}
+	if err := checkVirglImage(req.Virgl, req.Image); err != nil {
+		return 409, classifyError(409, err)
+	}
 	if req.Exit != "" && req.Exit != exit.RouteDefault {
 		if err := s.checkRouteTarget(req.Exit); err != nil {
 			return 400, classifyError(400, err)

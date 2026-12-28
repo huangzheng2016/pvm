@@ -140,10 +140,16 @@ func (s *Server) handleDesktopXpra(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, fmt.Errorf("install xpra in %s: %v%s", spec.Name, err, indentOutput(out)))
 		return
 	}
+	virglX := spec.Virgl
 	if spec.Virgl {
-		if out, err := s.guestRunCtx(ctx, spec, appGPUScript(spec.Name)); err != nil {
+		out, err := s.guestRunCtx(ctx, spec, appGPUScript(spec.Name))
+		if err != nil {
 			writeErr(w, 500, fmt.Errorf("set up the virgl GPU in %s: %v%s", spec.Name, err, indentOutput(out)))
 			return
+		}
+		if hasLine(out, appGPUNoRenderNode) {
+			virglX = false
+			log.Printf("desktop %s: TigerVNC is older than 1.14; using Xvfb in software", spec.Name)
 		}
 	}
 	if out, err := s.guestRunCtx(ctx, spec, desktopDisableLockScript); err != nil {
@@ -159,7 +165,7 @@ func (s *Server) handleDesktopXpra(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
-	if out, err := s.guestRunInputCtx(ctx, spec, desktopXpraScript(size, st.audioSilence(), spec.Virgl), secret+"\n"+xpraStartPy); err != nil {
+	if out, err := s.guestRunInputCtx(ctx, spec, desktopXpraScript(size, st.audioSilence(), virglX), secret+"\n"+xpraStartPy); err != nil {
 		writeErr(w, 500, fmt.Errorf("start xpra desktop server in %s: %v%s", spec.Name, err, indentOutput(out)))
 		return
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/huangzheng2016/pvm/internal/config"
 	"github.com/huangzheng2016/pvm/internal/fsutil"
+	"github.com/huangzheng2016/pvm/internal/image"
 	"github.com/huangzheng2016/pvm/internal/native"
 	"github.com/huangzheng2016/pvm/internal/qemu"
 	"github.com/huangzheng2016/pvm/internal/vm"
@@ -133,6 +134,15 @@ func checkVirglRequest(want bool, tc *qemu.Toolchain) error {
 		label = tc.Build.Label()
 	}
 	return fmt.Errorf("%s has no virgl GPU validated by this pvm; use a build that has one (pvm qemu ls), or turn virgl off: pvm qemu use --vm <vm> --no-virgl", label)
+}
+
+// checkVirglImage refuses enabling virgl on an image whose TigerVNC is
+// older than 1.14 and lacks DRI3 -rendernode support.
+func checkVirglImage(want bool, imageSpec string) error {
+	if !want || imageSpec == "" || image.SupportsVirgl(imageSpec) {
+		return nil
+	}
+	return fmt.Errorf("image %s does not support the virgl GPU (its TigerVNC is older than 1.14 and lacks DRI3 -rendernode; Ubuntu 26.04 and Debian 13 have it); omit --virgl or create the VM from ubuntu:26.04 or debian:13", imageSpec)
 }
 
 // qemuProblem is why VMs cannot start now, or "".

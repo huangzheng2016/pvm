@@ -169,7 +169,7 @@ CPU 配置：
 
 virgl GPU：
 
-- 只有在你启用它（`--virgl`），并且所用构建既在 `pvmqemu.json` 中声明带有 virgl、又经探测确有该设备时，虚拟机才有 virgl GPU；否则虚拟机不会启动，pvm 绝不会在缺少所要求 GPU 的情况下启动它。
+- 只有在你启用它（`--virgl`），并且所用构建既在 `pvmqemu.json` 中声明带有 virgl、又经探测确有该设备时，虚拟机才有 virgl GPU；否则虚拟机不会启动，pvm 绝不会在缺少所要求 GPU 的情况下启动它。新建或新启用还要求镜像具备 TigerVNC 1.14+（Ubuntu 26.04、Debian 13）；若旧镜像已开启 `virgl`，`pvm app` 和 `pvm desktop` 会自动回退到 `Xvfb` 软件绘制。在 Windows 上，QEMU 与 Xpra 默认通过 `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` 偏好核显（`pvm host-gpu [igpu|dgpu|system]`）。
 - 启用后，客户机把 OpenGL 命令流发给 QEMU 进程内的 virglrenderer，后者通过 ANGLE（Direct3D 11）和宿主机显卡驱动在宿主机 GPU 上执行。这是客户机可以触及的一大片攻击面：virglrenderer、ANGLE 或驱动中的漏洞可能让客户机使 QEMU 崩溃、读取 QEMU 进程的内存，或经由驱动影响宿主机。不带它的虚拟机没有这些风险；只对你愿意如此信任其中软件的虚拟机启用。
 - pvm-qemu 从固定的发布归档构建 virglrenderer，所加补丁随发布公开，尚未进入上游。
 - 此时虚拟机里的 Xpra 服务端运行在发行版 TigerVNC 软件包提供的 Xtigervnc 上，由它打开 render 节点使用 DRI3。Xvnc 需要一个 RFB 监听端：pvm 给它的是用户私有运行时目录里权限为 0600 的 Unix 套接字，不开 TCP 端口，除套接字权限外没有认证，并关闭来自 RFB 客户端的键盘、指针、剪贴板和改分辨率请求；唯一的客户端是 Xpra 服务端自己挂上的一个，它不读取任何画面。pvm 通过 ACL 让虚拟机用户访问 render 节点。

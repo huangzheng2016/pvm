@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"sort"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/huangzheng2016/pvm/internal/config"
@@ -128,6 +130,86 @@ func CmdPower(args []string) int {
 		fmt.Println("the daemon applies it within a few seconds")
 	}
 	return 0
+}
+
+// CmdHostGPU shows or sets the Windows DirectX GPU preference for QEMU and
+// Xpra: pvm host-gpu [igpu|dgpu|system].
+func CmdHostGPU(args []string) int {
+	if len(args) > 1 || (len(args) == 1 && args[0] != qemu.HostGPUIGPU && args[0] != qemu.HostGPUDGPU && args[0] != qemu.HostGPUSystem) {
+		return fatalf("usage: pvm host-gpu [igpu|dgpu|system]")
+	}
+	p, err := mustPaths()
+	if err != nil {
+		return fatalf("%v", err)
+	}
+	if len(args) == 1 {
+		if !qemu.HostGPUSupported() {
+			fmt.Println("host-gpu: only native Windows sets DirectX GPU preferences (config.yaml unchanged)")
+			return 0
+		}
+		mode := args[0]
+		if err := config.SetHostGPU(p.ConfigFile(), mode); err != nil {
+			return fatalf("%v", err)
+		}
+		syncHostGPUBinaries(p, mode)
+	}
+	cfg, err := config.Load(p.ConfigFile())
+	if err != nil {
+		return fatalf("%v", err)
+	}
+	mode := cfg.EffectiveHostGPU()
+	switch {
+	case !qemu.HostGPUSupported():
+		fmt.Printf("host-gpu: %s; this host does not set DirectX GPU preferences (only Windows does)\n", mode)
+	case mode == qemu.HostGPUIGPU:
+		fmt.Println("host-gpu: igpu; qemu and xpra prefer the power-saving GPU (integrated GPU) on Windows")
+	case mode == qemu.HostGPUDGPU:
+		fmt.Println("host-gpu: dgpu; qemu and xpra prefer the high-performance GPU (discrete GPU) on Windows")
+	default:
+		fmt.Println("host-gpu: system; qemu and xpra leave GPU selection to Windows")
+	}
+	if len(args) == 1 && qemu.HostGPUSupported() {
+		if vms := runningVirglVMs(p); len(vms) > 0 {
+			fmt.Printf("running with virgl (stop and start to use the new host GPU): %s\n", strings.Join(vms, ", "))
+		}
+	}
+	return 0
+}
+
+func syncHostGPUBinaries(p *paths.Paths, mode string) {
+	if st, err := qemu.LoadState(p); err == nil {
+		for _, b := range st.Builds {
+			if b.System != "" {
+				if err := qemu.SyncExeHostGPU(b.System, mode); err != nil {
+					fmt.Fprintf(os.Stderr, "pvm: set host GPU preference for %s: %v\n", b.System, err)
+				}
+			}
+		}
+	}
+	if client, err := locateXpraClient(); err == nil {
+		if err := qemu.SyncExeHostGPU(client, mode); err != nil {
+			fmt.Fprintf(os.Stderr, "pvm: set host GPU preference for %s: %v\n", client, err)
+		}
+	}
+}
+
+func runningVirglVMs(p *paths.Paths) []string {
+	c := daemon.NewClient(p)
+	if !c.Healthy() {
+		return nil
+	}
+	var infos []vmInfoView
+	if err := c.Get("/v1/vms", &infos); err != nil {
+		return nil
+	}
+	var out []string
+	for _, in := range infos {
+		if in.Running && in.Spec.Virgl {
+			out = append(out, in.Spec.Name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func powerSetting(cfg *config.Config) string {

@@ -170,9 +170,49 @@ func TestApplyVirglNext(t *testing.T) {
 		t.Fatalf("saved spec: %+v, %v", saved, err)
 	}
 	// a build without virgl refuses the start, naming the way out
-	spec.Virgl, spec.VirglNext = false, true
+	spec.Virgl, spec.VirglNext, spec.VirglOffNext = false, true, false
 	s.TC.Caps.Virgl = false
 	if err := s.applyVirglNext(spec); err == nil || !strings.Contains(err.Error(), "--no-virgl") {
 		t.Fatalf("build without virgl: %v", err)
+	}
+	// turning virgl off at the next cold start waits for a snapshot and clears virgl
+	spec.Virgl, spec.VirglNext, spec.VirglOffNext = true, false, true
+	if err := spec.Save(s.P); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snap, []byte(`{"name":"dev1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.applyVirglNext(spec); err != nil || !spec.Virgl || !spec.VirglOffNext {
+		t.Fatalf("off with snapshot: virgl %v, off_next %v, %v", spec.Virgl, spec.VirglOffNext, err)
+	}
+	if err := os.Remove(snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.applyVirglNext(spec); err != nil || spec.Virgl || spec.VirglOffNext {
+		t.Fatalf("off cold start: virgl %v, off_next %v, %v", spec.Virgl, spec.VirglOffNext, err)
+	}
+	if saved, err := vm.Load(s.P, spec.Name); err != nil || saved.Virgl || saved.VirglOffNext {
+		t.Fatalf("saved off spec: %+v, %v", saved, err)
+	}
+}
+
+func TestVMQEMUVirglImageValidation(t *testing.T) {
+	s, spec := newPinTestServer(t, qemu.AccelWHPX, map[string]bool{qemu.DeclareVirgl: true})
+	s.TC.Caps.Virgl = true
+	spec.Image = "ubuntu:24.04"
+	if err := spec.Save(s.P); err != nil {
+		t.Fatal(err)
+	}
+	if rr := postVMQEMU(s, `{"virgl":true}`); rr.Code != 409 || !strings.Contains(rr.Body.String(), "TigerVNC") {
+		t.Fatalf("ubuntu:24.04 --virgl = %d %s", rr.Code, rr.Body.String())
+	}
+	// An existing ubuntu:24.04 VM with virgl on must still be allowed to turn it off.
+	spec.Virgl = true
+	if err := spec.Save(s.P); err != nil {
+		t.Fatal(err)
+	}
+	if rr := postVMQEMU(s, `{"virgl":false}`); rr.Code != 200 || !strings.Contains(rr.Body.String(), `"virgl":false`) {
+		t.Fatalf("ubuntu:24.04 --no-virgl = %d %s", rr.Code, rr.Body.String())
 	}
 }

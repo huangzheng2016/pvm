@@ -29,6 +29,7 @@ func CloneSpec(src *Spec, newName, ip, mac string) *Spec {
 	// a clone starts at login only when asked for itself
 	dst.Autostart = false
 	dst.VirglNext = false
+	dst.VirglOffNext = false
 	dst.UUID = ""
 	dst.SMBIOSSerials = nil
 	_ = dst.EnsureHardwareIdentity()
