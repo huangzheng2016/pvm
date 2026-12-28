@@ -324,7 +324,10 @@ func (a *Agent) Run() error {
 			} else {
 				a.syncExits(&c)
 				mihomoChanged := a.exits.probeMihomo()
-				policyChanged := a.exits.checkExitPolicies(&c)
+				policyChanged := a.exits.checkExitPolicies(&c, a.stop, func() bool {
+					cur, rerr := os.ReadFile(a.configPath)
+					return rerr == nil && string(cur) != string(lastCfg)
+				})
 				groupChanged := a.exits.ReconcileGroups(time.Now())
 				if groupChanged {
 					a.syncExits(&c)

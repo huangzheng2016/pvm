@@ -138,7 +138,7 @@ func (s *Server) handleExitGroupSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
-	if cl := s.Clusters.Get(cluster.DefaultClusterID); cl != nil && s.clusterReferencesTarget(cl, name) {
+	if cl := s.Clusters.Get(cluster.DefaultClusterID); cl != nil && s.clusterReferencesTarget(cl, name) && s.shouldPushClusterConfig(cluster.DefaultClusterID) {
 		if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
 			writeErr(w, 500, rollbackRoute("exit group", err, func() error {
 				if errors.Is(prevErr, os.ErrNotExist) {
@@ -293,14 +293,16 @@ func (s *Server) handleRouteGroupSet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err)
 		return
 	}
-	if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
-		writeErr(w, 500, rollbackRoute("rule group", err, func() error {
-			if !existed {
-				return s.Clusters.RemoveRuleGroup(cluster.DefaultClusterID, name)
-			}
-			return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, name, prevRules)
-		}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
-		return
+	if s.shouldPushClusterConfig(cluster.DefaultClusterID) {
+		if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
+			writeErr(w, 500, rollbackRoute("rule group", err, func() error {
+				if !existed {
+					return s.Clusters.RemoveRuleGroup(cluster.DefaultClusterID, name)
+				}
+				return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, name, prevRules)
+			}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
+			return
+		}
 	}
 	writeJSON(w, 200, map[string]any{"name": name, "rules": compiled})
 }
@@ -331,11 +333,13 @@ func (s *Server) handleRouteGroupRemove(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 404, err)
 		return
 	}
-	if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
-		writeErr(w, 500, rollbackRoute("rule group removal", err, func() error {
-			return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, name, prevRules)
-		}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
-		return
+	if s.shouldPushClusterConfig(cluster.DefaultClusterID) {
+		if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
+			writeErr(w, 500, rollbackRoute("rule group removal", err, func() error {
+				return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, name, prevRules)
+			}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
+			return
+		}
 	}
 	writeJSON(w, 200, map[string]any{"removed": name})
 }
@@ -376,11 +380,13 @@ func (s *Server) handleRouteGroupAddRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err)
 		return
 	}
-	if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
-		writeErr(w, 500, rollbackRoute("rule group add", err, func() error {
-			return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, group, prevRules)
-		}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
-		return
+	if s.shouldPushClusterConfig(cluster.DefaultClusterID) {
+		if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
+			writeErr(w, 500, rollbackRoute("rule group add", err, func() error {
+				return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, group, prevRules)
+			}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
+			return
+		}
 	}
 	writeJSON(w, 201, map[string]any{"group": group, "index": idx, "rule": rule})
 }
@@ -411,11 +417,13 @@ func (s *Server) handleRouteGroupMoveRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 400, err)
 		return
 	}
-	if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
-		writeErr(w, 500, rollbackRoute("rule group move", err, func() error {
-			return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, group, prevRules)
-		}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
-		return
+	if s.shouldPushClusterConfig(cluster.DefaultClusterID) {
+		if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
+			writeErr(w, 500, rollbackRoute("rule group move", err, func() error {
+				return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, group, prevRules)
+			}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
+			return
+		}
 	}
 	writeJSON(w, 200, map[string]any{"group": group, "from": req.From, "to": req.To})
 }
@@ -443,11 +451,13 @@ func (s *Server) handleRouteGroupRemoveRule(w http.ResponseWriter, r *http.Reque
 		writeErr(w, 404, err)
 		return
 	}
-	if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
-		writeErr(w, 500, rollbackRoute("rule group remove", err, func() error {
-			return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, group, prevRules)
-		}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
-		return
+	if s.shouldPushClusterConfig(cluster.DefaultClusterID) {
+		if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
+			writeErr(w, 500, rollbackRoute("rule group remove", err, func() error {
+				return s.Clusters.SetRuleGroup(cluster.DefaultClusterID, group, prevRules)
+			}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
+			return
+		}
 	}
 	writeJSON(w, 200, map[string]any{"group": group, "removed": idx})
 }

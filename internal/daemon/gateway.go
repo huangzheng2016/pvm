@@ -553,6 +553,16 @@ func (s *Server) pushGatewayConfigOpts(ctx context.Context, clusterID int, wait 
 	if err != nil {
 		return "", err
 	}
+	if s.isGatewayRunning(clusterID) {
+		s.powerHold(gwSpec.Name, 30*time.Second, reasonExec)
+		if wait && s.applyWait == nil && !s.isGatewayAgentReady(clusterID) {
+			if _, berr := s.gatewayAgentBinary(); berr == nil {
+				if err := s.deployGatewayAgentCtx(ctx, cl); err != nil {
+					return "", fmt.Errorf("deploy gateway agent: %w", err)
+				}
+			}
+		}
+	}
 	var sum string
 	err = s.renderGatewayConfigLocked(ctx, clusterID, func(cfg []byte) error {
 		digest := sha256.Sum256(cfg)

@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/huangzheng2016/pvm/internal/cluster"
 	"github.com/huangzheng2016/pvm/internal/exit"
+	"github.com/huangzheng2016/pvm/internal/paths"
 	"github.com/huangzheng2016/pvm/internal/vm"
 )
 
@@ -428,5 +430,51 @@ func TestRegionRetryable(t *testing.T) {
 		if got := regionRetryable(note); got != want {
 			t.Errorf("regionRetryable(%q) = %v, want %v", note, got, want)
 		}
+	}
+}
+
+func TestDefaultRouteWithoutRunningGatewaySavesExit(t *testing.T) {
+	home := t.TempDir()
+	p := paths.New(home)
+	if err := p.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := cluster.LoadStore(p.Clusters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exit.SaveEntry(filepath.Join(home, "exits"), &exit.Entry{
+		Name: "my-exit", Server: "vps.example.com:8443", Token: "YOUR_TOKEN", Transport: "udp",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(p, nil, nil, "", cs)
+
+	// 1. Before any gateway VM exists on disk.
+	rr := postRoute(srv, "/v1/routes/default", `{"via":"my-exit"}`)
+	if rr.Code != 200 {
+		t.Fatalf("default route without gateway VM = %d: %s", rr.Code, rr.Body.String())
+	}
+	if got := cs.Get(cluster.DefaultClusterID).DefaultExit; got != "my-exit" {
+		t.Fatalf("DefaultExit = %q, want my-exit", got)
+	}
+
+	// 2. With an existing stopped gateway VM on disk.
+	cl := cs.Get(cluster.DefaultClusterID)
+	gwSpec := &vm.Spec{Name: cl.Gateway, Role: "gateway", User: "pvmgw", SSHPort: 10022}
+	if err := os.MkdirAll(p.VMDir(gwSpec.Name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := gwSpec.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	srv.cacheSpec(gwSpec)
+
+	rr2 := postRoute(srv, "/v1/routes/default", `{"via":"direct"}`)
+	if rr2.Code != 200 {
+		t.Fatalf("default route with stopped gateway VM = %d: %s", rr2.Code, rr2.Body.String())
+	}
+	if got := cs.Get(cluster.DefaultClusterID).DefaultExit; got != "" {
+		t.Fatalf("DefaultExit = %q, want empty (direct)", got)
 	}
 }

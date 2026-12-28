@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -68,5 +70,118 @@ func TestExitGroupFailoverAnd60sFailback(t *testing.T) {
 	}
 	if mark := m.MarkForExit("us-pool"); mark != -1 {
 		t.Fatalf("all down MarkForExit = %d, want -1", mark)
+	}
+}
+
+func TestTeardownLiveWatchingTunnelDoesNotDeadlock(t *testing.T) {
+	stubIPRule(t)
+	origList := ipRuleList
+	ipRuleList = func() ([]ipRuleShowEntry, error) { return nil, nil }
+	t.Cleanup(func() { ipRuleList = origList })
+
+	m := newExitManager()
+	defZ := ExitDef{Provider: "warp", WGPrivateKey: "x", ServerPubKey: "y", TunnelIP: "10.0.0.2", Endpoint: "127.0.0.1:2408", MTU: 1280}
+	defA := ExitDef{Provider: "warp", WGPrivateKey: "x2", ServerPubKey: "y2", TunnelIP: "10.0.0.3", Endpoint: "127.0.0.1:2409", MTU: 1280}
+
+	startWatching := func(name string, def ExitDef, idx int) *exitTunnel {
+		tt := &exitTunnel{
+			name: name,
+			def:  def,
+			idx:  idx,
+			stop: make(chan struct{}),
+			done: make(chan struct{}),
+		}
+		m.setExitHealth(name, true, time.Now())
+		go func() {
+			defer close(tt.done)
+			_ = m.watch(tt)
+			m.cleanupDevice(tt)
+		}()
+		return tt
+	}
+
+	// Case 1: Adding an alphabetically earlier exit ("a-exit" before "z-exit")
+	// shifts "z-exit" from idx 0 to idx 1, triggering ensureLocked -> teardownLocked
+	// under m.mu while the watch goroutine runs cleanupDevice -> setExitHealth.
+	oldZ := startWatching("z-exit", defZ, 0)
+	m.tuns["z-exit"] = oldZ
+
+	doneDrift := make(chan struct{})
+	go func() {
+		defer close(doneDrift)
+		m.SyncWithGroups(
+			map[string]ExitDef{"a-exit": defA, "z-exit": defZ},
+			nil, nil,
+			map[string]string{"dev1": "a-exit"},
+			map[string]string{"dev1": "100.99.1.2"},
+			nil, nil, "100.99.1.0/24", "z-exit",
+		)
+	}()
+	select {
+	case <-doneDrift:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SyncWithGroups deadlocked while re-indexing a live watching tunnel")
+	}
+	// Clean up background runTunnel goroutines spawned by ensureLocked (which fail fast on dummy keys).
+	m.CloseAll()
+
+	// Case 2: Switching default exit away from a live watching tunnel tears it down
+	// via SyncWithGroups -> teardownLocked under m.mu.
+	liveOld := startWatching("old-exit", defZ, 0)
+	m.tuns["old-exit"] = liveOld
+
+	doneRemove := make(chan struct{})
+	go func() {
+		defer close(doneRemove)
+		m.SyncWithGroups(
+			nil, nil, nil,
+			nil, map[string]string{"dev1": "100.99.1.2"},
+			nil, nil, "100.99.1.0/24", "",
+		)
+	}()
+	select {
+	case <-doneRemove:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SyncWithGroups deadlocked while tearing down an unreferenced live watching tunnel")
+	}
+}
+
+func TestProbeCancelsImmediatelyOnTunnelStop(t *testing.T) {
+	stubIPRule(t)
+	origDial := exitProbeDial
+	dialStarted := make(chan struct{})
+	exitProbeDial = func(ctx context.Context, _, _ string, _ int) (net.Conn, error) {
+		close(dialStarted)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	t.Cleanup(func() { exitProbeDial = origDial })
+
+	m := newExitManager()
+	tt := &exitTunnel{
+		name:        "my-exit",
+		idx:         0,
+		serverTunIP: "10.100.0.1",
+		stop:        make(chan struct{}),
+		done:        make(chan struct{}),
+	}
+
+	probeDone := make(chan error, 1)
+	go func() {
+		probeDone <- m.probe(tt)
+	}()
+	<-dialStarted
+	start := time.Now()
+	close(tt.stop)
+	select {
+	case err := <-probeDone:
+		if err == nil {
+			t.Fatal("expected cancelled probe error")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("probe took %v to cancel after stop", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("probe did not cancel when tunnel stop closed")
 	}
 }

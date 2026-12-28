@@ -77,21 +77,43 @@ func (s *Server) handleDefaultRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	previous := s.Clusters.Get(cluster.DefaultClusterID)
+	prevDefault := ""
+	if previous != nil {
+		prevDefault = previous.DefaultExit
+	}
 	if err := s.Clusters.SetDefaultExit(cluster.DefaultClusterID, req.Via); err != nil {
 		writeErr(w, 500, err)
 		return
 	}
-	if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
-		writeErr(w, 500, rollbackRoute("default route", err, func() error {
-			return s.Clusters.SetDefaultExit(cluster.DefaultClusterID, previous.DefaultExit)
-		}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
-		return
+	pushed := false
+	if s.shouldPushClusterConfig(cluster.DefaultClusterID) {
+		if err := s.pushGatewayConfig(cluster.DefaultClusterID); err != nil {
+			writeErr(w, 500, rollbackRoute("default route", err, func() error {
+				return s.Clusters.SetDefaultExit(cluster.DefaultClusterID, prevDefault)
+			}, func() error { return s.pushGatewayConfig(cluster.DefaultClusterID) }))
+			return
+		}
+		pushed = true
 	}
 	via := req.Via
 	if via == "" {
 		via = "direct"
 	}
-	writeJSON(w, 200, map[string]any{"default_exit": via})
+	writeJSON(w, 200, map[string]any{"default_exit": via, "pushed": pushed})
+}
+
+func (s *Server) shouldPushClusterConfig(clusterID int) bool {
+	if s.isGatewayRunning(clusterID) {
+		return true
+	}
+	if s.syncForwards != nil {
+		if cl := s.Clusters.Get(clusterID); cl != nil {
+			if _, err := s.getSpec(cl.Gateway); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) isGatewayRunning(clusterID int) bool {

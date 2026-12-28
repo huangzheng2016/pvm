@@ -116,8 +116,8 @@ func (m *exitManager) probeMihomo() bool {
 		}
 		m.mu.Lock()
 		m.mihomoUp[name] = up
-		m.setExitHealthLocked(name, up, time.Now())
 		m.mu.Unlock()
+		m.setExitHealth(name, up, time.Now())
 	}
 	return changed
 }

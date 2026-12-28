@@ -189,6 +189,7 @@ type exitManager struct {
 	privateBypass map[string]bool // explicit private cidrs/ips allowed past blocked_direct4
 	mihomoPorts   map[string]int
 	mihomoUp      map[string]bool
+	healthMu      sync.Mutex
 	healthySince  map[string]time.Time
 	groups        map[string][]string
 	groupActive   map[string]string
@@ -273,7 +274,7 @@ func (m *exitManager) SyncWithGroups(exits map[string]ExitDef, exitGroups map[st
 	for name := range m.mihomoUp {
 		if wantMihomo[name] == 0 {
 			delete(m.mihomoUp, name)
-			m.setExitHealthLocked(name, false, time.Now())
+			m.setExitHealth(name, false, time.Now())
 		}
 	}
 	// tear down tunnels no longer referenced
@@ -753,8 +754,28 @@ func sameExitPeer(a, b ExitDef) bool {
 		a.DNS == b.DNS
 }
 
+func stopContext(stop <-chan struct{}, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if stop == nil {
+		return ctx, cancel
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		case <-done:
+		}
+	}()
+	return ctx, func() {
+		close(done)
+		cancel()
+	}
+}
+
 func (m *exitManager) teardownLocked(t *exitTunnel, revoke bool) {
-	m.setExitHealthLocked(t.name, false, time.Now())
+	m.setExitHealth(t.name, false, time.Now())
 	close(t.stop)
 	<-t.done
 	delete(m.tuns, t.name)
@@ -817,7 +838,7 @@ func (m *exitManager) upOnce(t *exitTunnel) error {
 			endpoint:     t.def.Endpoint,
 		}
 	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := stopContext(t.stop, 15*time.Second)
 		defer cancel()
 		if t.priv == "" {
 			priv, err := loadOrCreatePeerKey(exitPeerKeyDir, t.name)
@@ -983,7 +1004,9 @@ func (m *exitManager) probe(t *exitTunnel) error {
 	}
 	mark := fwMarkBase + t.idx
 	addr := net.JoinHostPort(t.serverTunIP, strconv.Itoa(exit.SpeedPort))
-	conn, err := exitProbeDial(context.Background(), "tcp4", addr, mark)
+	ctx, cancel := stopContext(t.stop, exitProbeTimeout)
+	defer cancel()
+	conn, err := exitProbeDial(ctx, "tcp4", addr, mark)
 	if err != nil {
 		return err
 	}
@@ -1008,7 +1031,9 @@ func (m *exitManager) probe(t *exitTunnel) error {
 func (m *exitManager) probeUDP(t *exitTunnel) error {
 	mark := fwMarkBase + t.idx
 	addr := net.JoinHostPort(t.serverTunIP, strconv.Itoa(exit.UDPProbePort))
-	conn, err := exitProbeDial(context.Background(), "udp4", addr, mark)
+	ctx, cancel := stopContext(t.stop, exitProbeTimeout)
+	defer cancel()
+	conn, err := exitProbeDial(ctx, "udp4", addr, mark)
 	if err != nil {
 		return err
 	}
@@ -1033,7 +1058,9 @@ func (m *exitManager) probeUDP(t *exitTunnel) error {
 }
 
 func (m *exitManager) probeICMP(t *exitTunnel) error {
-	conn, err := exitProbeDial(context.Background(), "ip4:icmp", t.serverTunIP, fwMarkBase+t.idx)
+	ctx, cancel := stopContext(t.stop, exitProbeTimeout)
+	defer cancel()
+	conn, err := exitProbeDial(ctx, "ip4:icmp", t.serverTunIP, fwMarkBase+t.idx)
 	if err != nil {
 		return err
 	}
@@ -1121,7 +1148,7 @@ var probeExitFunc = ProbeExit
 // checkExitPolicies samples exits that carry a drift baseline at most once
 // per minute. A violation fails the exit closed via MarkForExit and reports
 // changed=true so the agent resets live relay connections immediately.
-func (m *exitManager) checkExitPolicies(c *Config) bool {
+func (m *exitManager) checkExitPolicies(c *Config, stop <-chan struct{}, shouldYield func() bool) bool {
 	m.mu.Lock()
 	var check []*exitTunnel
 	now := time.Now()
@@ -1129,9 +1156,6 @@ func (m *exitManager) checkExitPolicies(c *Config) bool {
 		t.mu.RLock()
 		if t.dev != nil && t.def.Policy != nil && now.Sub(t.lastPolicyCheck) >= time.Minute {
 			t.mu.RUnlock()
-			t.mu.Lock()
-			t.lastPolicyCheck = now
-			t.mu.Unlock()
 			check = append(check, t)
 		} else {
 			t.mu.RUnlock()
@@ -1140,16 +1164,31 @@ func (m *exitManager) checkExitPolicies(c *Config) bool {
 	m.mu.Unlock()
 	changed := false
 	for _, t := range check {
-		t.mu.RLock()
+		if shouldYield != nil && shouldYield() {
+			break
+		}
+		t.mu.Lock()
+		t.lastPolicyCheck = time.Now()
 		pol := t.def.Policy
 		name := t.name
 		was := t.policyBlocked
-		t.mu.RUnlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		stopTun := t.stop
+		t.mu.Unlock()
+		ctx, cancel := stopContext(stop, 12*time.Second)
+		tunDone := make(chan struct{})
+		go func() {
+			select {
+			case <-stopTun:
+				cancel()
+			case <-ctx.Done():
+			case <-tunDone:
+			}
+		}()
 		res, err := probeExitFunc(ctx, c, name, true)
 		if err == nil {
 			err = pol.Evaluate(res.IP, res.Geo)
 		}
+		close(tunDone)
 		cancel()
 		blocked := err != nil
 		if blocked {

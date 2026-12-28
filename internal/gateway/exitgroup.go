@@ -21,46 +21,50 @@ const (
 )
 
 // setExitHealth updates the continuous-health timestamp for an individual exit.
-// Callers hold m.mu.
-func (m *exitManager) setExitHealthLocked(name string, healthy bool, now time.Time) {
+// It uses the leaf healthMu lock so runTunnel/cleanupDevice never acquire m.mu
+// while teardownLocked waits on <-t.done under m.mu.
+func (m *exitManager) setExitHealth(name string, healthy bool, now time.Time) {
+	m.healthMu.Lock()
 	if m.healthySince == nil {
 		m.healthySince = map[string]time.Time{}
 	}
 	if !healthy {
 		delete(m.healthySince, name)
-		return
-	}
-	if _, ok := m.healthySince[name]; !ok {
+	} else if _, ok := m.healthySince[name]; !ok {
 		m.healthySince[name] = now
 	}
+	m.healthMu.Unlock()
 }
 
-// setExitHealth acquires m.mu and updates an individual exit's health.
-func (m *exitManager) setExitHealth(name string, healthy bool, now time.Time) {
-	m.mu.Lock()
-	m.setExitHealthLocked(name, healthy, now)
-	m.mu.Unlock()
-}
-
-func (m *exitManager) isExitHealthyLocked(name string) bool {
-	if m.healthySince == nil {
-		return false
-	}
+func (m *exitManager) exitHealthySinceLocked(name string) (time.Time, bool) {
+	m.healthMu.Lock()
 	since, ok := m.healthySince[name]
+	m.healthMu.Unlock()
 	if !ok || since.IsZero() {
-		return false
+		return time.Time{}, false
 	}
 	if port := m.mihomoPorts[name]; port > 0 {
-		return m.mihomoUp[name]
+		if !m.mihomoUp[name] {
+			return time.Time{}, false
+		}
+		return since, true
 	}
 	t, ok := m.tuns[name]
 	if !ok {
-		return false
+		return time.Time{}, false
 	}
 	t.mu.RLock()
 	up := t.dev != nil && !t.policyBlocked
 	t.mu.RUnlock()
-	return up
+	if !up {
+		return time.Time{}, false
+	}
+	return since, true
+}
+
+func (m *exitManager) isExitHealthyLocked(name string) bool {
+	_, ok := m.exitHealthySinceLocked(name)
+	return ok
 }
 
 // SetExitGroups updates the configured named exit groups and immediately
@@ -122,7 +126,7 @@ func (m *exitManager) evaluateGroupsLocked(now time.Time) bool {
 			// higher-priority member has been continuously healthy for hold.
 			for i := 0; i < curIdx; i++ {
 				cand := members[i]
-				if m.isExitHealthyLocked(cand) && now.Sub(m.healthySince[cand]) >= hold {
+				if since, ok := m.exitHealthySinceLocked(cand); ok && now.Sub(since) >= hold {
 					next = cand
 					break
 				}
