@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 480" width="1080" height="480" role="img" aria-label="PVM 隔离与断网保护架构图（深色）">
+  <defs>
+    <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#F5F3EC"/>
+    </marker>
+    <marker id="arrow-clay" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#D97757"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6EA85C"/>
+    </marker>
+  </defs>
+
+  <style>
+    .bg { fill: #141413; }
+    .zone { fill: #1E1D1B; stroke: #383631; stroke-width: 1.5; }
+    .card { fill: #262522; stroke: #403D37; stroke-width: 1.25; }
+    .card-clay { fill: #2E211C; stroke: #D97757; stroke-width: 1.5; }
+    .card-green { fill: #1C261A; stroke: #6EA85C; stroke-width: 1.5; }
+    .card-red { fill: #2E1D1B; stroke: #E06C5A; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 16px; font-weight: 700; fill: #F5F3EC; }
+    .heading { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #F5F3EC; }
+    .label { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 11.5px; font-weight: 600; fill: #F5F3EC; }
+    .muted { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 10.5px; fill: #A5A29A; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; fill: #A5A29A; }
+    .mono-clay { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #E8967B; }
+    .badge-clay { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10px; font-weight: 700; fill: #FFFFFF; }
+    .red-text { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 11px; font-weight: 700; fill: #E88A7C; }
+    .green-text { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif; font-size: 11px; font-weight: 700; fill: #84BF72; }
+  </style>
+
+  <!-- Canvas -->
+  <rect class="bg" x="0" y="0" width="1080" height="480" rx="16"/>
+
+  <!-- Header -->
+  <text class="title" x="32" y="38">PVM 隔离与 Fail-Closed 断网保护架构</text>
+  <text class="muted" x="32" y="56">控制与交互走 pvm.stream 通道；虚拟机全部网络流量必经 pvm-gw1 网关，绝不回退宿主机网卡直连。</text>
+
+  <!-- Legend -->
+  <g transform="translate(712, 26)">
+    <line x1="0" y1="8" x2="22" y2="8" stroke="#F5F3EC" stroke-width="1.75"/>
+    <text class="muted" x="28" y="12">控制面</text>
+    <line x1="88" y1="8" x2="110" y2="8" stroke="#D97757" stroke-width="2"/>
+    <text class="muted" x="116" y="12">pvm.stream</text>
+    <line x1="202" y1="8" x2="224" y2="8" stroke="#6EA85C" stroke-width="2"/>
+    <text class="muted" x="230" y="12">加密出口流量</text>
+  </g>
+
+  <!-- Zone 1: Host Desktop -->
+  <rect class="zone" x="28" y="78" width="236" height="316" rx="12"/>
+  <text class="heading" x="44" y="102">宿主机桌面</text>
+  <text class="muted" x="44" y="118">macOS · Linux · Windows</text>
+
+  <rect class="card" x="44" y="132" width="204" height="58" rx="8"/>
+  <text class="label" x="56" y="154">pvm CLI 与 PVM Desktop</text>
+  <text class="mono" x="56" y="172">-&gt; pvm daemon（控制面）</text>
+
+  <rect class="card" x="44" y="204" width="204" height="72" rx="8"/>
+  <text class="label" x="56" y="226">原生应用窗口</text>
+  <text class="muted" x="56" y="244">Xpra 6.5 · 宿主输入法 · 音频</text>
+  <text class="muted" x="56" y="260">系统通知 · 前台单向剪贴板</text>
+
+  <rect class="card-clay" x="44" y="290" width="204" height="66" rx="8"/>
+  <text class="label" x="56" y="312">加密通行密钥库</text>
+  <text class="muted" x="56" y="330">按虚拟机隔离的 FIDO2 密钥</text>
+  <text class="muted" x="56" y="346">Windows Hello / Touch ID 确认</text>
+
+  <text class="muted" x="44" y="378">不传入 ~/.ssh 或 ~/.gitconfig</text>
+
+  <!-- pvm.stream channel badge -->
+  <rect x="278" y="150" width="110" height="176" rx="10" fill="#2E211C" stroke="#D97757" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text class="mono-clay" x="333" y="178" text-anchor="middle">pvm.stream</text>
+  <text class="muted" x="333" y="196" text-anchor="middle">virtio-serial</text>
+  <text class="muted" x="333" y="212" text-anchor="middle">（仅宿主机发起）</text>
+  <line x1="294" y1="224" x2="372" y2="224" stroke="#5A3C31" stroke-width="1"/>
+  <text class="muted" x="333" y="244" text-anchor="middle">~3 ms SSH</text>
+  <text class="muted" x="333" y="262" text-anchor="middle">原生应用窗口</text>
+  <text class="muted" x="333" y="280" text-anchor="middle">虚拟 USB FIDO2</text>
+  <text class="mono" x="333" y="298" text-anchor="middle">1209:F1D0</text>
+  <text class="muted" x="333" y="316" text-anchor="middle">桌面通知转发</text>
+
+  <!-- Arrows Host <-> pvm.stream <-> VMs -->
+  <line x1="248" y1="160" x2="278" y2="160" stroke="#F5F3EC" stroke-width="1.6" marker-end="url(#arrow-ink)"/>
+  <line x1="248" y1="240" x2="278" y2="240" stroke="#D97757" stroke-width="1.8" marker-end="url(#arrow-clay)"/>
+  <line x1="248" y1="316" x2="278" y2="316" stroke="#D97757" stroke-width="1.8" marker-end="url(#arrow-clay)"/>
+
+  <line x1="388" y1="196" x2="416" y2="196" stroke="#D97757" stroke-width="1.8" marker-end="url(#arrow-clay)"/>
+  <line x1="388" y1="298" x2="416" y2="298" stroke="#D97757" stroke-width="1.8" marker-end="url(#arrow-clay)"/>
+
+  <!-- Zone 2: Personal VMs -->
+  <rect class="zone" x="404" y="78" width="212" height="316" rx="12"/>
+  <text class="heading" x="420" y="102">个人虚拟机</text>
+  <text class="muted" x="420" y="118">独立身份与环境隔离</text>
+
+  <rect class="card" x="420" y="136" width="180" height="106" rx="8"/>
+  <rect x="546" y="146" width="44" height="18" rx="9" fill="#D97757"/>
+  <text class="badge-clay" x="568" y="158" text-anchor="middle">perf</text>
+  <text class="label" x="432" y="158">dev1 (Ubuntu 26)</text>
+  <text class="muted" x="432" y="178">独立磁盘与登录密钥环</text>
+  <text class="muted" x="432" y="194">跟随出口自动同步时区/语言</text>
+  <text class="muted" x="432" y="210">签名 .pvmapp 插件应用</text>
+  <text class="mono" x="432" y="228">/workspace/web（受控）</text>
+
+  <rect class="card" x="420" y="256" width="180" height="100" rx="8"/>
+  <rect x="546" y="266" width="44" height="18" rx="9" fill="#5E5D59"/>
+  <text class="badge-clay" x="568" y="278" text-anchor="middle">eco</text>
+  <text class="label" x="432" y="278">work (Debian 13)</text>
+  <text class="muted" x="432" y="298">独立出口或分流规则组</text>
+  <text class="muted" x="432" y="314">独立 FIDO2 认证器身份</text>
+  <text class="muted" x="432" y="330">空闲自动停靠能效核省电</text>
+
+  <text class="muted" x="420" y="378">无法直连宿主机网卡</text>
+
+  <!-- Arrows VMs -> Gateway -->
+  <line x1="600" y1="192" x2="646" y2="192" stroke="#6EA85C" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <line x1="600" y1="306" x2="646" y2="306" stroke="#6EA85C" stroke-width="2" marker-end="url(#arrow-green)"/>
+
+  <!-- Zone 3: Managed Gateway VM -->
+  <rect class="card-green" x="648" y="78" width="204" height="316" rx="12"/>
+  <text class="heading" x="664" y="102">托管网关 (pvm-gw1)</text>
+  <text class="muted" x="664" y="118">独立网络隔离边界</text>
+
+  <rect class="card" x="664" y="136" width="172" height="58" rx="8"/>
+  <text class="label" x="676" y="158">Fake-IP DNS</text>
+  <text class="muted" x="676" y="176">DoH 主备 · 零宿主 DNS 泄漏</text>
+
+  <rect class="card" x="664" y="206" width="172" height="66" rx="8"/>
+  <text class="label" x="676" y="228">命名分流规则组</text>
+  <text class="muted" x="676" y="246">域名 / CIDR / 精确匹配</text>
+  <text class="muted" x="676" y="261">未命中规则的流量直接拦截</text>
+
+  <rect class="card" x="664" y="284" width="172" height="72" rx="8"/>
+  <text class="label" x="676" y="306">nftables 断网保护</text>
+  <text class="muted" x="676" y="324">接管 TCP / UDP / ICMP</text>
+  <text class="muted" x="676" y="340">90 秒 require-check 租约</text>
+
+  <text class="green-text" x="750" y="378" text-anchor="middle">由 pvm check 双路径实测</text>
+
+  <!-- Arrows Gateway -> Exits -->
+  <line x1="852" y1="168" x2="880" y2="168" stroke="#6EA85C" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <line x1="852" y1="242" x2="880" y2="242" stroke="#6EA85C" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <line x1="852" y1="316" x2="880" y2="316" stroke="#6EA85C" stroke-width="2" marker-end="url(#arrow-green)"/>
+
+  <!-- Zone 4: Encrypted Egress -->
+  <rect class="zone" x="882" y="78" width="170" height="316" rx="12"/>
+  <text class="heading" x="898" y="102">加密出口</text>
+  <text class="muted" x="898" y="118">TCP · UDP · ICMP</text>
+
+  <rect class="card" x="898" y="136" width="138" height="62" rx="8"/>
+  <text class="label" x="910" y="158">pvm-exit VPS</text>
+  <text class="muted" x="910" y="176">WireGuard UDP/TCP</text>
+  <text class="muted" x="910" y="190">非 root · 一次性邀请</text>
+
+  <rect class="card" x="898" y="210" width="138" height="62" rx="8"/>
+  <text class="label" x="910" y="232">Cloudflare WARP</text>
+  <text class="muted" x="910" y="250">无需自备 VPS</text>
+  <text class="muted" x="910" y="264">一条命令注册启用</text>
+
+  <rect class="card" x="898" y="284" width="138" height="72" rx="8"/>
+  <text class="label" x="910" y="306">Mihomo 与出口组</text>
+  <text class="muted" x="910" y="324">Clash / Surge 链路</text>
+  <text class="muted" x="910" y="340">每日订阅 · 故障转移</text>
+
+  <text class="green-text" x="967" y="378" text-anchor="middle">-&gt; 互联网</text>
+
+  <!-- Bottom Fail-Closed Banner -->
+  <rect class="card-red" x="28" y="414" width="1024" height="44" rx="10"/>
+  <text class="red-text" x="540" y="440" text-anchor="middle">FAIL-CLOSED 断网承诺：  隧道断开或租约失效  -&gt;  在 pvm-gw1 直接丢弃封包（0 封包漏向宿主机网卡）</text>
+</svg>

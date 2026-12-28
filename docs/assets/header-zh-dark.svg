@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 108" width="580" height="108" role="img" aria-label="个人虚拟机（PVM） - 应用像原生窗口一样顺手，网络与身份像物理隔绝一样干净。">
+  <g transform="translate(12 12) scale(3.5)">
+    <rect width="24" height="24" rx="7" fill="#D97757"/>
+    <path transform="translate(4 4) scale(0.6667)" d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z M3.3 7 12 12l8.7-5 M12 22V12" fill="none" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="118" y="45" font-family="-apple-system, BlinkMacSystemFont, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, &quot;Segoe UI&quot;, sans-serif" font-size="31" font-weight="700" fill="#F0F6FC">个人虚拟机（PVM）</text>
+  <line x1="118" y1="60" x2="568" y2="60" stroke="#3D444D" stroke-width="1"/>
+  <text x="118" y="84" font-family="-apple-system, BlinkMacSystemFont, &quot;PingFang SC&quot;, &quot;Microsoft YaHei&quot;, &quot;Segoe UI&quot;, sans-serif" font-size="15.5" font-weight="600" fill="#E6EDF3">应用像原生窗口一样顺手，网络与身份像物理隔绝一样干净。</text>
+</svg>

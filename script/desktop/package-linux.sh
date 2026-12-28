@@ -99,9 +99,10 @@ Maintainer: pvm maintainers <noreply@example.com>
 Homepage: https://github.com/huangzheng2016/pvm
 Installed-Size: $installed_kb
 Depends: $depends
-Description: Desktop app for pvm virtual machines
- PVM Desktop runs Linux virtual machines in QEMU and shows their graphical
- programs on the host over Xpra. Bundles the pvm command line.
+Description: Personal Virtual Machine (PVM) desktop app and CLI
+ Run Linux apps and AI agents in isolated QEMU VMs as native desktop
+ windows, with fail-closed WireGuard/WARP exit routing. Bundles PVM Desktop
+ and the pvm command line.
 EOF
 chmod 0644 "$control/control"
 

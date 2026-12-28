@@ -16,7 +16,7 @@
   <Product Id="*" Name="pvm" Language="1033" Version="$(var.MsiVersion)" Manufacturer="pvm"
            UpgradeCode="6B0E7B6C-3C1F-4E36-9B4E-2E5A9E0D6F31">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
-             Description="pvm (Personal Virtual Machine) $(var.Version)" Comments="pvm $(var.Version) with PVM Desktop and the Xpra client"/>
+             Description="Personal Virtual Machine (PVM) $(var.Version)" Comments="Personal Virtual Machine (PVM) $(var.Version): Run Linux apps and AI agents in isolated QEMU VMs as native desktop windows, with fail-closed WireGuard/WARP exit routing."/>
     <!-- Remove the old version after installing the new one: removed first,
          same-version DLLs are costed as already present (Action Null) and
          then deleted with the old product. Needs stable component GUIDs,

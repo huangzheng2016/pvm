@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 480" width="1080" height="480" role="img" aria-label="PVM Isolation Architecture (Light)">
+  <defs>
+    <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#141413"/>
+    </marker>
+    <marker id="arrow-clay" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#D97757"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#4A7C3A"/>
+    </marker>
+  </defs>
+
+  <style>
+    .bg { fill: #FAF9F5; }
+    .zone { fill: #F0EEE6; stroke: #E2DFD5; stroke-width: 1.5; }
+    .card { fill: #FFFFFF; stroke: #D9D5C9; stroke-width: 1.25; }
+    .card-clay { fill: #FFF6F2; stroke: #D97757; stroke-width: 1.5; }
+    .card-green { fill: #F2F7F0; stroke: #4A7C3A; stroke-width: 1.5; }
+    .card-red { fill: #FDF2F0; stroke: #B84333; stroke-width: 1.5; stroke-dasharray: 5 4; }
+    .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 16px; font-weight: 700; fill: #141413; }
+    .heading { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 700; fill: #141413; }
+    .label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11.5px; font-weight: 600; fill: #141413; }
+    .muted { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 10.5px; fill: #5E5D59; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; fill: #5E5D59; }
+    .mono-clay { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #B85533; }
+    .badge-clay { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 10px; font-weight: 700; fill: #FFFFFF; }
+    .red-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11px; font-weight: 700; fill: #B84333; }
+    .green-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 11px; font-weight: 700; fill: #4A7C3A; }
+  </style>
+
+  <!-- Canvas -->
+  <rect class="bg" x="0" y="0" width="1080" height="480" rx="16"/>
+
+  <!-- Header -->
+  <text class="title" x="32" y="38">PVM Isolation &amp; Fail-Closed Data Path</text>
+  <text class="muted" x="32" y="56">Host control stays on pvm.stream; all guest network traffic passes through pvm-gw1 with zero fallback to the host NIC.</text>
+
+  <!-- Legend -->
+  <g transform="translate(712, 26)">
+    <line x1="0" y1="8" x2="22" y2="8" stroke="#141413" stroke-width="1.75"/>
+    <text class="muted" x="28" y="12">Control</text>
+    <line x1="88" y1="8" x2="110" y2="8" stroke="#D97757" stroke-width="2"/>
+    <text class="muted" x="116" y="12">pvm.stream</text>
+    <line x1="202" y1="8" x2="224" y2="8" stroke="#4A7C3A" stroke-width="2"/>
+    <text class="muted" x="230" y="12">Encrypted Egress</text>
+  </g>
+
+  <!-- Zone 1: Host Desktop -->
+  <rect class="zone" x="28" y="78" width="236" height="316" rx="12"/>
+  <text class="heading" x="44" y="102">Host Desktop</text>
+  <text class="muted" x="44" y="118">macOS · Linux · Windows</text>
+
+  <rect class="card" x="44" y="132" width="204" height="58" rx="8"/>
+  <text class="label" x="56" y="154">pvm CLI &amp; PVM Desktop</text>
+  <text class="mono" x="56" y="172">-&gt; pvm daemon (control plane)</text>
+
+  <rect class="card" x="44" y="204" width="204" height="72" rx="8"/>
+  <text class="label" x="56" y="226">Native App Windows</text>
+  <text class="muted" x="56" y="244">Xpra 6.5 · Host IME · Audio</text>
+  <text class="muted" x="56" y="260">Notifications · Front-only copy</text>
+
+  <rect class="card-clay" x="44" y="290" width="204" height="66" rx="8"/>
+  <text class="label" x="56" y="312">Encrypted Passkey Vault</text>
+  <text class="muted" x="56" y="330">Per-VM FIDO2 / WebAuthn keys</text>
+  <text class="muted" x="56" y="346">Windows Hello / Touch ID prompt</text>
+
+  <text class="muted" x="44" y="378">No ~/.ssh or ~/.gitconfig inside VMs</text>
+
+  <!-- pvm.stream channel badge -->
+  <rect x="278" y="150" width="110" height="176" rx="10" fill="#FFF6F2" stroke="#D97757" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text class="mono-clay" x="333" y="178" text-anchor="middle">pvm.stream</text>
+  <text class="muted" x="333" y="196" text-anchor="middle">virtio-serial</text>
+  <text class="muted" x="333" y="212" text-anchor="middle">(host-initiated)</text>
+  <line x1="294" y1="224" x2="372" y2="224" stroke="#E8C9BD" stroke-width="1"/>
+  <text class="muted" x="333" y="244" text-anchor="middle">~3 ms SSH</text>
+  <text class="muted" x="333" y="262" text-anchor="middle">App windows</text>
+  <text class="muted" x="333" y="280" text-anchor="middle">USB FIDO2</text>
+  <text class="mono" x="333" y="298" text-anchor="middle">1209:F1D0</text>
+  <text class="muted" x="333" y="316" text-anchor="middle">Notifications</text>
+
+  <!-- Arrows Host <-> pvm.stream <-> VMs -->
+  <line x1="248" y1="160" x2="278" y2="160" stroke="#141413" stroke-width="1.6" marker-end="url(#arrow-ink)"/>
+  <line x1="248" y1="240" x2="278" y2="240" stroke="#D97757" stroke-width="1.8" marker-end="url(#arrow-clay)"/>
+  <line x1="248" y1="316" x2="278" y2="316" stroke="#D97757" stroke-width="1.8" marker-end="url(#arrow-clay)"/>
+
+  <line x1="388" y1="196" x2="416" y2="196" stroke="#D97757" stroke-width="1.8" marker-end="url(#arrow-clay)"/>
+  <line x1="388" y1="298" x2="416" y2="298" stroke="#D97757" stroke-width="1.8" marker-end="url(#arrow-clay)"/>
+
+  <!-- Zone 2: Personal VMs -->
+  <rect class="zone" x="404" y="78" width="212" height="316" rx="12"/>
+  <text class="heading" x="420" y="102">Personal VMs</text>
+  <text class="muted" x="420" y="118">Strict per-VM persona isolation</text>
+
+  <rect class="card" x="420" y="136" width="180" height="106" rx="8"/>
+  <rect x="546" y="146" width="44" height="18" rx="9" fill="#D97757"/>
+  <text class="badge-clay" x="568" y="158" text-anchor="middle">perf</text>
+  <text class="label" x="432" y="158">dev1 (Ubuntu 26)</text>
+  <text class="muted" x="432" y="178">Own overlay disk &amp; keyring</text>
+  <text class="muted" x="432" y="194">Exit-synced timezone &amp; locale</text>
+  <text class="muted" x="432" y="210">Signed .pvmapp plugins</text>
+  <text class="mono" x="432" y="228">/workspace/web (controlled)</text>
+
+  <rect class="card" x="420" y="256" width="180" height="100" rx="8"/>
+  <rect x="546" y="266" width="44" height="18" rx="9" fill="#5E5D59"/>
+  <text class="badge-clay" x="568" y="278" text-anchor="middle">eco</text>
+  <text class="label" x="432" y="278">work (Debian 13)</text>
+  <text class="muted" x="432" y="298">Own exit or split-rule group</text>
+  <text class="muted" x="432" y="314">Separate FIDO2 authenticator</text>
+  <text class="muted" x="432" y="330">E-core parked when idle</text>
+
+  <text class="muted" x="420" y="378">No direct route to host NIC</text>
+
+  <!-- Arrows VMs -> Gateway -->
+  <line x1="600" y1="192" x2="646" y2="192" stroke="#4A7C3A" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <line x1="600" y1="306" x2="646" y2="306" stroke="#4A7C3A" stroke-width="2" marker-end="url(#arrow-green)"/>
+
+  <!-- Zone 3: Managed Gateway VM -->
+  <rect class="card-green" x="648" y="78" width="204" height="316" rx="12"/>
+  <text class="heading" x="664" y="102">Gateway VM (pvm-gw1)</text>
+  <text class="muted" x="664" y="118">Dedicated network boundary</text>
+
+  <rect class="card" x="664" y="136" width="172" height="58" rx="8"/>
+  <text class="label" x="676" y="158">Fake-IP DNS</text>
+  <text class="muted" x="676" y="176">DoH failover · zero DNS leak</text>
+
+  <rect class="card" x="664" y="206" width="172" height="66" rx="8"/>
+  <text class="label" x="676" y="228">Split-Rule Groups</text>
+  <text class="muted" x="676" y="246">Domain / CIDR / exact match</text>
+  <text class="muted" x="676" y="261">Unmatched traffic is blocked</text>
+
+  <rect class="card" x="664" y="284" width="172" height="72" rx="8"/>
+  <text class="label" x="676" y="306">nftables Kill-Switch</text>
+  <text class="muted" x="676" y="324">TCP + UDP + ICMP enforced</text>
+  <text class="muted" x="676" y="340">90s require-check lease</text>
+
+  <text class="green-text" x="750" y="378" text-anchor="middle">Verified by pvm check</text>
+
+  <!-- Arrows Gateway -> Exits -->
+  <line x1="852" y1="168" x2="880" y2="168" stroke="#4A7C3A" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <line x1="852" y1="242" x2="880" y2="242" stroke="#4A7C3A" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <line x1="852" y1="316" x2="880" y2="316" stroke="#4A7C3A" stroke-width="2" marker-end="url(#arrow-green)"/>
+
+  <!-- Zone 4: Encrypted Egress -->
+  <rect class="zone" x="882" y="78" width="170" height="316" rx="12"/>
+  <text class="heading" x="898" y="102">Encrypted Egress</text>
+  <text class="muted" x="898" y="118">TCP · UDP · ICMP</text>
+
+  <rect class="card" x="898" y="136" width="138" height="62" rx="8"/>
+  <text class="label" x="910" y="158">pvm-exit VPS</text>
+  <text class="muted" x="910" y="176">WireGuard UDP/TCP</text>
+  <text class="muted" x="910" y="190">Non-root · 15m invite</text>
+
+  <rect class="card" x="898" y="210" width="138" height="62" rx="8"/>
+  <text class="label" x="910" y="232">Cloudflare WARP</text>
+  <text class="muted" x="910" y="250">Zero VPS setup</text>
+  <text class="muted" x="910" y="264">Instant registration</text>
+
+  <rect class="card" x="898" y="284" width="138" height="72" rx="8"/>
+  <text class="label" x="910" y="306">Mihomo &amp; Groups</text>
+  <text class="muted" x="910" y="324">Clash / Surge chains</text>
+  <text class="muted" x="910" y="340">Daily sub · Failover</text>
+
+  <text class="green-text" x="967" y="378" text-anchor="middle">-&gt; Internet</text>
+
+  <!-- Bottom Fail-Closed Banner -->
+  <rect class="card-red" x="28" y="414" width="1024" height="44" rx="10"/>
+  <text class="red-text" x="540" y="440" text-anchor="middle">FAIL-CLOSED GUARANTEE:  Tunnel down or lease expired  -&gt;  Packets dropped at pvm-gw1  (0 packets leak to host NIC)</text>
+</svg>

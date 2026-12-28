@@ -32,9 +32,9 @@ Section: net
 Priority: optional
 Depends: systemd, passwd
 Recommends: nftables
-Description: pvm exit server
- Exit server for pvm virtual machines: WireGuard over UDP or TCP, NAT,
- scoped tokens and one-time invites. Runs as the unprivileged pvm-exit
+Description: Personal Virtual Machine (PVM) exit server
+ Exit server for Personal Virtual Machine (PVM): WireGuard over UDP or TCP,
+ NAT, scoped tokens and one-time invites. Runs as the unprivileged pvm-exit
  user; kernel NAT gets only CAP_NET_ADMIN and CAP_NET_RAW.
 EOF
 

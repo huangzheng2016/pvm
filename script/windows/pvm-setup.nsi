@@ -236,6 +236,7 @@ Section "pvm"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayName" "pvm"
   WriteRegStr HKCU "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINST_KEY}" "Comments" "Personal Virtual Machine (PVM): Run Linux apps and AI agents in isolated QEMU VMs as native desktop windows, with fail-closed WireGuard/WARP exit routing."
   WriteRegStr HKCU "${UNINST_KEY}" "InstallLocation" "$INSTDIR"
   ; v1.4.0 recorded where it placed QEMU; this installer places none.
   DeleteRegValue HKCU "${UNINST_KEY}" "RuntimeRoot"
