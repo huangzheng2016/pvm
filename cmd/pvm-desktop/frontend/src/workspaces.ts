@@ -361,7 +361,7 @@ export function render(): HTMLElement {
     all &&
       all.length > 0 &&
       !noVMs &&
-      h("div", { class: "page-actions" }, button(t.workspaces.createMore, createDialog, { kind: "primary", icon: "plus", key: "workspaces:new" })),
+      h("div", { class: "page-actions" }, button(t.workspaces.createMore, () => createDialog(), { kind: "primary", icon: "plus", key: "workspaces:new" })),
   ]);
   redraw(notice, error, () => [error !== "" && banner(t.workspaces.readError, error)]);
   redraw(rest, [all === null, all?.length === 0, error !== "", noVMs], () => {
@@ -370,7 +370,7 @@ export function render(): HTMLElement {
     }
     const first = noVMs
       ? button(t.workspaces.vmFirst, () => nav.go("create"), { kind: "primary", key: "workspaces:vm" })
-      : button(t.workspaces.create, createDialog, { kind: "primary", icon: "plus", key: "workspaces:first" });
+      : button(t.workspaces.create, () => createDialog(), { kind: "primary", icon: "plus", key: "workspaces:first" });
     return [all.length === 0 && empty("folder", t.workspaces.emptyTitle, t.workspaces.emptyText, first)];
   });
   list.hidden = !all || all.length === 0;

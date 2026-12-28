@@ -835,6 +835,22 @@ function advancedTab(vm: VM): Child[] {
       { class: "panel" },
       row(t.vm.qemuTitle, [t.vm.qemuHint, !stopped && h("span", { class: "hint--warn" }, t.vm.stopFirst(vm.name)), detail.errors.builds && h("span", { lang: "en" }, detail.errors.builds)], build),
       data.state?.accel === "whpx" && row(t.vms.cpuTitle, [cpuText], cpuMark),
+      (vm.virgl || vm.virgl_next || vm.virgl_off_next || (detail.builds ?? []).some((b) => b.virgl)) &&
+        row(
+          t.vm.virglTitle,
+          [
+            vm.virgl_off_next
+              ? t.vm.virglOffNextHint
+              : vm.virgl_next
+                ? t.vm.virglOnNextHint
+                : vm.virgl
+                  ? t.vm.virglOnHint
+                  : vm.virgl_ok
+                    ? t.vm.virglOffHint
+                    : t.vm.virglUnavailableHint,
+          ],
+          virglSwitch(vm, working),
+        ),
       row(
         t.vm.defaultTitle,
         [t.vm.defaultHint],
@@ -864,6 +880,21 @@ function advancedTab(vm: VM): Child[] {
       ),
     ),
   ];
+}
+
+function virglSwitch(vm: VM, working: boolean): HTMLElement {
+  const effective = (vm.virgl && !vm.virgl_off_next) || vm.virgl_next;
+  const box = h("input", {
+    type: "checkbox",
+    class: "switch",
+    role: "switch",
+    "aria-label": t.vm.virglTitle,
+    disabled: working || (!effective && !vm.virgl_ok),
+    "data-key": "vmpage:virgl",
+    onchange: () => run(["vm:" + vm.name], () => (box.checked ? backend().EnableVirgl(vm.name) : backend().DisableVirgl(vm.name))),
+  });
+  box.checked = effective;
+  return box;
 }
 
 function autostartSwitch(vm: VM, working: boolean): HTMLElement {

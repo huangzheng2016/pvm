@@ -34,7 +34,7 @@ import { icon, type IconName } from "./icons";
 import { ensureXpra } from "./launch";
 import * as prefs from "./prefs";
 import { cpuControl, limits, number, outside, renderControl, scaleControl, type RenderControl } from "./resources";
-import { act, actStart, appSettingsSaved, busy, createForm, data, memory, nav, onlyFollowed, type Outcome } from "./store";
+import { act, actStart, appSettingsSaved, busy, createForm, data, memory, nav, onlyFollowed, toast, type Outcome } from "./store";
 
 export const stateKind = { stopped: "", starting: "info", ready: "ok", failed: "danger" } as const;
 
@@ -237,7 +237,7 @@ export function qemuDialog(vm: VM): void {
 // slider of its own.
 export type ChoiceSetting = Exclude<keyof AppConfig, "render_cpus" | "scale" | ReadOnly>;
 // what AppSettings reports but `pvm app config` does not set
-type ReadOnly = "motion_mode" | "virgl" | "virgl_next" | "virgl_ok";
+type ReadOnly = "motion_mode" | "virgl" | "virgl_next" | "virgl_off_next" | "virgl_ok" | "running_apps";
 
 // appConfigChoices are the values `pvm app config` takes.
 export function appConfigChoices(): Record<ChoiceSetting, { value: string; label: string }[]> {
@@ -257,6 +257,11 @@ export function appConfigChoices(): Record<ChoiceSetting, { value: string; label
       { value: "reduce", label: c.motionReduce },
       { value: "full", label: c.motionFull },
     ],
+    touch: [
+      { value: "scroll", label: c.touchScroll },
+      { value: "mouse", label: c.touchMouse },
+      { value: "off", label: c.off },
+    ],
   };
 }
 
@@ -274,10 +279,13 @@ export const newAppConfig: AppConfig = {
   passkeys: "off",
   gpu: "off",
   motion: "default",
+  touch: "scroll",
   motion_mode: "",
   virgl: false,
   virgl_next: false,
+  virgl_off_next: false,
   virgl_ok: false,
+  running_apps: 0,
 };
 
 export type Setting = Exclude<keyof AppConfig, ReadOnly>;
@@ -292,7 +300,7 @@ type When = "now" | "later" | "next";
 // en.ts and zh.ts.
 export type SettingGroup = "interaction" | "performance" | "security";
 const settingGroups: [SettingGroup, Setting[]][] = [
-  ["interaction", ["clipboard", "drop", "notifications", "audio"]],
+  ["interaction", ["clipboard", "drop", "notifications", "audio", "touch"]],
   ["performance", ["scale", "gpu", "motion", "render_cpus", "audio_silence"]],
   ["security", ["keyring", "passkeys"]],
 ];
@@ -321,6 +329,7 @@ const settingSpecs: Record<Setting, SettingSpec> = {
   passkeys: { name: () => t.appConfig.passkeys, hint: () => t.appConfig.passkeysHint, when: "now", effect: () => t.appConfig.effectNow },
   gpu: { name: () => t.appConfig.gpu, hint: () => t.appConfig.gpuHint, when: "later", effect: () => t.appConfig.effectLater },
   motion: { name: () => t.appConfig.motion, hint: () => t.appConfig.motionHint, when: "later", effect: () => t.appConfig.effectLater },
+  touch: { name: () => t.appConfig.touch, hint: () => t.appConfig.touchHint, when: "now", effect: () => t.appConfig.effectReconnect },
 };
 
 const whenText = (when: When): string => (when === "now" ? t.appConfig.whenNow : when === "later" ? t.appConfig.whenLater : t.appConfig.whenNext);
@@ -400,6 +409,7 @@ export function appSettingsForm(prefix: string, opts: { live: boolean; vm?: stri
     passkeys: choiceControl(prefix, "passkeys"),
     gpu: choiceControl(prefix, "gpu"),
     motion: choiceControl(prefix, "motion"),
+    touch: choiceControl(prefix, "touch"),
     render_cpus: {
       id: render.id,
       body: render.body,
@@ -567,6 +577,7 @@ export function configFlags(c: AppConfig): string[] {
     ["passkeys", "--passkeys"],
     ["gpu", "--gpu"],
     ["motion", "--motion"],
+    ["touch", "--touch"],
     ["render_cpus", "--render-cpus"],
   ];
   return order.filter(([key]) => c[key] !== "").map(([key, flag]) => flag + " " + c[key]);
@@ -636,7 +647,7 @@ export function recommendList(recs: Recommendation[]): HTMLElement {
 
 // settingRows lays the App settings out as the prototype does: the common
 // ones in rows, the rest folded under Advanced.
-const common: Setting[] = ["clipboard", "drop", "notifications", "audio", "scale"];
+const common: Setting[] = ["clipboard", "drop", "notifications", "audio", "touch", "scale"];
 const folded: Setting[] = ["gpu", "motion", "render_cpus", "audio_silence", "keyring", "passkeys"];
 export function settingRows(form: AppSettingsForm, key: string): HTMLElement {
   return h(
@@ -1308,10 +1319,38 @@ export function render(): HTMLElement {
 // saveAppSettings saves change for vm. GPU drawing on the VM's GPU needs
 // the virgl GPU: without one, it first asks to give the VM one from its
 // next start (Chromium apps draw in software until then), or says that
-// its build has none. now is what AppSettings read.
+// its build or image lacks it. Switching back to software offers to turn
+// off an active/scheduled virgl GPU at the next start.
 export function saveAppSettings(vm: string, now: AppConfig | null, change: AppConfig): Promise<void> {
-  const save = (): Promise<void> => act(["vm:" + vm], () => backend().ConfigureApps(vm, change)).then(() => appSettingsSaved(vm));
-  if (change.gpu !== "gl" || !now || now.virgl || now.virgl_next) {
+  const effectiveVirgl = now ? (now.virgl && !now.virgl_off_next) || now.virgl_next : false;
+  const appLevelChanged = change.gpu !== "" || change.render_cpus !== "" || change.motion !== "";
+  const save = (): Promise<void> =>
+    act(["vm:" + vm], () => backend().ConfigureApps(vm, change)).then((o) => {
+      appSettingsSaved(vm);
+      if (o.error === undefined && o.task?.ok !== false && appLevelChanged && (now?.running_apps ?? 0) > 0) {
+        toast(t.appConfig.restartAppsTitle, t.appConfig.restartAppsHint(vm));
+      }
+    });
+  if (change.gpu === "off" && now && effectiveVirgl) {
+    const turnOff = h("input", { type: "checkbox", id: "virgl-disable-check", checked: true });
+    turnOff.checked = true;
+    return new Promise((done) => {
+      dialog({
+        title: [t.appConfig.virglOffTitle(vm)],
+        content: [
+          h("p", null, t.appConfig.virglOffAsk(vm)),
+          h("label", { class: "check", for: "virgl-disable-check" }, turnOff, h("span", null, t.appConfig.virglOffCheck(vm))),
+        ],
+        submit: t.appConfig.virglOffSave,
+        narrow: true,
+        onSubmit: () => {
+          const first = turnOff.checked ? act(["vm:" + vm], () => backend().DisableVirgl(vm)) : Promise.resolve();
+          void first.then(save).then(done);
+        },
+      });
+    });
+  }
+  if (change.gpu !== "gl" || !now || effectiveVirgl) {
     return save();
   }
   return new Promise((done) => {

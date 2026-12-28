@@ -75,6 +75,7 @@ type daemonCreateJobRecord struct {
 			Passkeys      string   `json:"passkeys"`
 			GPU           string   `json:"gpu"`
 			Motion        string   `json:"motion"`
+			Touch         string   `json:"touch"`
 		} `json:"app_config"`
 	} `json:"request"`
 }
@@ -88,6 +89,7 @@ func (r daemonCreateJobRecord) toCreateRequest() CreateRequest {
 		Passkeys:     r.Request.AppConfig.Passkeys,
 		GPU:          r.Request.AppConfig.GPU,
 		Motion:       r.Request.AppConfig.Motion,
+		Touch:        r.Request.AppConfig.Touch,
 	}
 	if r.Request.AppConfig.Drop != nil {
 		if *r.Request.AppConfig.Drop {

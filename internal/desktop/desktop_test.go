@@ -335,7 +335,7 @@ func TestReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if settings != (Settings{DefaultVM: "dev3", DaemonAtLogin: true, Power: "auto"}) {
+	if settings != (Settings{DefaultVM: "dev3", DaemonAtLogin: true, Power: "auto", HostGPU: "igpu"}) {
 		t.Fatalf("settings = %+v", settings)
 	}
 
@@ -421,6 +421,7 @@ func TestActionArgv(t *testing.T) {
 		{"app settings, scale", task(func() (Task, error) { return app.ConfigureApps("dev1", AppConfig{Scale: "1.25"}) }), []string{"app config dev1 --scale 1.25"}, ""},
 		{"app settings, keyring", task(func() (Task, error) { return app.ConfigureApps("dev1", AppConfig{Keyring: "host"}) }), []string{"app config dev1 --keyring host"}, ""},
 		{"app settings, gpu", task(func() (Task, error) { return app.ConfigureApps("dev1", AppConfig{GPU: "gl"}) }), []string{"app config dev1 --gpu gl"}, ""},
+		{"app settings, touch", task(func() (Task, error) { return app.ConfigureApps("dev1", AppConfig{Touch: "mouse"}) }), []string{"app config dev1 --touch mouse"}, ""},
 		{"install", task(func() (Task, error) { return app.InstallApps("dev1", []string{"codex", "claude-desktop"}) }), []string{"app install dev1 codex claude-desktop"}, ""},
 		{"default vm", task(func() (Task, error) { return app.SetDefaultVM("dev1") }), []string{"default dev1"}, ""},
 		{"clear default vm", task(app.ClearDefaultVM), []string{"default --clear"}, ""},
@@ -431,6 +432,8 @@ func TestActionArgv(t *testing.T) {
 			[]string{"stop dev1", "qemu use 11.1.3-pvm1 --vm dev1", "start dev1 --no-wait"}, ""},
 		{"vm qemu, default", task(func() (Task, error) { return app.SetVMQEMU("dev1", "default", true) }),
 			[]string{"stop dev1", "qemu use default --vm dev1", "start dev1 --no-wait"}, ""},
+		{"host gpu", task(func() (Task, error) { return app.SetHostGPU("igpu") }), []string{"host-gpu igpu"}, ""},
+		{"disable virgl", task(func() (Task, error) { return app.DisableVirgl("dev1") }), []string{"qemu use --vm dev1 --no-virgl"}, ""},
 		{"vm exit", task(func() (Task, error) { return app.SetVMExit("dev1", "my-exit", true) }), []string{"route dev1 --via my-exit"}, ""},
 		{"vm direct", task(func() (Task, error) { return app.SetVMExit("dev1", "direct", true) }), []string{"route dev1 --via direct"}, ""},
 		{"vm noexit", task(func() (Task, error) { return app.SetVMExit("dev1", "noexit", true) }), []string{"route dev1 --via noexit"}, ""},
@@ -651,6 +654,8 @@ func TestRefusals(t *testing.T) {
 		"qemu bad build":          task(func() (Task, error) { return app.SetVMQEMU("dev1", "latest", true) }),
 		"qemu unknown vm":         task(func() (Task, error) { return app.SetVMQEMU("dev7", "default", true) }),
 		"qemu, no restart":        task(func() (Task, error) { return app.SetVMQEMU("dev1", "default", false) }),
+		"host gpu invalid":        task(func() (Task, error) { return app.SetHostGPU("auto") }),
+		"disable virgl invalid":   task(func() (Task, error) { return app.DisableVirgl("-x") }),
 		"route subcommand vm":     task(func() (Task, error) { return app.SetVMExit("default", "my-exit", true) }),
 		"route unconfirmed":       task(func() (Task, error) { return app.SetVMExit("dev1", "my-exit", false) }),
 		"route unknown exit":      task(func() (Task, error) { return app.SetVMExit("dev1", "other", true) }),
@@ -789,8 +794,8 @@ func TestCreateWorkspaceStartsAStoppedVM(t *testing.T) {
 func TestAppSettings(t *testing.T) {
 	f := newFixture(t)
 	for body, want := range map[string]AppConfig{
-		`{"clipboard":"off","drop":false,"notifications":false,"audio":"out","audio_silence":"skip","render_cpus":2,"scale":1,"keyring":"off","passkeys":"off","gpu":"off"}`:    {Clipboard: "off", Drop: "off", Notifications: "off", Audio: "out", AudioSilence: "skip", RenderCPUs: "2", Scale: "1", Keyring: "off", Passkeys: "off", GPU: "off"},
-		`{"clipboard":"both","drop":true,"notifications":true,"audio":"off","audio_silence":"send","render_cpus":0,"scale":1.25,"keyring":"host","passkeys":"host","gpu":"gl"}`: {Clipboard: "both", Drop: "on", Notifications: "on", Audio: "off", AudioSilence: "send", RenderCPUs: "0", Scale: "1.25", Keyring: "host", Passkeys: "host", GPU: "gl"},
+		`{"clipboard":"off","drop":false,"notifications":false,"audio":"out","audio_silence":"skip","render_cpus":2,"scale":1,"keyring":"off","passkeys":"off","gpu":"off","touch":"scroll"}`:    {Clipboard: "off", Drop: "off", Notifications: "off", Audio: "out", AudioSilence: "skip", RenderCPUs: "2", Scale: "1", Keyring: "off", Passkeys: "off", GPU: "off", Touch: "scroll"},
+		`{"clipboard":"both","drop":true,"notifications":true,"audio":"off","audio_silence":"send","render_cpus":0,"scale":1.25,"keyring":"host","passkeys":"host","gpu":"gl","touch":"mouse"}`: {Clipboard: "both", Drop: "on", Notifications: "on", Audio: "off", AudioSilence: "send", RenderCPUs: "0", Scale: "1.25", Keyring: "host", Passkeys: "host", GPU: "gl", Touch: "mouse"},
 	} {
 		f.daemon.set("/v1/vms/dev1/apps/config", body)
 		got, err := f.app.AppSettings("dev1")
@@ -1320,13 +1325,13 @@ func TestSecretsStayInTheBackend(t *testing.T) {
 // on App is reachable from JavaScript; add it here on purpose.
 var boundMethods = []string{
 	"AddAppSource", "AddExit", "AddMount", "AddShortcut", "AddWarpExit", "AppIcons", "AppPlugins", "AppSettings", "AppSources", "ApplyDesktopUpgrade", "AuditVM", "BakeImage", "CancelCreateVM", "Catalog", "CheckForUpgrade", "CheckQEMUAgain", "CheckVM",
-	"CleanQEMU", "ClearDefaultVM", "ClearLegacyRouteRules", "CloneWorkspace", "ConfigureApps", "CreateDefaults", "CreateExitInvite", "CreateJobs", "CreateRouteGroup", "CreateTemplate", "CreateVM", "CreateWorkspace", "DefaultExit", "DeleteVM", "DeployExit", "DesktopUpgrade", "Disk", "Doctor", "DownloadDesktopUpgrade", "EnableVirgl",
+	"CleanQEMU", "ClearDefaultVM", "ClearLegacyRouteRules", "CloneWorkspace", "ConfigureApps", "CreateDefaults", "CreateExitInvite", "CreateJobs", "CreateRouteGroup", "CreateTemplate", "CreateVM", "CreateWorkspace", "DefaultExit", "DeleteVM", "DeployExit", "DesktopUpgrade", "DisableVirgl", "Disk", "Doctor", "DownloadDesktopUpgrade", "EnableVirgl",
 	"EndLaunchCard", "ExitGroups", "Exits", "ExplainRoute", "ExportClientConfig", "ExportDiag", "FetchImage", "ImageRecords", "Images", "ImportMihomoExit", "ImportMihomoSubscription", "InstallAppPlugin", "InstallAppPluginVia", "InstallApps", "InstallQEMU", "InstallQEMUBuild",
 	"InstallQEMUFromFile", "InstallQEMUVia", "InstalledApps", "LaunchCard", "MapPort", "MihomoNodeHealth", "MihomoNodes", "Mounts", "OpenDataFolder", "OpenFiles", "OpenTerminal", "OpenWorkspaceFiles",
 	"OpenWorkspaceFolder", "OpenWorkspaceTerminal", "PendingWorkspace", "PickFolder", "PickMihomoFile", "PickPluginPackage", "PickQEMUArchive", "PickSaveFile", "Ports", "PruneImages",
 	"QEMUBuilds", "QEMULeftovers", "QEMUPinned", "ReadMihomoNodes", "RemoveAppPlugin", "RemoveAppSource", "RemoveExit", "RemoveExitGroup", "RemoveImage", "RemoveMount", "RemoveQEMU", "RemoveRouteGroup", "RemoveShortcut", "RemoveSnapshot", "RemoveWorkspace", "ResizeVM", "RestartVM", "ResumeCreateVM", "RouteGroups", "RouteRules",
 	"RunApp", "RunCatalogApp", "RunWorkspaceApp", "SaveRouteGroup", "SaveSnapshot", "SetAppAtLogin", "SetDaemonAtLogin",
-	"SetDefaultExit", "SetDefaultImage", "SetDefaultVM", "SetExitGroup", "SetExitOptions", "SetExitTransport", "SetExplorerMenu", "SetMihomoChain", "SetMihomoUpdateEvery", "SetPower", "SetVMAutostart", "SetVMExit", "SetVMQEMU", "Settings", "Shortcuts", "Snapshot", "StartDaemon", "StartVM",
+	"SetDefaultExit", "SetDefaultImage", "SetDefaultVM", "SetExitGroup", "SetExitOptions", "SetExitTransport", "SetExplorerMenu", "SetHostGPU", "SetMihomoChain", "SetMihomoUpdateEvery", "SetPower", "SetVMAutostart", "SetVMExit", "SetVMQEMU", "Settings", "Shortcuts", "Snapshot", "StartDaemon", "StartVM",
 	"State", "StopDaemon", "StopTask", "StopVM", "SyncAppSources", "SyncAppSourcesVia", "SyncWorkspace", "TakeLaunches", "TestExit", "TestExitWith", "UninstallApp", "UnmapPort", "UpdateMihomoExit", "Upgrade", "UpgradeApps", "UpgradeCLI", "UseOfficialQEMU", "UseQEMU", "VMInstalledApps", "VMs",
 	"WatchCreateVM", "Workspaces",
 }

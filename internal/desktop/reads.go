@@ -45,8 +45,11 @@ type vmInfo struct {
 		DiskGB int    `json:"disk_gb"`
 		// QEMUBuild is the build the VM is pinned to; empty follows the
 		// default build.
-		QEMUBuild string `json:"qemu_build"`
-		Autostart bool   `json:"autostart"`
+		QEMUBuild    string `json:"qemu_build"`
+		Autostart    bool   `json:"autostart"`
+		Virgl        bool   `json:"virgl"`
+		VirglNext    bool   `json:"virgl_next"`
+		VirglOffNext bool   `json:"virgl_off_next"`
 	} `json:"spec"`
 	Running bool `json:"running"`
 	// RunningQEMU is the build a running VM was started with.
@@ -161,6 +164,12 @@ type VM struct {
 	// PerfVM: under WHPX the VM gets the PerfVM CPU profile at its next
 	// start, as its build is validated for it and perfvm is not off.
 	PerfVM bool `json:"perfvm"`
+	// Virgl, VirglNext, VirglOffNext and VirglOK reflect the VM's virgl
+	// GPU state, pending cold-start toggle, and build+image support.
+	Virgl        bool `json:"virgl"`
+	VirglNext    bool `json:"virgl_next"`
+	VirglOffNext bool `json:"virgl_off_next"`
+	VirglOK      bool `json:"virgl_ok"`
 	// User is the login user pvm made in the guest; IP its address on
 	// the cluster network, empty before it has one.
 	User string `json:"user"`
@@ -233,6 +242,10 @@ func (a *App) VMs() ([]VM, error) {
 		}
 		v.QEMUMissing = builds != nil && v.QEMU != "" && builds.Find(v.QEMU) == nil
 		v.PerfVM = cfg.PerfVMAllowed() && perfVMBuild(builds, pins, v.QEMU)
+		v.Virgl = in.Spec.Virgl
+		v.VirglNext = in.Spec.VirglNext
+		v.VirglOffNext = in.Spec.VirglOffNext
+		v.VirglOK = virglBuild(builds, pins, v.QEMU) && image.SupportsVirgl(in.Spec.Image)
 		v.State, v.Stage, v.Hint = vmState(in)
 		v.Exit, v.ExitOwn = rt.exitOf(v.Name)
 		v.Recovery = in.Recovery
@@ -361,16 +374,23 @@ func (a *App) AppSettings(vm string) (AppConfig, error) {
 		Passkeys      string  `json:"passkeys"`
 		GPU           string  `json:"gpu"`
 		Motion        string  `json:"motion"`
+		Touch         string  `json:"touch"`
 		MotionMode    string  `json:"motion_mode"`
 		Virgl         bool    `json:"virgl"`
 		VirglNext     bool    `json:"virgl_next"`
+		VirglOffNext  bool    `json:"virgl_off_next"`
 		VirglOK       bool    `json:"virgl_ok"`
+		RunningApps   int     `json:"running_apps"`
 	}
 	if err := a.daemon.Get("/v1/vms/"+url.PathEscape(vm)+"/apps/config", &resp); err != nil {
 		return AppConfig{}, err
 	}
-	c := AppConfig{Clipboard: resp.Clipboard, Drop: "off", Notifications: "off", Audio: resp.Audio, AudioSilence: resp.AudioSilence, RenderCPUs: strconv.Itoa(resp.RenderCPUs), Scale: strconv.FormatFloat(resp.Scale, 'f', -1, 64), Keyring: resp.Keyring, Passkeys: resp.Passkeys, GPU: resp.GPU, Motion: resp.Motion, MotionMode: resp.MotionMode,
-		Virgl: resp.Virgl, VirglNext: resp.VirglNext, VirglOK: resp.VirglOK}
+	touch := resp.Touch
+	if touch == "" {
+		touch = "scroll"
+	}
+	c := AppConfig{Clipboard: resp.Clipboard, Drop: "off", Notifications: "off", Audio: resp.Audio, AudioSilence: resp.AudioSilence, RenderCPUs: strconv.Itoa(resp.RenderCPUs), Scale: strconv.FormatFloat(resp.Scale, 'f', -1, 64), Keyring: resp.Keyring, Passkeys: resp.Passkeys, GPU: resp.GPU, Motion: resp.Motion, Touch: touch, MotionMode: resp.MotionMode,
+		Virgl: resp.Virgl, VirglNext: resp.VirglNext, VirglOffNext: resp.VirglOffNext, VirglOK: resp.VirglOK, RunningApps: resp.RunningApps}
 	if resp.Drop {
 		c.Drop = "on"
 	}
@@ -608,6 +628,8 @@ type Settings struct {
 	// Power is config.yaml's power: auto schedules VMs by load, off runs
 	// them at full speed.
 	Power string `json:"power"`
+	// HostGPU is config.yaml's host_gpu: igpu, dgpu, or system.
+	HostGPU string `json:"host_gpu"`
 	// ExplorerMenu is whether the Windows Explorer "Create PVM workspace"
 	// context menu is registered under HKCU.
 	ExplorerMenu bool `json:"explorer_menu"`
@@ -621,7 +643,7 @@ func (a *App) Settings() (Settings, error) {
 	if err != nil {
 		return Settings{}, err
 	}
-	s := Settings{DefaultVM: a.defaultVM(cfg), Power: "auto"}
+	s := Settings{DefaultVM: a.defaultVM(cfg), Power: "auto", HostGPU: cfg.EffectiveHostGPU()}
 	if !cfg.PowerAuto() {
 		s.Power = "off"
 	}
@@ -825,6 +847,18 @@ func perfVMBuild(builds *qemu.State, pins *qemu.Pins, pinned string) bool {
 	}
 	b := builds.Find(id)
 	return b != nil && pins.DeclaresFor(b.BuildIdentity)[qemu.DeclareWHPXAVX]
+}
+
+func virglBuild(builds *qemu.State, pins *qemu.Pins, pinned string) bool {
+	if builds == nil {
+		return false
+	}
+	id := pinned
+	if id == "" {
+		id = builds.Default
+	}
+	b := builds.Find(id)
+	return b != nil && pins.DeclaresFor(b.BuildIdentity)[qemu.DeclareVirgl] && b.Caps.Virgl
 }
 
 // defaultVM returns the VM `pvm default` keeps in defaults.json, falling back

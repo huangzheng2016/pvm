@@ -106,10 +106,13 @@ const bareConfig = (): AppConfig => ({
   passkeys: "off",
   gpu: "off",
   motion: "default",
+  touch: "scroll",
   motion_mode: "system",
   virgl: false,
   virgl_next: false,
+  virgl_off_next: false,
   virgl_ok: true,
+  running_apps: 0,
 });
 const appSettings: Record<string, AppConfig> = {
   apptest: { ...bareConfig(), clipboard: "both", notifications: "on", keyring: "host", passkeys: "host" },
@@ -266,7 +269,7 @@ let workspaces: Workspace[] = empty
       { id: "site", vm: "apptest", mode: "copy", host_path: "C:\\Users\\me\\site", guest_path: "/workspace/site", read_only: false, last_transfer: new Date(Date.now() - 26 * 3600000).toISOString() },
     ];
 
-const settings: Settings = { default_vm: empty ? "" : "dev1", daemon_at_login: true, daemon_at_login_old: false, app_at_login: false, power: "auto", explorer_menu: true };
+const settings: Settings = { default_vm: empty ? "" : "dev1", daemon_at_login: true, daemon_at_login_old: false, app_at_login: false, power: "auto", host_gpu: "igpu", explorer_menu: true };
 
 const noQEMU = scene === "noqemu" || scene === "installing";
 const tag = "11.1.3-pvm1";
@@ -1033,6 +1036,7 @@ function configFlags(c: AppConfig): string[] {
     ["passkeys", "--passkeys"],
     ["gpu", "--gpu"],
     ["motion", "--motion"],
+    ["touch", "--touch"],
     ["render_cpus", "--render-cpus"],
   ];
   return order.filter(([key]) => c[key] !== "").map(([key, flag]) => flag + " " + c[key]);
@@ -1053,10 +1057,13 @@ const configure = (name: string, c: AppConfig): Step =>
       passkeys: c.passkeys || now.passkeys,
       gpu: c.gpu || now.gpu,
       motion: c.motion || now.motion,
+      touch: c.touch || now.touch,
       motion_mode: now.motion_mode,
       virgl: now.virgl,
       virgl_next: now.virgl_next,
+      virgl_off_next: now.virgl_off_next,
       virgl_ok: now.virgl_ok,
+      running_apps: now.running_apps,
     };
   });
 
@@ -1678,6 +1685,10 @@ const backend: Backend = {
         qemu_missing: m.qemu !== undefined && !qemuBuilds.some((b) => b.id === m.qemu),
         qemu_running: m.state === "stopped" ? "" : m.qemu || (qemuBuilds.find((b) => b.default)?.id ?? ""),
         perfvm: (m.qemu === undefined || m.qemu === "" ? qemuBuilds.find((b) => b.default) : qemuBuilds.find((b) => b.id === m.qemu))?.perfvm ?? false,
+        virgl: appSettings[m.name]?.virgl ?? false,
+        virgl_next: appSettings[m.name]?.virgl_next ?? false,
+        virgl_off_next: appSettings[m.name]?.virgl_off_next ?? false,
+        virgl_ok: appSettings[m.name]?.virgl_ok ?? false,
         user: m.user ?? "pvm",
         ip: "100.99.1." + (11 + machines.indexOf(m)),
         uptime_s: m.state === "ready" ? Math.round((Date.now() - (m.started ?? Date.now())) / 1000) : 0,
@@ -2070,7 +2081,22 @@ const backend: Backend = {
     one("Give " + name + " the virgl GPU", "pvm qemu use --vm " + name + " --virgl", [name + ": it runs, so it gets the virgl GPU at its next cold start"], () => {
       const c = appSettings[name];
       if (c) {
-        c.virgl_next = true;
+        if (c.virgl) {
+          c.virgl_off_next = false;
+        } else {
+          c.virgl_next = true;
+        }
+      }
+    }),
+  DisableVirgl: (name) =>
+    one("Turn off " + name + "'s virgl GPU", "pvm qemu use --vm " + name + " --no-virgl", [name + ": it runs, so the virgl GPU turns off at its next cold start"], () => {
+      const c = appSettings[name];
+      if (c) {
+        if (c.virgl) {
+          c.virgl_off_next = true;
+        } else {
+          c.virgl_next = false;
+        }
       }
     }),
   SetVMAutostart: (name, on) =>
@@ -2081,6 +2107,7 @@ const backend: Backend = {
       }
     }),
   SetPower: (mode) => one("Power: " + mode, "pvm power " + mode, [], () => (settings.power = mode === "off" ? "off" : "auto")),
+  SetHostGPU: (mode) => one("Host GPU: " + mode, "pvm host-gpu " + mode, [], () => (settings.host_gpu = mode === "dgpu" || mode === "system" ? mode : "igpu")),
   SetDaemonAtLogin: (on) =>
     on
       ? one("Start the daemon at login", "pvm daemon install", [], () => (settings.daemon_at_login = true))

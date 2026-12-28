@@ -366,7 +366,22 @@ function perfVM(): boolean {
   }
   return s.platform === "windows" ? s.accel === "whpx" && b.perfvm && !s.perfvm_off : s.accel !== "" && s.accel !== "tcg";
 }
-const virglOK = (): boolean => pickedBuild()?.virgl === true;
+export function imageSupportsVirgl(spec: string): boolean {
+  const [distro, ver = ""] = spec.trim().split(":");
+  if (distro === "ubuntu") {
+    const [majS, minS] = ver.split(".");
+    const maj = Number(majS);
+    const min = Number(minS);
+    return Number.isInteger(maj) && Number.isInteger(min) && (maj > 24 || (maj === 24 && min >= 10));
+  }
+  if (distro === "debian") {
+    const maj = Number(ver);
+    return Number.isInteger(maj) && maj >= 13;
+  }
+  return false;
+}
+const buildVirglOK = (): boolean => pickedBuild()?.virgl === true;
+const virglOK = (): boolean => buildVirglOK() && (imagePick === "" || imageSupportsVirgl(imagePick));
 
 // fitQEMU keeps the pick on a build that is there: the default one first.
 function fitQEMU(): void {
@@ -1096,10 +1111,24 @@ function functionStep(): StepView {
             c.gpu === "gl" && !virglOK() ? "off" : c.gpu,
             [
               { value: "off", name: a.gpuOff, text: w.gpuOff },
-              { value: "gl", name: a.gpuGl, text: virglOK() ? w.gpuGl : w.gpuNoVirgl, disabled: !virglOK() },
+              { value: "gl", name: a.gpuGl, text: virglOK() ? w.gpuGl : buildVirglOK() ? w.gpuNoVirglImage(imageName(imagePick)) : w.gpuNoVirgl, disabled: !virglOK() },
             ],
             "off",
             (v) => setCustom("gpu", v),
+          ),
+          feature(
+            "touch",
+            "window",
+            a.touch,
+            w.touchText,
+            c.touch,
+            [
+              { value: "scroll", name: a.touchScroll, text: w.touchScroll },
+              { value: "mouse", name: a.touchMouse, text: w.touchMouse },
+              { value: "off", name: a.off, text: w.touchOff },
+            ],
+            "scroll",
+            (v) => setCustom("touch", v),
           ),
         ]),
       );
@@ -1531,10 +1560,13 @@ function request(): CreateRequest {
       passkeys: changed("passkeys", c.passkeys),
       gpu: changed("gpu", gpu),
       motion: changed("motion", c.motion),
+      touch: changed("touch", c.touch),
       motion_mode: "",
       virgl: false,
       virgl_next: false,
+      virgl_off_next: false,
       virgl_ok: false,
+      running_apps: 0,
       render_cpus: render === newAppConfig.render_cpus ? "" : render,
       scale: changed("scale", c.scale),
     },
@@ -1654,7 +1686,7 @@ function prefill(r: CreateRequest): void {
   picked = new Set(r.apps);
   // the VM's settings, with pvm's default where it has none
   const c: AppConfig = { ...newAppConfig };
-  for (const key of ["clipboard", "drop", "notifications", "audio", "audio_silence", "render_cpus", "scale", "keyring", "passkeys", "gpu", "motion"] as const) {
+  for (const key of ["clipboard", "drop", "notifications", "audio", "audio_silence", "render_cpus", "scale", "keyring", "passkeys", "gpu", "motion", "touch"] as const) {
     c[key] = r.app_config[key] || newAppConfig[key];
   }
   carried = { scale: c.scale, render_cpus: c.render_cpus, audio_silence: c.audio_silence };

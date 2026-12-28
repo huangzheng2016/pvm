@@ -146,7 +146,7 @@ export function button(label: string, onclick: () => void, opts: ButtonOptions =
       "aria-label": opts.label,
       "data-key": opts.key,
       title: opts.title || undefined,
-      onclick,
+      onclick: () => onclick(),
     },
     opts.icon && icon(opts.icon, opts.size === "sm" ? "sm" : "md"),
     label,

@@ -96,9 +96,26 @@ function signIn(s: Settings): Child[] {
 // menu. It writes the current user's registry only, as the start at
 // sign-in does.
 function explorer(s: Settings): Child[] {
+  const hostGpu = select(
+    [
+      { value: "igpu", label: t.settings.hostGpuIgpu },
+      { value: "dgpu", label: t.settings.hostGpuDgpu },
+      { value: "system", label: t.settings.hostGpuSystem },
+    ],
+    s.host_gpu || "igpu",
+    {
+      id: "settings-host-gpu",
+      disabled: busy.has("settings"),
+      "data-key": "settings:host-gpu",
+      onchange: () => void act(["settings"], () => backend().SetHostGPU(hostGpu.value)),
+    },
+  );
+  const virglRunning = (data.vms ?? []).filter((vm) => vm.state === "ready" && vm.virgl).map((vm) => vm.name);
   return section(
     t.settings.windows,
     toggle("settings-explorer", t.settings.explorerMenu, t.settings.explorerMenuHint, s.explorer_menu, (on) => void act(["settings"], () => backend().SetExplorerMenu(on))),
+    row(t.settings.hostGpu, t.settings.hostGpuHint, hostGpu),
+    ...(virglRunning.length > 0 ? [h("div", { class: "panel-notes" }, callout("info", "note", t.settings.hostGpuRestart(virglRunning.join(", "))))] : []),
   );
 }
 
@@ -305,7 +322,7 @@ export function render(): HTMLElement {
   part(appsBox, whenStopped(), appsPanel);
   // only Windows has the Explorer entry
   const explorerShown = s !== null && st?.explorer_menu_supported === true;
-  part(explorerBox, [explorerShown, s?.explorer_menu, working], () => (explorerShown ? explorer(s) : []));
+  part(explorerBox, [explorerShown, s?.explorer_menu, s?.host_gpu, (data.vms ?? []).filter((vm) => vm.state === "ready" && vm.virgl).map((vm) => vm.name), working], () => (explorerShown ? explorer(s) : []));
   part(advancedBox, [s?.default_vm, (data.vms ?? []).map((vm) => vm.name), working], () => (s ? [fold("settings:advanced", t.settings.advanced, t.settings.defaultVm, [h("div", { class: "panel" }, ...defaultVM(s))])] : []));
   if (!upgradeRead && st) {
     readUpgrade();
